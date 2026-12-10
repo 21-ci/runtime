@@ -426,6 +426,9 @@ fn http_method_token(m: &str) -> Option<()> {
 pub struct EgressRules {
     pub allowed_hosts: Vec<String>,
     pub denied_hosts: Vec<String>,
+    /// Ports `connect()` (`cloudflare:sockets`, `std:sockets/tcp`) may reach. The effective set is
+    /// node `egress.tcp_allowed_ports` ∩ plan `egress_tcp_ports` ∩ this list; empty = none.
+    pub tcp_ports: Vec<u16>,
 }
 
 /// The environment label a service gets when none is given (D-A1).

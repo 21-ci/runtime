@@ -870,6 +870,329 @@ pub struct HostView {
     pub created_at: i64,
     /// Unix ms when a pending claim expires (`hosts.pending_ttl`); `null` once active.
     pub expires_at: Option<i64>,
+    /// `apply` when created by `POST …/apply`; absent for hosts attached by hand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub managed_by: Option<String>,
+    /// Redirect-only host: 308 to this host.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub redirect_to: Option<String>,
+    /// Records the tenant must create (verify TXT, route A/AAAA/CNAME).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub dns_records: Vec<DnsRecordView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dns_check: Option<DnsCheckView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tls: Option<TlsView>,
+}
+
+/// Certificate state of a custom host (`[tls]`/`[acme]`).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct TlsView {
+    /// `acme` | `external`.
+    pub mode: String,
+    /// `none` | `pending` | `issued` | `renewing` | `failed`.
+    pub status: String,
+    /// Unix ms the certificate expires.
+    pub not_after: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+/// A DNS record the tenant must create for a custom host.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DnsRecordView {
+    pub name: String,
+    /// `TXT` | `A` | `AAAA` | `CNAME`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub value: String,
+    /// `verify` | `route`.
+    pub purpose: String,
+}
+
+/// Last DNS check of a custom host.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct DnsCheckView {
+    /// `ok` | `missing` | `mismatch`.
+    pub verify: String,
+    /// `ok` | `missing` | `mismatch`.
+    pub route: String,
+    /// Unix ms.
+    pub checked_at: i64,
+}
+
+/// Optional body of `PUT /v1/services/{s}/hosts/{host}`.
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HostBody {
+    /// Makes a redirect-only host (308 to this host, path kept).
+    pub redirect_to: Option<String>,
+}
+
+// ---- declarative apply (`POST /v1/services/{s}/apply`) ---------------------------------------
+
+/// `POST /v1/services/{s}/apply[?dry_run=1]`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyBody {
+    pub manifest: ApplyManifest,
+    /// Version to make live after every other step.
+    pub activate_version: Option<u32>,
+    /// Delete `managed_by = "apply"` schedules/consumers/domains missing from the manifest.
+    #[serde(default)]
+    pub prune: bool,
+}
+
+/// Absent key = leave as is; JSON `null` = reset to default (hence `Option<Option<_>>` where it matters).
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyManifest {
+    pub compatibility_date: Option<String>,
+    pub compatibility_flags: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<String>)]
+    pub profile: Option<Option<String>>,
+    /// `public` | `key` | `private`.
+    pub access: Option<String>,
+    pub vars: Option<std::collections::BTreeMap<String, String>>,
+    pub secrets_required: Option<Vec<String>>,
+    #[schema(value_type = Option<Object>)]
+    pub limits: Option<serde_json::Value>,
+    pub egress: Option<ApplyEgress>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Object>)]
+    pub ws: Option<Option<serde_json::Value>>,
+    pub durable: Option<bool>,
+    #[serde(default, deserialize_with = "double_option")]
+    #[schema(value_type = Option<Object>)]
+    pub triggers: Option<Option<serde_json::Value>>,
+    pub schedules: Option<Vec<ApplySchedule>>,
+    pub topics: Option<Vec<ApplyTopic>>,
+    pub consumers: Option<Vec<ApplyConsumer>>,
+    pub domains: Option<Vec<ApplyDomain>>,
+}
+
+/// Distinguishes an absent key (`None`) from JSON `null` (`Some(None)`).
+fn double_option<'de, T, D>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
+#[derive(Debug, Clone, Default, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyEgress {
+    #[serde(default)]
+    pub allowed_hosts: Vec<String>,
+    #[serde(default)]
+    pub denied_hosts: Vec<String>,
+    #[serde(default)]
+    pub tcp_ports: Vec<u16>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplySchedule {
+    /// `^[a-z0-9][a-z0-9_-]{0,63}$`, stable diff key.
+    pub id: String,
+    /// `cron` | `interval`.
+    pub kind: String,
+    pub cron: Option<String>,
+    pub every_seconds: Option<u64>,
+    pub timezone: Option<String>,
+    #[schema(value_type = Option<Object>)]
+    pub payload: Option<serde_json::Value>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyTopic {
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyConsumer {
+    pub topic: String,
+    pub group: String,
+    pub max_batch: Option<u32>,
+    pub max_retries: Option<u32>,
+    #[serde(default)]
+    pub dlq: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApplyDomain {
+    pub host: String,
+    /// `acme` | `external`; default `acme` when the node has `[acme].enabled`.
+    pub tls: Option<String>,
+    /// `external` | `hosted`.
+    pub dns: Option<String>,
+    #[serde(default)]
+    pub redirect_from: Vec<String>,
+}
+
+/// `200` of apply (and of a dry run).
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ApplyResult {
+    pub dry_run: bool,
+    pub changes: Vec<ApplyChange>,
+    /// Host views of the manifest's domains (and their `redirect_from` hosts).
+    pub domains: Vec<HostView>,
+    pub activated: Option<u32>,
+    pub warnings: Vec<String>,
+}
+
+/// One change of an apply. Secret values never appear.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ApplyChange {
+    /// `vars` | `limits` | `egress` | `compat` | `access` | `ws` | `triggers` | `durable` | `profile` |
+    /// `secrets` | `topic` | `consumer` | `schedule` | `domain` | `version`.
+    pub kind: String,
+    /// `create` | `update` | `delete`.
+    pub op: String,
+    pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub from: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(value_type = Option<Object>)]
+    pub to: Option<serde_json::Value>,
+}
+
+// ---- static assets ---------------------------------------------------------------------------
+
+/// `POST /v1/services/{s}/asset-uploads`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetUploadBody {
+    /// Asset path (starts with `/`, no `..`, ≤ 512 bytes) → content hash and size.
+    pub files: std::collections::BTreeMap<String, AssetFileEntry>,
+    #[serde(default)]
+    pub config: AssetConfigBody,
+    /// `_headers` text.
+    pub headers_file: Option<String>,
+    /// `_redirects` text.
+    pub redirects_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetFileEntry {
+    /// 64 lowercase hex.
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AssetConfigBody {
+    /// `none` | `404-page` | `single-page-application` (default `none`).
+    pub not_found_handling: Option<String>,
+    /// `auto-trailing-slash` | `force-trailing-slash` | `drop-trailing-slash` | `none`.
+    pub html_handling: Option<String>,
+    /// `true`, `false` or a list of path globs.
+    #[schema(value_type = Option<Object>)]
+    pub run_worker_first: Option<serde_json::Value>,
+    pub binding: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AssetUploadCreated {
+    /// `aup_<ulid>`.
+    pub upload_id: String,
+    /// Hashes the server does not hold yet.
+    pub missing: Vec<String>,
+    /// Unix ms.
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AssetItemView {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub content_type: String,
+}
+
+/// `GET /v1/services/{s}/versions/{v}/assets`.
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct AssetPage {
+    pub items: Vec<AssetItemView>,
+    pub next: Option<String>,
+}
+
+// ---- hosted DNS (`/v1/dns/zones`) ------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateZoneBody {
+    pub zone: String,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ZoneView {
+    pub zone: String,
+    /// `pending` | `active`.
+    pub status: String,
+    /// Name servers to delegate to.
+    pub nameservers: Vec<String>,
+    pub created_at: i64,
+    pub verified_at: Option<i64>,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct ZoneList {
+    pub items: Vec<ZoneView>,
+}
+
+/// One record in a request (`POST …/records`, items of `PUT …/records`).
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RecordBody {
+    /// Relative (`www`, `@`) or absolute within the zone.
+    pub name: String,
+    /// `A` | `AAAA` | `CNAME` | `TXT` | `MX` | `CAA` | `SRV` | `NS`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// Seconds; default `dns.default_ttl`.
+    pub ttl: Option<u32>,
+    /// String for A/AAAA/CNAME/TXT/NS; object for MX (`priority`, `host`), CAA, SRV.
+    #[schema(value_type = Object)]
+    pub value: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PutRecordsBody {
+    pub records: Vec<RecordBody>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RecordView {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub ttl: u32,
+    #[schema(value_type = Object)]
+    pub value: serde_json::Value,
+    /// `null` for tenant records; `apply` / `host` for generated ones.
+    pub managed_by: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, ToSchema)]
+pub struct RecordList {
+    pub items: Vec<RecordView>,
 }
 
 // ---- schedules, queue ------------------------------------------------------------------------

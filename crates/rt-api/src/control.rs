@@ -3235,6 +3235,11 @@ fn host_view(h: &HostMapping, pending_ttl: Duration) -> HostView {
         verify_token: h.verify_token.clone(),
         created_at: h.created_at_ms,
         expires_at: pending.then(|| crate::hosts::expires_at_ms(h, pending_ttl)),
+        managed_by: None,
+        redirect_to: None,
+        dns_records: Vec::new(),
+        dns_check: None,
+        tls: None,
     }
 }
 

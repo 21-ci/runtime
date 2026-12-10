@@ -492,6 +492,18 @@ impl ArchiveFetcher for NoArchiveFetcher {
     }
 }
 
+/// Certificate state of custom hosts (`HostView.tls`). Implemented by `rt-server` over `rt-tls`.
+pub trait TlsStatus: Send + Sync {
+    /// `None` when the node has no `[tls]` / `[acme]` or the host has no certificate state yet.
+    fn status(&self, host: &str) -> Option<crate::dto::TlsView>;
+}
+
+/// Built-in DNS server control (`rt-dns`), implemented by `rt-server`.
+pub trait DnsControl: Send + Sync {
+    /// Reload the in-memory zone index from `meta.db` after a zone or record change.
+    fn reload(&self);
+}
+
 /// Everything the handlers need. Cheap to clone.
 #[derive(Clone)]
 pub struct ApiState {
