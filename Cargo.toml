@@ -123,7 +123,7 @@ clap_complete = "4.6.0"
 mimalloc = "0.1.48"
 
 # --- storage ---------------------------------------------------------------
-rusqlite = { version = "0.41.0", features = ["bundled", "hooks", "backup", "limits", "modern_sqlite", "fallible_uint"] }
+rusqlite = { version = "0.40.0", features = ["bundled", "hooks", "backup", "limits", "modern_sqlite", "fallible_uint"] }
 
 # --- time / scheduling -----------------------------------------------------
 cron = "0.15.0"
