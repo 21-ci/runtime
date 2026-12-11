@@ -45,6 +45,7 @@ pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
         .route("/s/{slug}/{*rest}", any(invoke))
         .fallback(invoke)
         .layer(Extension(listener))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::cluster::invoke_gate))
         .with_state(state);
     with_http_metrics(router, metrics, label)
 }

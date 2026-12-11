@@ -87,6 +87,9 @@ impl NodeInfo for FakeNode {
     fn ready(&self) -> bool {
         self.ready.load(Ordering::SeqCst)
     }
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::SeqCst)
+    }
     fn apply_live_config(&self, update: &NodeConfigUpdate) -> Result<Vec<String>, String> {
         let _ = update;
         Ok(Vec::new())
@@ -342,6 +345,7 @@ pub async fn node() -> TestNode {
         )),
         tls: Arc::new(crate::state::NoTls),
         dns: Arc::new(crate::state::NoDns),
+        cluster: Arc::new(crate::state::SingleNodeCluster),
     };
     TestNode {
         dir,

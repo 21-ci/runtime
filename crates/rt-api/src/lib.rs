@@ -21,6 +21,7 @@ pub mod assets_serve;
 pub mod auth;
 pub mod backups;
 pub mod branches;
+pub mod cluster;
 pub mod consumers;
 pub mod control;
 pub mod data_browse;
@@ -53,6 +54,9 @@ pub mod topics;
 #[cfg(test)]
 pub(crate) mod test_support;
 
+#[cfg(test)]
+mod cluster_tests;
+
 pub use auth::Auth;
 pub use control::{
     api_doc, control_router, openapi_json_string, refresh_routes, ApiDoc, MAX_CONCURRENT_UPLOADS, MAX_UPLOAD_BODY,
@@ -63,6 +67,6 @@ pub use hosts::{run_host_claims, sweep_host_claims, HickoryTxtResolver, HostSwee
 pub use invoke::{invoke_router, outcome_response, plain_error};
 pub use serve::{bind_tcp_listener, serve_tcp, serve_tcp_with, serve_unix, ConnHold, ListenAddr, ServeLimits};
 pub use state::{
-    ApiState, ArchiveFetchError, ArchiveFetchFailure, ArchiveFetcher, ArchiveRequest, ControlEvent, FetchedArchive,
+    ApiState, ArchiveFetchError, ClusterApiError, ClusterControl, SingleNodeCluster, ArchiveFetchFailure, ArchiveFetcher, ArchiveRequest, ControlEvent, FetchedArchive,
     IdemStore, IngressBuckets, IngressCache, NodeConfigUpdate, NodeInfo, SseLimiter,
 };

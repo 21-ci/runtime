@@ -2180,6 +2180,7 @@ pub async fn start_with(
         archives,
         tls: tls_status,
         dns: Arc::new(rt_api::state::NoDns),
+        cluster: Arc::new(rt_api::state::SingleNodeCluster),
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
     rt_api::refresh_routes(&state)
