@@ -86,7 +86,7 @@ fn not_reserved(t: TenantId) -> Result<TenantId, ApiError> {
 
 /// A version number in a path: canonical decimal only (no sign, no leading zero), so one version
 /// has one URL (CTRL-014).
-fn vno(s: &str) -> Result<VersionNo, ApiError> {
+pub(crate) fn vno(s: &str) -> Result<VersionNo, ApiError> {
     let canonical = !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && !(s.len() > 1 && s.starts_with('0'));
     if !canonical {
         return Err(ApiError::not_found());
@@ -1795,7 +1795,7 @@ async fn services_get(State(s): State<ApiState>, a: Auth, Path(id): Path<String>
 #[utoipa::path(patch, path = "/v1/services/{s}", tag = "services", request_body = PatchServiceBody,
     params(("s" = String, Path, description = "service id")),
     responses((status = 200, body = ServiceView), (status = 412, body = ErrorEnvelope)))]
-async fn services_patch(
+pub(crate) async fn services_patch(
     State(s): State<ApiState>,
     a: Auth,
     Path(id): Path<String>,
@@ -2084,6 +2084,7 @@ async fn versions_upload(
         q.activate.as_deref().unwrap_or("").as_bytes(),
         q.compile.as_deref().unwrap_or("").as_bytes(),
         q.close_sockets.as_deref().unwrap_or("").as_bytes(),
+        q.assets.as_deref().unwrap_or("").as_bytes(),
         raw_meta,
         &body,
     ]);
@@ -2100,7 +2101,11 @@ async fn versions_upload(
         reserved: None,
         build_charged: false,
     };
-    finish_upload(&s, &a, &h, &svc, fp, &content_type, body, opts).await
+    let taken = match q.assets.as_deref() {
+        Some(id) => Some(crate::assets::take_upload(&s, &svc, id).await?),
+        None => None,
+    };
+    finish_upload_with_assets(&s, &a, &h, &svc, fp, &content_type, body, opts, taken).await
 }
 
 /// When a new version goes live.
@@ -2184,6 +2189,22 @@ pub(crate) async fn finish_upload(
     body: Bytes,
     opts: UploadOpts,
 ) -> Result<Response, ApiError> {
+    finish_upload_with_assets(s, a, h, svc, fp, content_type, body, opts, None).await
+}
+
+/// [`finish_upload`] that also attaches a taken asset upload session to the new version.
+#[allow(clippy::too_many_arguments, reason = "the request's parts, once")]
+pub(crate) async fn finish_upload_with_assets(
+    s: &ApiState,
+    a: &Auth,
+    h: &HeaderMap,
+    svc: &Service,
+    fp: [u8; 32],
+    content_type: &str,
+    body: Bytes,
+    opts: UploadOpts,
+    assets: Option<crate::assets::TakenUpload>,
+) -> Result<Response, ApiError> {
     let after_build = opts.activate == UploadActivate::AfterBuild;
     let compile = upload_compile(s, svc, opts.activate, opts.close_sockets, opts.compile.as_deref())?;
     let validated = s.validator.validate(svc.runtime, content_type, &body);
@@ -2220,6 +2241,10 @@ pub(crate) async fn finish_upload(
         Some(number) => s.meta.fill_fetching_version(svc.id, number, new, migrations).await?,
         None => s.meta.add_version_with_migrations(svc.id, new, migrations).await?,
     };
+    // Before the build is requested and the version goes live: it must have its files.
+    if let Some(up) = assets {
+        crate::assets::attach_upload(s, svc, version.number, up).await?;
+    }
     // Before the build is requested: its report must find the activation.
     if opts.meta.is_some() || after_build {
         s.meta
@@ -2583,7 +2608,7 @@ async fn versions_build_logs(
     responses((status = 200, body = ServiceView),
         (status = 202, description = "`?async=1`: the switch, running. Otherwise the service: the flip committed, the route refresh is delayed, see `warnings`", body = crate::dto::SetLiveAccepted),
         (status = 409, body = ErrorEnvelope), (status = 412, body = ErrorEnvelope)))]
-async fn services_set_live(
+pub(crate) async fn services_set_live(
     State(s): State<ApiState>,
     a: Auth,
     Path(id): Path<String>,
@@ -3243,20 +3268,37 @@ fn host_view(h: &HostMapping, pending_ttl: Duration) -> HostView {
     }
 }
 
+/// [`host_view`] plus what only the store and the node know: project markers, redirect target,
+/// the verify TXT record and the certificate state.
+pub(crate) async fn host_view_full(s: &ApiState, h: &HostMapping, ttl: Duration) -> Result<HostView, ApiError> {
+    let mut v = host_view(h, ttl);
+    if let Some((managed_by, redirect_to)) = s.assets.meta.host_project_fields(&h.host).await? {
+        v.managed_by = managed_by;
+        v.redirect_to = redirect_to;
+    }
+    if let Some(token) = h.verify_token.as_deref().filter(|_| h.status == HostStatus::PendingVerification) {
+        v.dns_records.push(DnsRecordView {
+            name: crate::hosts::verify_name(&h.host).trim_end_matches('.').to_string(),
+            kind: "TXT".into(),
+            value: token.to_string(),
+            purpose: "verify".into(),
+        });
+    }
+    v.tls = s.tls.status(&h.host);
+    Ok(v)
+}
+
 #[utoipa::path(get, path = "/v1/services/{s}/hosts", tag = "hosts", params(("s" = String, Path, description = "service id")),
     responses((status = 200, body = Vec<HostView>)))]
 async fn hosts_list(State(s): State<ApiState>, a: Auth, Path(id): Path<String>) -> R<Vec<HostView>> {
     a.require_scope(Scope::ServicesRead)?;
     let svc = load_service(&s, &a, &id).await?;
     let ttl = s.config.load().hosts.pending_ttl;
-    Ok(Json(
-        s.meta
-            .list_hosts(svc.id)
-            .await?
-            .iter()
-            .map(|h| host_view(h, ttl))
-            .collect(),
-    ))
+    let mut out = Vec::new();
+    for h in s.meta.list_hosts(svc.id).await? {
+        out.push(host_view_full(&s, &h, ttl).await?);
+    }
+    Ok(Json(out))
 }
 
 /// One custom host of the service (status, verify token, expiry); `404` when the host is not
@@ -3275,15 +3317,54 @@ async fn hosts_get(State(s): State<ApiState>, a: Auth, Path((id, host)): Path<(S
         .await?
         .filter(|h| h.service_id == svc.id)
         .ok_or_else(ApiError::not_found)?;
-    Ok(Json(host_view(&h, ttl)))
+    Ok(Json(host_view_full(&s, &h, ttl).await?))
 }
 
 #[utoipa::path(put, path = "/v1/services/{s}/hosts/{host}", tag = "hosts",
+    request_body(content = Option<HostBody>, content_type = "application/json"),
     params(("s" = String, Path, description = "service id"), ("host" = String, Path, description = "custom host")),
     responses((status = 200, body = HostView), (status = 403, body = ErrorEnvelope), (status = 409, body = ErrorEnvelope)))]
-async fn hosts_put(State(s): State<ApiState>, a: Auth, Path((id, host)): Path<(String, String)>) -> R<HostView> {
+async fn hosts_put(
+    State(s): State<ApiState>,
+    a: Auth,
+    Path((id, host)): Path<(String, String)>,
+    body: Bytes,
+) -> R<HostView> {
     a.require_scope(Scope::ServicesWrite)?;
     let svc = load_service(&s, &a, &id).await?;
+    let opts: HostBody = if body.iter().all(u8::is_ascii_whitespace) {
+        HostBody::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::invalid(format!("invalid body: {e}")))?
+    };
+    let mapping = claim_host(&s, &a, &svc, &host, opts.redirect_to, None).await?;
+    let ttl = s.config.load().hosts.pending_ttl;
+    Ok(Json(host_view_full(&s, &mapping, ttl).await?))
+}
+
+/// Claim `host` for `svc` as `a` (the plan, reservation, quota and verification rules of
+/// `PUT …/hosts/{host}`); `redirect_to` makes it a redirect-only host and `managed_by` marks it
+/// as owned by `apply`. Shared with declarative apply.
+pub(crate) async fn claim_host(
+    s: &ApiState,
+    a: &Auth,
+    svc: &Service,
+    host: &str,
+    redirect_to: Option<String>,
+    managed_by: Option<&str>,
+) -> Result<HostMapping, ApiError> {
+    let s = s.clone();
+    let a = a.clone();
+    let redirect_to = match redirect_to {
+        Some(r) => {
+            let r = r.trim().trim_end_matches('.').to_ascii_lowercase();
+            if !dns_host_name(&r) {
+                return Err(ApiError::invalid("`redirect_to` is not a valid host name"));
+            }
+            Some(r)
+        }
+        None => None,
+    };
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if !dns_host_name(&host) {
         return Err(ApiError::invalid("`host` is not a valid host name"));
@@ -3374,6 +3455,11 @@ async fn hosts_put(State(s): State<ApiState>, a: Auth, Path((id, host)): Path<(S
         created_at_ms,
     };
     s.meta.put_host(mapping.clone()).await?;
+    s.assets
+        .meta
+        .host_set_project_fields(&mapping.host, managed_by.map(str::to_string), redirect_to)
+        .await?;
+    s.assets.forget_host(&mapping.host);
     // What is stored now (a re-claimed active mapping stays active and keeps no token).
     let mapping = s.meta.find_host(&mapping.host).await?.unwrap_or(mapping);
     refresh_routes(&s).await?;
@@ -3385,7 +3471,55 @@ async fn hosts_put(State(s): State<ApiState>, a: Auth, Path((id, host)): Path<(S
         Some(svc.id),
         json!({"host": mapping.host}),
     );
-    Ok(Json(host_view(&mapping, ttl)))
+    Ok(mapping)
+}
+
+static HOST_VERIFY_LAST: std::sync::LazyLock<dashmap::DashMap<String, std::time::Instant>> =
+    std::sync::LazyLock::new(Default::default);
+static TXT_RESOLVER: std::sync::LazyLock<crate::hosts::HickoryTxtResolver> =
+    std::sync::LazyLock::new(crate::hosts::HickoryTxtResolver::new);
+
+/// Check the verify TXT record now instead of waiting for the sweep (at most once per 10 s per
+/// host).
+#[utoipa::path(post, path = "/v1/services/{s}/hosts/{host}/verify", tag = "hosts",
+    params(("s" = String, Path, description = "service id"), ("host" = String, Path, description = "custom host")),
+    responses((status = 200, body = HostView), (status = 404, body = ErrorEnvelope), (status = 429, body = ErrorEnvelope)))]
+async fn hosts_verify(State(s): State<ApiState>, a: Auth, Path((id, host)): Path<(String, String)>) -> R<HostView> {
+    use crate::hosts::TxtResolver as _;
+    a.require_scope(Scope::ServicesWrite)?;
+    let svc = load_service(&s, &a, &id).await?;
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let ttl = s.config.load().hosts.pending_ttl;
+    let h = s
+        .meta
+        .find_host(&host)
+        .await?
+        .filter(|h| h.service_id == svc.id)
+        .ok_or_else(ApiError::not_found)?;
+    if h.status == HostStatus::PendingVerification {
+        let now = std::time::Instant::now();
+        if let Some(last) = HOST_VERIFY_LAST.get(&host) {
+            let wait = Duration::from_secs(10).saturating_sub(now.duration_since(*last));
+            if !wait.is_zero() {
+                return Err(ApiError::new("rate_limited", "host verification is limited to once per 10 seconds")
+                    .with_details(json!({"retry_after_secs": wait.as_secs() + 1})));
+            }
+        }
+        if HOST_VERIFY_LAST.len() > 10_000 {
+            HOST_VERIFY_LAST.retain(|_, t| t.elapsed() < Duration::from_secs(10));
+        }
+        HOST_VERIFY_LAST.insert(host.clone(), now);
+        if let Some(token) = h.verify_token.as_deref().filter(|t| !t.is_empty()) {
+            if let Ok(records) = TXT_RESOLVER.txt(&crate::hosts::verify_name(&host)).await {
+                if records.iter().any(|r| r.trim() == token) && s.meta.activate_host(&host, svc.id, token).await? {
+                    refresh_routes(&s).await?;
+                    audit(&s, &a, "host.verified", Some(svc.tenant_id), Some(svc.id), json!({"host": host}));
+                }
+            }
+        }
+    }
+    let h = s.meta.find_host(&host).await?.ok_or_else(ApiError::not_found)?;
+    Ok(Json(host_view_full(&s, &h, ttl).await?))
 }
 
 /// `host` is a proper subdomain of the plan suffix `suf`, on a label boundary: `example.com`
@@ -3398,7 +3532,7 @@ fn host_under_suffix(host: &str, suf: &str) -> bool {
 #[utoipa::path(delete, path = "/v1/services/{s}/hosts/{host}", tag = "hosts",
     params(("s" = String, Path, description = "service id"), ("host" = String, Path, description = "custom host")),
     responses((status = 204)))]
-async fn hosts_delete(
+pub(crate) async fn hosts_delete(
     State(s): State<ApiState>,
     a: Auth,
     Path((id, host)): Path<(String, String)>,
@@ -3608,7 +3742,7 @@ pub(crate) async fn schedules_create(
 #[utoipa::path(patch, path = "/v1/services/{s}/schedules/{id}", tag = "schedules", request_body = ScheduleBody,
     params(("s" = String, Path, description = "service id"), ("id" = String, Path, description = "schedule id")),
     responses((status = 200, body = ScheduleView)))]
-async fn schedules_patch(
+pub(crate) async fn schedules_patch(
     State(s): State<ApiState>,
     a: Auth,
     Path((id, sch)): Path<(String, String)>,
@@ -3659,7 +3793,7 @@ async fn schedules_patch(
 #[utoipa::path(delete, path = "/v1/services/{s}/schedules/{id}", tag = "schedules",
     params(("s" = String, Path, description = "service id"), ("id" = String, Path, description = "schedule id")),
     responses((status = 204)))]
-async fn schedules_delete(
+pub(crate) async fn schedules_delete(
     State(s): State<ApiState>,
     a: Auth,
     Path((id, sch)): Path<(String, String)>,
@@ -4075,7 +4209,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         env_get, env_put, secrets_list, secrets_put, secrets_delete,
         crate::telemetry::telemetry_preview, crate::telemetry::telemetry_console,
         crate::sockets::service_sockets_close,
-        hosts_list, hosts_get, hosts_put, hosts_delete,
+        hosts_list, hosts_get, hosts_put, hosts_verify, hosts_delete,
         schedules_list, schedules_once_list, schedules_create, schedules_patch, schedules_delete,
         queue_enqueue, queue_stats, dlq_list, dlq_redrive, dlq_purge,
         logs_get, stats_get, events_get, data_export, data_export_hint,
@@ -4098,7 +4232,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         CreateKeyBody, CreateTokenBody, KeyView, KeyCreated,
         CreateProjectBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
         CreateServiceBody, PatchServiceBody, ServiceStatus, AdmissionView, ServiceView, ServicePage,
-        VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView,
+        VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView, HostBody,
         ScheduleBody, ScheduleView, OnceScheduleView, OncePage, EnqueueBody, Enqueued, QueueStatsView, Redriven,
         LogView, LogsPage, EventView, EventsPage,
     )),
@@ -4136,6 +4270,7 @@ pub fn api_doc() -> utoipa::openapi::OpenApi {
     doc.merge(crate::migrations::Doc::openapi());
     doc.merge(crate::from_url::Doc::openapi());
     doc.merge(crate::invocations::Doc::openapi());
+    doc.merge(crate::assets::Doc::openapi());
     // the event modules' operations get the common errors too: the modifier on `ApiDoc` ran before the merge
     utoipa::Modify::modify(&CommonErrors, &mut doc);
     doc
@@ -4276,6 +4411,7 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/services/{s}/secrets/{name}",
             put(secrets_put).delete(secrets_delete),
         )
+        .route("/v1/services/{s}/hosts/{host}/verify", post(hosts_verify))
         .route("/v1/services/{s}/hosts", get(hosts_list))
         .route(
             "/v1/services/{s}/hosts/{host}",
@@ -4334,6 +4470,8 @@ pub fn control_router(state: ApiState) -> Router {
         .merge(crate::migrations::routes())
         .merge(crate::from_url::routes())
         .merge(crate::invocations::routes())
+        .merge(crate::assets::routes())
+        .merge(crate::apply::routes())
         .route("/v1/openapi.json", get(openapi_json))
         .fallback(not_found_fallback)
         // JSON bodies are capped by `ApiJson`, uploads by `read_upload`; anything else stays small.

@@ -545,15 +545,29 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         .map(str::to_string)
         .or_else(|| parts.uri.authority().map(|a| a.to_string()))
         .unwrap_or_default();
-    let Some(route) = s.routes.resolve(listener, &host, parts.uri.path()) else {
+    // A host with `redirect_to` (a redirect-only or `redirect_from` host) answers 308 before routing.
+    let host_name = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host.as_str(), |(h, _)| h);
+    let route = s.routes.resolve(listener, &host, parts.uri.path());
+    if route.as_ref().is_none_or(|r| r.base_path.is_empty()) && !host_name.is_empty() {
+        if let Some(to) = s.assets.host_redirect(&host_name.to_ascii_lowercase()).await {
+            let scheme = match parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+                Some("https") => "https",
+                _ => "http",
+            };
+            return crate::assets_serve::host_redirect_response(&to, scheme, parts.uri.path(), parts.uri.query());
+        }
+    }
+    let Some(route) = route else {
         return plain_error(404, "not_found");
     };
     let entry = route.entry.clone();
     if !entry.triggers.http {
-        return plain_error(404, "not_found");
-    }
-    // The tenant's plan may not allow HTTP at all (B5.3, SEC-37); the plan cache is in memory.
-    if !s.plans.plan_arc(entry.tenant).allows_trigger(TriggerKind::Http) {
+        // No handler: only static assets can answer (after access and ingress checks below).
+        if upgrade {
+            return plain_error(404, "not_found");
+        }
+    } else if !s.plans.plan_arc(entry.tenant).allows_trigger(TriggerKind::Http) {
+        // The tenant's plan may not allow HTTP at all (B5.3, SEC-37); the plan cache is in memory.
         return plain_error(403, "trigger_not_allowed");
     }
     // A WebSocket upgrade (docs/handlers.md "WebSockets"): the service and the plan must allow
@@ -681,6 +695,28 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
                 return limited(429, "rate_limited", bucket.retry_after());
             }
         }
+    }
+
+    // Static assets (spec §4.3): redirects, files, 404 pages. A request they do not take falls
+    // through to the handler, or to 404 when the service has no HTTP trigger.
+    if !upgrade {
+        match crate::assets_serve::serve(
+            &s.assets,
+            &entry,
+            &route.path,
+            &route.base_path,
+            parts.uri.query(),
+            &parts.method,
+            &parts.headers,
+        )
+        .await
+        {
+            crate::assets_serve::Served::Response(r) => return r,
+            crate::assets_serve::Served::Handler => {}
+        }
+    }
+    if !entry.triggers.http {
+        return plain_error(404, "not_found");
     }
 
     // An unknown `X-Rt-Invocation-Type` is refused (before the quota token) only where async is

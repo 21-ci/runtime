@@ -504,6 +504,22 @@ pub trait DnsControl: Send + Sync {
     fn reload(&self);
 }
 
+/// [`TlsStatus`] of a node without certificate management.
+pub struct NoTls;
+
+impl TlsStatus for NoTls {
+    fn status(&self, _host: &str) -> Option<crate::dto::TlsView> {
+        None
+    }
+}
+
+/// [`DnsControl`] of a node without the built-in DNS server.
+pub struct NoDns;
+
+impl DnsControl for NoDns {
+    fn reload(&self) {}
+}
+
 /// Everything the handlers need. Cheap to clone.
 #[derive(Clone)]
 pub struct ApiState {
@@ -559,6 +575,12 @@ pub struct ApiState {
     pub backups: Arc<dyn crate::backups::BackupControl>,
     /// The data browser's concurrency and rate limits (`data_browse.rs`).
     pub data_browse: Arc<crate::data_browse::DataBrowseGate>,
+    /// Static assets: blob store, concrete meta store and the parsed-config cache.
+    pub assets: Arc<crate::assets::Assets>,
+    /// Certificate state of custom hosts.
+    pub tls: Arc<dyn TlsStatus>,
+    /// Built-in DNS server control.
+    pub dns: Arc<dyn DnsControl>,
 }
 
 #[cfg(test)]

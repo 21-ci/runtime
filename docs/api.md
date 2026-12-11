@@ -263,6 +263,30 @@ Runtime services of the system tenant; tenants get the contract and a per-call b
 
 Env and secret changes apply to the next task; no redeploy.
 
+### Static assets
+
+Content-addressed per tenant. Scope `services:write` (or `deploy`).
+
+| Method | Path | Body → response |
+|---|---|---|
+| POST | `/v1/services/{s}/asset-uploads` | `{files: {"/path": {sha256, size}}, config?: {not_found_handling, html_handling, run_worker_first, binding}, headers_file?, redirects_file?}` → `201 {upload_id, missing: [sha256…], expires_at}`. Announces a deploy's files; `missing` lists the blobs the node does not hold. `413`/`422` past `[assets]` limits, `422 assets_rules_invalid` (`details.file`, `line`) for a bad `_headers` / `_redirects` |
+| PUT | `/v1/services/{s}/asset-uploads/{id}/blobs/{sha}` | raw bytes → `204`. The body must hash to `{sha}` (`422 asset_hash_mismatch`); `410 upload_expired` after `assets.upload_ttl` |
+| GET | `/v1/services/{s}/versions/{v}/assets` | `{items: [{path, sha256, size, content_type}], next}`; `?limit=&cursor=` |
+
+A version created with the upload (`upload_id` on the version upload) is refused with `409 assets_incomplete` while blobs are missing.
+
+### Declarative apply
+
+`POST /v1/services/{s}/apply[?dry_run=1]`, scope `services:write` (plus `deploy` with `activate_version`). Body `{manifest, activate_version?, prune?}`; `manifest` keys: `compatibility_date`, `compatibility_flags`, `profile`, `access` (`public|key|private`), `vars`, `secrets_required`, `limits`, `egress {allowed_hosts, denied_hosts, tcp_ports}`, `ws`, `durable`, `triggers`, `schedules [{id, kind, cron, every_seconds, timezone, payload, enabled}]`, `topics [{name}]`, `consumers [{topic, group, max_batch, max_retries, dlq}]`, `domains [{host, tls, dns, redirect_from}]`. An absent key is left as is, `null` resets to the default. `vars`, when present, is the complete set (variables not listed are deleted).
+
+Everything is validated first; `dry_run=1` stops there. Order: vars, service config, compat, topics, consumers, schedules, domains, then `activate_version`. `prune` deletes schedules, consumers and domains that an earlier apply created (`managed_by = apply`) and the manifest no longer lists; hosts attached by hand are untouched.
+
+`200 {dry_run, changes: [{kind, op: create|update|delete, key, from?, to?}], domains: [HostView], activated, warnings}`. Secret values never appear. Errors: `422 secrets_missing` (`details.missing`), `422 compat_flag_unknown`, `422 compat_date_unsupported` (`details.max`), `403 egress_port_not_allowed` (`details.port`, `allowed`), `404 version_not_found`, `422 validation_failed` (`details.path` = JSON pointer into the request), the host errors of the hosts API, and `409 apply_partial` when a step fails after earlier ones wrote: `details.applied` lists what was done, `details.failed` is `{kind, key, error}`; the live version is not switched. MCP: tool `apply_service` (`dry_run` first).
+
+### Host verification and records
+
+`POST /v1/services/{s}/hosts/{host}/verify` (`services:write`) checks the `_rt-verify.<host>` TXT record now instead of waiting for the sweep; at most once per 10 s per host (`429 rate_limited`). Answer: the host view. Host views also carry `managed_by` (`apply` for hosts created by apply), `redirect_to` (redirect-only host: `308` to that host, path kept), `dns_records` (`{name, type, value, purpose}`) and `tls`, each left out when empty.
+
 ### Schedules and queue
 
 | Method | Path | Scope | Body → response |
@@ -336,8 +360,8 @@ Each code is explained in [Error reasons](reference/errors.md#control-api-codes)
 |---|---|
 | `unauthorized` | 401 |
 | `insufficient_scope`, `quota_exceeded`, `trigger_not_allowed`, `binding_not_allowed`, `host_not_allowed`, `reserved` (the system tenant), `scratch_source_reserved` (a system service as the source of a switch or `copy_data`) | 403 |
-| `not_found` | 404 |
-| `archive_gone` | 410 |
+| `not_found`, `version_not_found` | 404 |
+| `archive_gone`, `upload_expired` | 410 |
 | `egress_denied` (`from-url`: the egress rules refuse the URL or a redirect hop) | 403 |
 | `fetch_failed` (`from-url`: unreachable, too many redirects, timed out or a non-2xx answer) | 502 |
 | `backup_running`, `slug_taken`, `host_taken`, `host_cooldown`, `topic_exists`, `version_not_ready`, `tenant_not_empty`, `project_slug_taken`, `project_not_empty` (also with topics), `environment_in_use` (also with topics), `sdk_release_exists`, `switch_in_progress`, `rollback_target_gone`, `branch_exists`, `not_a_branch`, `migration_failed`, `migration_drift`, `migration_out_of_order`, `migration_timeout`, `transaction_control_forbidden`, `activate_with_migrations_needs_build`, `migrations_already_set`, `migrations_from_source`, `version_is_live` | 409 |
@@ -345,6 +369,9 @@ Each code is explained in [Error reasons](reference/errors.md#control-api-codes)
 | `too_large`, `storage_quota`, `egress_quota`, `copy_data_too_large`, `result_too_large` | 413 |
 | `sql_error`, `sql_not_authorized`, `sql_result_too_large`, `kv_not_integer`, `kv_overflow` (guest data, e.g. on export) | 422 |
 | `sql_not_readonly` | 422 |
+| `assets_rules_invalid`, `asset_hash_mismatch`, `secrets_missing`, `compat_flag_unknown`, `compat_date_unsupported` | 422 |
+| `assets_incomplete`, `apply_partial` | 409 |
+| `egress_port_not_allowed` | 403 |
 | `sql_busy`, `sql_timeout` | 503 |
 | `runtime_mismatch`, `branch_name_invalid`, `preview_policy`, `scratch_ttl_too_long`, `validation_failed`, `invalid_artifact`, `missing_export` (a durable WASM service without `socket-handler`), `limit_exceeds_plan`, `schedule_too_frequent`, `idempotency_mismatch`, `no_rpc_surface`, `sdk_contract_missing`, `sdk_unchecked_caller` | 422 |
 | `range_not_satisfiable` | 416 |

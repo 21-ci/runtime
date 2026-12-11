@@ -227,6 +227,21 @@ const DEFS: &[Def] = &[
         ),
     },
     Def {
+        name: "apply_service",
+        title: "Apply a declarative service manifest",
+        description: "Make a service match a manifest: compatibility date/flags, vars, limits, egress, access, schedules, topics, consumers, domains, then optionally make `activate_version` live. Absent keys are left as is, `null` resets to the default. Always run with `dry_run: true` first and show the diff. `prune` deletes schedules, consumers and domains earlier created by apply that the manifest no longer lists. A failure after some writes is `apply_partial` (the live version is not switched). Secret values never appear.",
+        scopes: &[Scope::ServicesWrite],
+        kind: Kind::Update,
+        schema: concat!(
+            r#"{"type":"object","properties":{"#,
+            service_prop!(),
+            r#","manifest":{"type":"object","description":"Keys: compatibility_date, compatibility_flags, profile, access, vars, secrets_required, limits, egress{allowed_hosts,denied_hosts,tcp_ports}, ws, durable, triggers, schedules[{id,kind,cron,every_seconds,timezone,payload,enabled}], topics[{name}], consumers[{topic,group,max_batch,max_retries,dlq}], domains[{host,tls,dns,redirect_from}]."},
+            "activate_version":{"type":"integer","minimum":1,"description":"Version to make live after every other step (needs deploy scope)."},
+            "prune":{"type":"boolean","description":"Delete apply-managed schedules, consumers and domains missing from the manifest."},
+            "dry_run":{"type":"boolean","description":"Validate and return the diff; change nothing."}},"required":["service","manifest"],"additionalProperties":false}"#
+        ),
+    },
+    Def {
         name: "delete_service",
         title: "Delete a service",
         description: "Permanently delete a service with its versions, env, secrets, schedules and hosts. Its data (KV, SQL, blobs) is deleted too unless keep_data is true. Cannot be undone.",
@@ -1204,6 +1219,14 @@ impl Tools {
                     .await
             }
             "update_service" => self.update_service(c, &a).await,
+            "apply_service" => {
+                a.only(&["service", "manifest", "activate_version", "prune", "dry_run"])?;
+                let id = self.service(c, &a).await?;
+                let dry = a.opt_bool("dry_run")?.unwrap_or(false);
+                let path = format!("/v1/services/{id}/apply{}", if dry { "?dry_run=1" } else { "" });
+                self.send_json(c, Method::POST, &path, &[], &a.pick(&["manifest", "activate_version", "prune"]))
+                    .await
+            }
             "delete_service" => {
                 a.only(&["service", "keep_data"])?;
                 let id = self.service(c, &a).await?;
@@ -2042,7 +2065,7 @@ mod tests {
             }
             assert!(!d.description.is_empty() && !d.title.is_empty());
         }
-        assert_eq!(DEFS.len(), 48, "the documented tool set");
+        assert_eq!(DEFS.len(), 49, "the documented tool set");
     }
 
     /// The event tools carry the scope of the REST route they replay, and `read_topic` tells the

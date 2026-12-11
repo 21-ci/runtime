@@ -15,6 +15,9 @@
 #![warn(clippy::await_holding_lock, clippy::mem_forget, clippy::undocumented_unsafe_blocks)]
 
 pub mod app_bundle;
+pub mod apply;
+pub mod assets;
+pub mod assets_serve;
 pub mod auth;
 pub mod backups;
 pub mod branches;

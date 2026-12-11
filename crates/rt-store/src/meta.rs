@@ -4496,6 +4496,24 @@ impl SqliteMetaStore {
             .await
     }
 
+    /// `(id, managed_by)` of the service's schedules whose marker starts with `prefix`.
+    pub async fn schedules_managed_prefixed(&self, service: ServiceId, prefix: &str) -> Result<Vec<(ScheduleId, String)>> {
+        let like = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT id, managed_by FROM schedules WHERE service_id = ?1 AND managed_by LIKE ?2 ESCAPE '\\' ORDER BY id",
+                )?;
+                let rows = st
+                    .query_map(params![service.to_string(), like], |r| {
+                        Ok((parse_col::<ScheduleId>(&r.get::<_, String>(0)?, 0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
     /// `(managed_by, redirect_to)` of a host mapping; `None` when the host is unknown.
     pub async fn host_project_fields(&self, host: &str) -> Result<Option<(Option<String>, Option<String>)>> {
         let host = host.to_string();
@@ -4691,6 +4709,22 @@ impl SqliteMetaStore {
                     |r| r.get(0),
                 )?;
                 Ok(n.max(0) as u64)
+            })
+            .await
+    }
+
+    /// Every active host with its owner tenant (the hosts that need a certificate).
+    pub async fn hosts_active_with_tenant(&self) -> Result<Vec<(String, TenantId)>> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT h.host, s.tenant_id FROM hosts h JOIN services s ON s.id = h.service_id \
+                     WHERE h.status = 'active' ORDER BY h.host",
+                )?;
+                let rows = st
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, parse_col(&r.get::<_, String>(1)?, 1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
             })
             .await
     }

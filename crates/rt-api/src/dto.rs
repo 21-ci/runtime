@@ -723,6 +723,8 @@ pub struct UploadQuery {
     pub close_sockets: Option<String>,
     /// `lazy` | `eager`.
     pub compile: Option<String>,
+    /// `aup_…` asset upload session to attach to the new version.
+    pub assets: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, IntoParams)]
