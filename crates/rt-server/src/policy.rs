@@ -106,6 +106,10 @@ impl TenantPolicy for PlanPolicy {
         Some(limit.saturating_sub(self.storage_used(tenant)))
     }
 
+    fn egress_tcp_ports(&self, tenant: TenantId) -> Vec<u16> {
+        self.plans.plan_arc(tenant).egress_tcp_ports.clone()
+    }
+
     fn record_egress(&self, tenant: TenantId, service: ServiceId, bytes: u64) {
         self.quotas.record(
             tenant,

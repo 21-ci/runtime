@@ -62,6 +62,7 @@ const {
   SetPrototypeHas,
   StringFromCharCode,
   StringPrototypeCharCodeAt,
+  StringPrototypeSlice,
   StringPrototypeSplit,
   StringPrototypeStartsWith,
   StringPrototypeToLowerCase,
@@ -158,6 +159,12 @@ const {
   op_rt_ws_client_send,
   op_rt_ws_client_recv,
   op_rt_ws_client_close,
+  op_rt_tcp_connect,
+  op_rt_tcp_read,
+  op_rt_tcp_write,
+  op_rt_tcp_start_tls,
+  op_rt_tcp_shutdown,
+  op_rt_tcp_close,
 } = ops;
 
 const loadExtScript = core.loadExtScript;
@@ -196,7 +203,7 @@ const cryptoMod = loadExtScript("ext:deno_crypto/00_crypto.js");
 const { Request } = requestMod;
 const { Response } = responseMod;
 const { Headers } = headersMod;
-const { ReadableStream } = streams;
+const { ReadableStream, WritableStream } = streams;
 
 function defineGlobal(name, value) {
   ObjectDefineProperty(globalThis, name, {
@@ -2184,6 +2191,273 @@ for (const name of ["open", "message", "error", "close"]) {
 defineGlobal("WebSocket", RtWebSocket);
 
 // ---------------------------------------------------------------------------------------------
+// Outbound TCP: cloudflare:sockets / std:sockets/tcp `connect()` (docs/design/project-config.md 10)
+// ---------------------------------------------------------------------------------------------
+
+const TCP_CHUNK = 65536;
+
+function tcpTarget(address) {
+  let host;
+  let port;
+  if (typeof address === "string") {
+    const m = address.lastIndexOf(":");
+    if (m <= 0) {
+      throw new TypeError("connect: address is host:port");
+    }
+    host = StringPrototypeSlice(address, 0, m);
+    port = Number(StringPrototypeSlice(address, m + 1));
+  } else if (address !== null && typeof address === "object") {
+    host = address.hostname;
+    port = address.port;
+  } else {
+    throw new TypeError("connect: address is host:port or { hostname, port }");
+  }
+  if (typeof host !== "string" || host === "") {
+    throw new TypeError("connect: hostname is a non-empty string");
+  }
+  if (!NumberIsSafeInteger(port) || port < 1 || port > 65535) {
+    throw new TypeError("connect: port is 1-65535");
+  }
+  return { host, port };
+}
+
+function tcpBytes(chunk) {
+  if (chunk instanceof Uint8Array) {
+    return chunk;
+  }
+  if (ArrayBufferIsView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk);
+  }
+  throw new TypeError("a socket writes ArrayBuffer or ArrayBufferView chunks");
+}
+
+class RtTcpSocket {
+  #conn; // promise of { rid, remote, local }
+  #rid = -1;
+  #opened;
+  #closed;
+  #closeOk;
+  #closeFail;
+  #done = false;
+  #mode;
+  #host;
+  #allowHalfOpen;
+  #readable;
+  #writable;
+  #upgraded = false;
+  #readDone = false;
+  #writeDone = false;
+
+  constructor(host, mode, allowHalfOpen, conn) {
+    this.#host = host;
+    this.#mode = mode;
+    this.#allowHalfOpen = allowHalfOpen;
+    this.#conn = conn;
+    this.#closed = new Promise((ok, fail) => {
+      this.#closeOk = ok;
+      this.#closeFail = fail;
+    });
+    PromisePrototypeThen(this.#closed, undefined, () => {});
+    this.#opened = PromisePrototypeThen(
+      conn,
+      (r) => {
+        this.#rid = r.rid;
+        return ObjectFreeze({ __proto__: null, remoteAddress: r.remote, localAddress: r.local });
+      },
+      (e) => {
+        const err = coded(e);
+        this.#finish(err);
+        throw err;
+      },
+    );
+    // A failed connect is reported through `opened`/`closed` and the streams; never as an
+    // unhandled rejection of its own.
+    PromisePrototypeThen(this.#opened, undefined, () => {});
+    const self = this;
+    this.#readable = new ReadableStream(
+      {
+        async pull(controller) {
+          if (self.#upgraded) {
+            controller.error(new Error("socket_closed"));
+            return;
+          }
+          try {
+            await self.#opened;
+            const chunk = await op_rt_tcp_read(self.#rid, TCP_CHUNK);
+            if (TypedArrayPrototypeGetByteLength(chunk) === 0) {
+              self.#readDone = true;
+              controller.close();
+              if (!self.#allowHalfOpen) {
+                self.#shutdownAll();
+              } else if (self.#writeDone) {
+                self.#shutdownAll();
+              }
+              return;
+            }
+            controller.enqueue(chunk);
+          } catch (e) {
+            const err = coded(e);
+            controller.error(err);
+            self.#finish(err);
+          }
+        },
+        cancel() {
+          if (self.#upgraded) {
+            return undefined;
+          }
+          self.#readDone = true;
+          if (!self.#allowHalfOpen || self.#writeDone) {
+            return self.#shutdownAll();
+          }
+          return undefined;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    this.#writable = new WritableStream({
+      async write(chunk) {
+        if (self.#upgraded) {
+          throw new Error("socket_closed");
+        }
+        const bytes = tcpBytes(chunk);
+        try {
+          await self.#opened;
+          await op_rt_tcp_write(self.#rid, bytes);
+        } catch (e) {
+          const err = coded(e);
+          self.#finish(err);
+          throw err;
+        }
+      },
+      async close() {
+        if (self.#upgraded) {
+          return;
+        }
+        self.#writeDone = true;
+        try {
+          await self.#opened;
+          await op_rt_tcp_shutdown(self.#rid);
+        } catch (e) {
+          throw coded(e);
+        }
+        if (!self.#allowHalfOpen || self.#readDone) {
+          await self.#shutdownAll();
+        }
+      },
+      abort() {
+        if (self.#upgraded) {
+          return undefined;
+        }
+        return self.#shutdownAll();
+      },
+    });
+  }
+
+  get readable() {
+    return this.#readable;
+  }
+
+  get writable() {
+    return this.#writable;
+  }
+
+  get opened() {
+    return this.#opened;
+  }
+
+  get closed() {
+    return this.#closed;
+  }
+
+  get upgraded() {
+    return this.#upgraded;
+  }
+
+  get secureTransport() {
+    return this.#mode === "starttls" ? (this.#upgraded ? "on" : "starttls") : this.#mode;
+  }
+
+  #finish(err) {
+    if (this.#done) {
+      return;
+    }
+    this.#done = true;
+    if (err === undefined) {
+      this.#closeOk(undefined);
+    } else {
+      this.#closeFail(err);
+    }
+  }
+
+  async #shutdownAll() {
+    if (this.#done) {
+      return;
+    }
+    try {
+      await this.#opened;
+      await op_rt_tcp_close(this.#rid);
+    } catch (_) {
+      // already closed or never opened: `closed` reports it
+    }
+    this.#finish(undefined);
+  }
+
+  async close() {
+    if (this.#upgraded) {
+      return;
+    }
+    await this.#shutdownAll();
+  }
+
+  startTls() {
+    if (this.#mode !== "starttls") {
+      throw new TypeError('startTls() needs secureTransport: "starttls"');
+    }
+    if (this.#upgraded) {
+      throw new TypeError("startTls() was already called");
+    }
+    if (this.#readable.locked || this.#writable.locked) {
+      throw new TypeError("startTls(): release the reader and the writer first");
+    }
+    this.#upgraded = true;
+    const conn = PromisePrototypeThen(this.#conn, async (r) => {
+      await op_rt_tcp_start_tls(r.rid);
+      return r;
+    });
+    const next = new RtTcpSocket(this.#host, "on", this.#allowHalfOpen, conn);
+    // The old object is finished once the new one closes.
+    PromisePrototypeThen(
+      next.closed,
+      () => this.#finish(undefined),
+      (e) => this.#finish(e),
+    );
+    return next;
+  }
+}
+ObjectFreeze(RtTcpSocket.prototype);
+
+function tcpConnect(address, options) {
+  const { host, port } = tcpTarget(address);
+  let mode = "off";
+  let allowHalfOpen = false;
+  if (options !== undefined && options !== null) {
+    if (options.secureTransport !== undefined) {
+      mode = String(options.secureTransport);
+      if (mode !== "off" && mode !== "on" && mode !== "starttls") {
+        throw new TypeError('secureTransport is "off", "on" or "starttls"');
+      }
+    }
+    allowHalfOpen = options.allowHalfOpen === true;
+  }
+  return new RtTcpSocket(host, mode, allowHalfOpen, op_rt_tcp_connect(host, port, mode));
+}
+
+const tcpApi = ObjectFreeze({ __proto__: null, connect: tcpConnect });
+
+// ---------------------------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------------------------
 
@@ -2721,6 +2995,7 @@ ObjectDefineProperty(globalThis, "__rt", {
     platform,
     sqlite,
     sockets: socketsApi,
+    tcp: tcpApi,
     durable: durableApi,
     storage: storageApi,
   }),

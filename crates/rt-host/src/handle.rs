@@ -72,6 +72,11 @@ pub trait TenantPolicy: Send + Sync {
     fn egress_bytes_left(&self, tenant: TenantId) -> Option<u64>;
     /// Bytes left in the tenant's storage quota (KV + SQL + blobs; `None` = unlimited).
     fn storage_bytes_left(&self, tenant: TenantId) -> Option<u64>;
+    /// Plan `egress_tcp_ports`: the ports `connect()` may use at most (empty = none).
+    fn egress_tcp_ports(&self, tenant: TenantId) -> Vec<u16> {
+        let _ = tenant;
+        Vec::new()
+    }
     /// Account the egress bytes a finished task received.
     fn record_egress(&self, tenant: TenantId, service: ServiceId, bytes: u64);
     /// Account guest CPU a task used after its outcome was delivered (the tail of a streamed
@@ -161,7 +166,8 @@ impl HostServices {
                 _ => Default::default(),
             },
         };
-        cfg.egress_policy = EgressPolicy::from_rules(&rules, deny);
+        let plan_tcp = policy.map(|p| p.egress_tcp_ports(tenant)).unwrap_or_default();
+        cfg.egress_policy = EgressPolicy::from_rules(&rules, deny).with_tcp_ports(&rules, &plan_tcp);
         if let Some(p) = policy {
             cfg.egress_quota_left = p.egress_bytes_left(tenant);
             cfg.facade_limits.storage_bytes_left = p.storage_bytes_left(tenant);
@@ -357,6 +363,8 @@ struct Inner {
     accepted: Mutex<Option<String>>,
     /// The task's request offered a WebSocket upgrade: only then may it `accept`.
     upgrade_offered: bool,
+    /// Open-socket slots of `connect()` (created on first use).
+    tcp_sockets: std::sync::OnceLock<crate::egress_tcp::TcpSockets>,
 }
 
 impl Drop for Inner {
@@ -443,6 +451,7 @@ impl HostHandle {
                 log_dropped: AtomicU64::new(0),
                 system_logs: AtomicU32::new(0),
                 env: OnceCell::new(),
+                tcp_sockets: std::sync::OnceLock::new(),
                 storage_left,
                 tail_cpu_ns: AtomicU64::new(0),
                 detached,
@@ -633,6 +642,33 @@ impl HostHandle {
                 "the WebSocket did not connect within the task's time",
             )),
         }
+    }
+
+    /// Guest `connect()` (`cloudflare:sockets`): a guarded TCP socket to `host:port`
+    /// (`egress_tcp::TcpEgress::connect`). Bytes count toward the task's egress usage; the socket
+    /// closes when it is dropped, at the latest when the task's handle is.
+    pub async fn tcp_connect(
+        &self,
+        host: &str,
+        port: u16,
+        mode: crate::egress_tcp::TcpMode,
+    ) -> Result<crate::egress_tcp::GuardedTcp, crate::egress_tcp::TcpError> {
+        use crate::egress_tcp::TcpError;
+        let i = &self.inner;
+        if i.detached {
+            return Err(TcpError::Denied);
+        }
+        let tcp = i.services.deps.egress.tcp().ok_or(TcpError::Disabled)?;
+        let sockets = i.tcp_sockets.get_or_init(|| tcp.task_sockets()).clone();
+        let budget =
+            EgressBudget::shared(0, i.concurrency.clone(), i.usage.clone(), i.ctx.deadline).for_tenant(i.ctx.tenant);
+        let r = tcp.connect(&i.cfg.egress_policy, &budget, &sockets, host, port, mode).await;
+        if let Err(e) = &r {
+            if matches!(e, TcpError::Denied | TcpError::PortDenied) {
+                self.log_system(LogLevel::Warn, format!("egress denied: {host}:{port}"));
+            }
+        }
+        r
     }
 
     /// `std:services` `call(slug, request)`.

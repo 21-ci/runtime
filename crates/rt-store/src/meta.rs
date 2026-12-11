@@ -245,6 +245,10 @@ pub struct TenantCounts {
 #[async_trait]
 pub trait MetaStore: Send + Sync {
     /// Applied schema version.
+    /// Compat settings of a service (flags enable `nodejs_compat`).
+    async fn service_compat(&self, _id: ServiceId) -> Result<ServiceCompat> {
+        Ok(ServiceCompat::default())
+    }
     async fn schema_version(&self) -> Result<u32>;
 
     // ---- tenants & keys ----------------------------------------------------------------------
@@ -1592,6 +1596,10 @@ fn clamp_i64(v: u64) -> i64 {
 
 #[async_trait]
 impl MetaStore for SqliteMetaStore {
+    async fn service_compat(&self, id: ServiceId) -> Result<ServiceCompat> {
+        SqliteMetaStore::service_compat(self, id).await
+    }
+
     async fn schema_version(&self) -> Result<u32> {
         self.db
             .read(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?))

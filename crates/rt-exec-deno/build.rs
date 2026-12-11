@@ -143,6 +143,12 @@ stub_ops! {
     asynchronous op_rt_stream_append(_a, _b);
     asynchronous op_rt_stream_read(_a);
     asynchronous op_rt_stream_info(_a);
+    asynchronous op_rt_tcp_connect(_a, _b, _c);
+    asynchronous op_rt_tcp_read(_a, _b);
+    asynchronous op_rt_tcp_write(_a, _b);
+    asynchronous op_rt_tcp_start_tls(_a);
+    asynchronous op_rt_tcp_shutdown(_a);
+    asynchronous op_rt_tcp_close(_a);
 }
 
 // Same order as `rt_ext` in `src/exts.rs`.
@@ -236,6 +242,12 @@ deno_core::extension!(
         op_rt_stream_append,
         op_rt_stream_read,
         op_rt_stream_info,
+        op_rt_tcp_connect,
+        op_rt_tcp_read,
+        op_rt_tcp_write,
+        op_rt_tcp_start_tls,
+        op_rt_tcp_shutdown,
+        op_rt_tcp_close,
     ],
 );
 

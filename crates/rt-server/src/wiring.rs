@@ -1647,8 +1647,12 @@ pub async fn start_with(
     let guest_guard_cfg = guard_cfg.clone();
     #[cfg(debug_assertions)]
     let guest_guard_cfg = rt_host::local_test_origin::apply_to_guests(guest_guard_cfg);
+    let tcp = Arc::new(rt_host::TcpEgress::new(
+        rt_host::TcpEgressConfig::from_config(&cfg.egress, &guest_guard_cfg),
+        denylist.clone(),
+    ));
     let egress: Arc<dyn EgressGuard> =
-        Arc::new(GuardedEgress::new(guest_guard_cfg, denylist.clone()).with_metrics(metrics.clone()));
+        Arc::new(GuardedEgress::new(guest_guard_cfg, denylist.clone()).with_metrics(metrics.clone()).with_tcp(tcp));
     let archives: Arc<dyn rt_api::ArchiveFetcher> = opts.archive_fetcher.clone().unwrap_or_else(|| {
         let guard = GuardedEgress::new(crate::archive_fetch::archive_guard_config(&guard_cfg), denylist.clone())
             .with_metrics(metrics.clone());
