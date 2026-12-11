@@ -168,6 +168,9 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           title="Nightly security scan failed"
+          # `gh issue create --label` fails when the label does not exist; --force makes this idempotent.
+          gh label create security --force -R "$GITHUB_REPOSITORY" --color D93F0B \
+            --description "Security scan findings and advisories"
           num=$(gh issue list -R "$GITHUB_REPOSITORY" --state open --label security --search "in:title \"$title\"" \
             --json number -q '.[0].number')
           if [ -n "$num" ]; then
