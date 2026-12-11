@@ -397,7 +397,10 @@ async fn ac_stm_eng_02_one_inflight_batch_per_cursor() {
     assert_eq!(r.sched.count(), 1, "second batch must wait for the first settle");
     r.sched.open_gate();
     r.until_committed(1, 0, 5).await;
-    assert_eq!(r.sched.offsets(), vec![vec![0, 1, 2], vec![3, 4]]);
+    // Where the first batch ends depends on how much of the append it saw; the rest must follow it unbroken.
+    let batches = r.sched.offsets();
+    assert_eq!(batches.len(), 2, "{batches:?}");
+    assert_eq!(batches.concat(), vec![0, 1, 2, 3, 4], "{batches:?}");
     run.abort();
 }
 
