@@ -25,7 +25,7 @@ pub use queue_engine::{
 pub use ratelimit::ShardedBucket;
 pub use routes::{normalize_host, Route, RouteMatch, RouteResolver, RouteTable};
 pub use schedules::{
-    jitter, next_fire, normalize_cron, validate_kind, PersistNextDue, ScheduleEngine, ScheduleError, ScheduleStats,
+    fire_id, jitter, next_fire, normalize_cron, validate_kind, FireLedger, PersistNextDue, ScheduleEngine, ScheduleError, ScheduleStats,
     ScheduleTaskFactory, MAX_INTERVAL_SECONDS,
 };
 pub use sockets::{

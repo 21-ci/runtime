@@ -1619,6 +1619,72 @@
       }
     }
   },
+  "cluster": {
+    "help": "Multi-node cluster (active-passive failover). `enabled` is set by create/join and persisted under <data_dir>/cluster",
+    "keys": {
+      "enabled": {
+        "type": "bool",
+        "default": false,
+        "help": "Run as a cluster member",
+        "profile_scoped": false
+      },
+      "peer_listen": {
+        "type": "string",
+        "default": "0.0.0.0:7946",
+        "help": "mTLS peer listener (host:port)",
+        "profile_scoped": false
+      },
+      "advertise_addr": {
+        "type": "string",
+        "default": "",
+        "help": "host:port peers use to reach this node (IP or DNS name); required when enabled",
+        "profile_scoped": false
+      },
+      "region": {
+        "type": "string",
+        "default": "",
+        "help": "Region label",
+        "profile_scoped": false
+      },
+      "zone": {
+        "type": "string",
+        "default": "",
+        "help": "Zone label",
+        "profile_scoped": false
+      },
+      "priority": {
+        "type": "int",
+        "default": 50,
+        "min": 0,
+        "max": 100,
+        "help": "Leadership priority: higher wins when healthy and caught up",
+        "profile_scoped": false
+      },
+      "role": {
+        "type": "enum",
+        "enum": [
+          "voter",
+          "replica",
+          "witness"
+        ],
+        "default": "voter",
+        "help": "Node role",
+        "profile_scoped": false
+      },
+      "heartbeat_ms": {
+        "type": "int",
+        "default": 500,
+        "help": "Heartbeat interval in ms (100..=10000)",
+        "profile_scoped": false
+      },
+      "election_timeout_ms": {
+        "type": "int",
+        "default": 4000,
+        "help": "Election timeout in ms (>= 4 x heartbeat, <= 60000)",
+        "profile_scoped": false
+      }
+    }
+  },
   "plans": {
     "help": "Tenant plan definitions: [plans.<name>]. A `free` plan always exists",
     "keys": {},

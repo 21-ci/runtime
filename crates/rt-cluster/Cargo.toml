@@ -24,7 +24,8 @@ openraft.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 tokio-rustls.workspace = true
-x509-parser.workspace = true
+tower.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
 axum.workspace = true
 hyper.workspace = true
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio", "server"] }
@@ -39,6 +40,7 @@ thiserror.workspace = true
 tracing.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
 arc-swap.workspace = true
+futures-util.workspace = true
 rand.workspace = true
 
 [dev-dependencies]

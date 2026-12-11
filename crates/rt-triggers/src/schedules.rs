@@ -27,6 +27,7 @@ use rt_sched::{BoxFuture, Clock, Scheduler};
 use rt_sec::PlanSource;
 use rt_types::{Schedule, ScheduleId, ScheduleKind, TenantId, TriggerKind, UnixMs};
 use thiserror::Error;
+use rt_types::cluster::Epoch;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -184,6 +185,23 @@ pub struct ScheduleEngine {
     metrics: Option<Arc<rt_obs::Metrics>>,
     persist: Option<PersistNextDue>,
     plans: Option<Arc<dyn PlanSource>>,
+    fence: Option<Arc<rt_store::EpochFence>>,
+    ledger: Option<Arc<dyn FireLedger>>,
+    /// Armed leader epoch (`0` = disarmed; real epochs start at 1). A standalone engine (no fence
+    /// or ledger) starts permanently armed (`u64::MAX`); cluster wiring starts it disarmed.
+    armed: AtomicU64,
+    deduped: AtomicU64,
+}
+
+/// Shared record of fired slots. `claim` atomically records `fire_id` together with the
+/// schedule's next due time (one transaction) and returns `false` when it was already recorded.
+pub trait FireLedger: Send + Sync {
+    fn claim(&self, fire_id: &str, next_due_ms: UnixMs) -> bool;
+}
+
+/// `<schedule_id>@<scheduled_for_secs>`: the identity of one fire, sent as `x-rt-fire-id`.
+pub fn fire_id(id: ScheduleId, scheduled_ms: UnixMs) -> String {
+    format!("{id}@{}", scheduled_ms.div_euclid(1000))
 }
 
 fn trigger_of(kind: &ScheduleKind) -> TriggerKind {
@@ -284,6 +302,48 @@ impl ScheduleEngine {
             metrics: None,
             persist: None,
             plans: None,
+            fence: None,
+            ledger: None,
+            armed: AtomicU64::new(u64::MAX),
+            deduped: AtomicU64::new(0),
+        }
+    }
+
+    /// Fence fires with the node's epoch fence: a stale armed epoch never fires.
+    pub fn with_fence(mut self, fence: Arc<rt_store::EpochFence>) -> Self {
+        self.fence = Some(fence);
+        self.armed.store(0, Ordering::Release);
+        self
+    }
+
+    /// Claim every fire id in `ledger` before submitting; a recorded id is skipped.
+    pub fn with_fire_ledger(mut self, ledger: Arc<dyn FireLedger>) -> Self {
+        self.ledger = Some(ledger);
+        self.armed.store(0, Ordering::Release);
+        self
+    }
+
+    /// Start firing as the leader of `epoch`.
+    pub fn arm(&self, epoch: Epoch) {
+        self.armed.store(epoch.0.max(1), Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// Stop firing (leadership lost). Ticks keep moving on the grid without firing.
+    pub fn disarm(&self) {
+        self.armed.store(0, Ordering::Release);
+        self.wake.notify_one();
+    }
+
+    /// Whether a fire may be submitted now: armed and not fenced.
+    fn may_fire(&self) -> bool {
+        let e = self.armed.load(Ordering::Acquire);
+        if e == 0 {
+            return false;
+        }
+        match &self.fence {
+            Some(f) => f.check(Epoch(e)).is_ok(),
+            None => true,
         }
     }
 
@@ -455,11 +515,16 @@ impl ScheduleEngine {
                 .map(|e| (e.schedule.clone(), e.sched_ms, st.running.contains(&e.schedule.id)))
                 .collect()
         };
+        let may_fire = self.may_fire();
         for (schedule, sched_ms, running) in due {
             let id = schedule.id;
-            if running {
+            if !may_fire {
+                // Not the leader (or fenced): the tick passes without a fire or a claim.
+            } else if running {
                 // The previous run is still going: this tick is skipped (no overlap).
                 self.count_skipped(1);
+            } else if !self.claim_fire(&schedule, sched_ms) {
+                self.deduped.fetch_add(1, Ordering::Relaxed);
             } else {
                 match self.tasks.task_for(&schedule, sched_ms) {
                     Some(spec) if !self.plan_allows(spec.service.tenant, &schedule) => self.count_denied(),
@@ -487,12 +552,20 @@ impl ScheduleEngine {
                     let next = e.sched_ms;
                     drop(st);
                     self.count_skipped(extra);
-                    if let Some(p) = &self.persist {
+                    if let (true, Some(p)) = (may_fire, &self.persist) {
                         p(id, next);
                     }
                 }
             }
         }
+    }
+
+    /// Record the fire id of this slot (with the next due time) in the ledger; `false` = already
+    /// recorded, so the slot must not fire again.
+    fn claim_fire(&self, schedule: &Schedule, sched_ms: UnixMs) -> bool {
+        let Some(ledger) = &self.ledger else { return true };
+        let next = next_fire(&schedule.kind, sched_ms).ok().flatten().unwrap_or(i64::MAX / 2);
+        ledger.claim(&fire_id(schedule.id, sched_ms), next)
     }
 
     /// Next due time (scheduled time plus jitter) for introspection and tests.
@@ -513,6 +586,7 @@ impl ScheduleEngine {
             fires: self.fires.load(Ordering::Relaxed),
             skipped: self.skipped.load(Ordering::Relaxed),
             denied: self.denied.load(Ordering::Relaxed),
+            deduped: self.deduped.load(Ordering::Relaxed),
         }
     }
 }
@@ -527,6 +601,8 @@ pub struct ScheduleStats {
     /// Fires dropped because the tenant's plan no longer allows the trigger
     /// (`rt_schedule_denied_total`, [`ScheduleEngine::with_plans`]).
     pub denied: u64,
+    /// Fires skipped because their fire id was already recorded.
+    pub deduped: u64,
 }
 
 /// Builds the `TaskSpec` of a fire (resolves service config, limits, payload). Implemented by

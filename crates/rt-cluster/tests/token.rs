@@ -436,16 +436,15 @@ fn normalize_rejects_port_out_of_range() {
 #[test]
 fn normalize_rejects_longer_than_253_chars() {
     let label = "a".repeat(60);
-    let long = format!("{label}.{label}.{label}.{label}.example");
+    let long = format!("{label}.{label}.{label}.{label}.{label}");
     assert!(long.len() > 253);
     assert!(normalize_address(&long, 7946).is_err());
 }
 
 #[test]
 fn normalize_accepts_exactly_253_chars_domain() {
-    let label = "a".repeat(61);
-    // three 61-char labels + 3 dots = 186; one more dot + 66-char label = 253 total.
-    let name = format!("{label}.{label}.{label}.{}", "b".repeat(66));
+    // 63 + 63 + 63 + 61 chars + 3 dots = 253 total.
+    let name = format!("{}.{}.{}.{}", "a".repeat(63), "a".repeat(63), "a".repeat(63), "b".repeat(61));
     assert_eq!(name.len(), 253);
     assert!(normalize_address(&name, 7946).is_ok());
 }

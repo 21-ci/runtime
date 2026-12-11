@@ -12,6 +12,7 @@
 pub mod artifact;
 pub mod assets;
 pub mod backups;
+pub mod blob_pull;
 pub mod blocking;
 pub mod browse;
 pub mod data;
@@ -20,10 +21,12 @@ pub mod delayed;
 pub mod durable;
 pub mod error;
 pub mod faults;
+pub mod fence;
 pub mod import_check;
 pub mod meta;
 mod migrate;
 pub mod queue;
+pub mod replicate;
 pub mod snapshot;
 mod sqlutil;
 pub mod stream;
@@ -48,6 +51,7 @@ pub use delayed::{
 };
 pub use error::{Result, StoreError};
 pub use faults::{Fault, Faults};
+pub use fence::{EpochFence, FenceError};
 pub use meta::{
     AssetBlobRow, AssetEntry, AssetUploadRow, DnsRecordRow, DnsZoneRow, HostRelease, MetaStore, Page, PageReq,
     SecretMeta, SecretRef, SecretRefTarget, ServiceCompat, ServiceFilter, SqliteMetaStore, TelemetryCounts,
