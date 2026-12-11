@@ -150,6 +150,44 @@ fn collect(dir: &Path, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> 
     Ok(())
 }
 
+/// A project's code as the `{entry, files, imports?}` bundle: every source under `dir`, minus
+/// the `skip` directories (given relative to `dir`, e.g. the assets directory), with `entry`
+/// (relative to `dir`) and the `imports` of `21ci.toml`.
+pub fn bundle(dir: &Path, entry: &str, imports: &std::collections::BTreeMap<String, String>, skip: &[String]) -> Result<Artifact> {
+    let mut files = Vec::new();
+    collect(dir, "", &mut files).map_err(|e| CliError::usage(format!("{}: {e}", dir.display())))?;
+    files.retain(|f| {
+        !skip.iter().any(|s| {
+            let s = s.trim_start_matches("./").trim_end_matches('/');
+            !s.is_empty() && s != "." && (f == s || f.starts_with(&format!("{s}/")))
+        })
+    });
+    files.sort();
+    if !files.iter().any(|f| f == entry) {
+        return Err(CliError::usage(format!("main '{entry}' not found among the sources of {}", dir.display())));
+    }
+    let mut map = Map::new();
+    for rel in &files {
+        let p = dir.join(rel);
+        let text = fs::read_to_string(&p)
+            .map_err(|e| CliError::usage(format!("{}: {e} (sources must be UTF-8 text)", p.display())))?;
+        map.insert(rel.clone(), Value::String(text));
+    }
+    let mut b = Map::new();
+    b.insert("entry".into(), Value::String(entry.to_string()));
+    b.insert("files".into(), Value::Object(map));
+    if !imports.is_empty() {
+        b.insert("imports".into(), serde_json::to_value(imports).unwrap_or(Value::Null));
+    }
+    let bytes = serde_json::to_vec(&Value::Object(b)).map_err(|e| CliError::failed(format!("cannot encode the bundle: {e}")))?;
+    Ok(Artifact {
+        content_type: "application/json",
+        runtime: Runtime::Deno,
+        bytes,
+        default_slug: String::new(),
+    })
+}
+
 fn build_dir(dir: &Path) -> Result<Artifact> {
     let canon = fs::canonicalize(dir).map_err(|e| CliError::usage(format!("{}: {e}", dir.display())))?;
     let default_slug = slugify(

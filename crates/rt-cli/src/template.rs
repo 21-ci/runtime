@@ -18,15 +18,44 @@ pub enum Template {
     /// JavaScript component built with `jco componentize` (sample/wasm/js-componentize).
     #[value(name = "wasm-js")]
     WasmJs,
+    /// Astro static site plus a Functions handler, deployed with `21ci deploy`.
+    #[value(name = "astro-functions")]
+    AstroFunctions,
+    /// Single-page app with an `/api/*` handler.
+    #[value(name = "spa-api")]
+    SpaApi,
+    /// API with SQL migrations, a cron schedule and a queue consumer.
+    #[value(name = "api-sql-cron")]
+    ApiSqlCron,
+    /// Telegram bot webhook.
+    #[value(name = "telegram-bot")]
+    TelegramBot,
+    /// Handler calling an AI provider.
+    #[value(name = "ai")]
+    Ai,
+    /// WebSocket chat on a durable object.
+    #[value(name = "websocket")]
+    Websocket,
 }
 
 impl Template {
+    /// Templates driven by `21ci.toml` and `21ci deploy`.
+    pub fn is_project(self) -> bool {
+        !matches!(self, Template::Deno | Template::DenoKv | Template::WasmRust | Template::WasmJs)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Template::Deno => "deno",
             Template::DenoKv => "deno-kv",
             Template::WasmRust => "wasm-rust",
             Template::WasmJs => "wasm-js",
+            Template::AstroFunctions => "astro-functions",
+            Template::SpaApi => "spa-api",
+            Template::ApiSqlCron => "api-sql-cron",
+            Template::TelegramBot => "telegram-bot",
+            Template::Ai => "ai",
+            Template::Websocket => "websocket",
         }
     }
 }
@@ -80,8 +109,135 @@ pub fn files(template: Template, name: &str) -> Vec<File> {
         ],
         Template::WasmRust => wasm_rust(name),
         Template::WasmJs => wasm_js(name),
+        t => project(t, name),
     };
     v.sort_by(|a, b| a.path.cmp(&b.path));
+    v
+}
+
+const GITIGNORE: &str = ".dev.vars*\n!.dev.vars.example\nnode_modules\ndist\n.21ci\n";
+
+const SPA_API_MAIN: &str = r#"// API of the app: only /api/* reaches this handler (run_worker_first); everything else is a static asset.
+export default async function (req: Request): Promise<Response> {
+  const url = new URL(req.url);
+  if (url.pathname === "/api/hello") {
+    return Response.json({ message: "Hello from the API", at: new Date().toISOString() });
+  }
+  return Response.json({ error: "not found" }, { status: 404 });
+}
+"#;
+
+/// Today as `YYYY-MM-DD` (UTC).
+fn today() -> String {
+    let ms = crate::fmt::epoch_ms(std::time::SystemTime::now());
+    crate::fmt::ts_s(ms)[..10].to_string()
+}
+
+fn project(t: Template, name: &str) -> Vec<File> {
+    let date = today();
+    let head = format!("name = \"{name}\"\ncompatibility_date = \"{date}\"\n");
+    let (toml, vars_example, mut extra): (String, &str, Vec<File>) = match t {
+        Template::AstroFunctions => (
+            format!(
+                "{head}main = \"functions/main.ts\"\n\n[build]\ncommand = \"npm run build\"\nwatch_dir = [\"src\", \"functions\"]\n\n\
+                 [assets]\ndirectory = \"dist\"\nhtml_handling = \"auto-trailing-slash\"\nnot_found_handling = \"404-page\"\nrun_worker_first = [\"/api/*\"]\n\n\
+                 # [[domains]]\n# host = \"www.example.com\"\n"
+            ),
+            "# Secrets for `21ci dev` (copy to .dev.vars; never commit it)\n",
+            vec![
+                file("functions/main.ts", SPA_API_MAIN),
+                file(
+                    "package.json",
+                    format!("{{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"dev\": \"astro dev\",\n    \"build\": \"astro build\"\n  }},\n  \"dependencies\": {{\n    \"astro\": \"^5.0.0\"\n  }}\n}}\n"),
+                ),
+                file("astro.config.mjs", "import { defineConfig } from \"astro/config\";\n\nexport default defineConfig({});\n"),
+                file(
+                    "src/pages/index.astro",
+                    format!("---\n---\n<html lang=\"en\">\n  <head><meta charset=\"utf-8\" /><title>{name}</title></head>\n  <body>\n    <h1>{name}</h1>\n    <p>Static page served from assets; <a href=\"/api/hello\">/api/hello</a> runs a function.</p>\n  </body>\n</html>\n"),
+                ),
+            ],
+        ),
+        Template::SpaApi => (
+            format!(
+                "{head}main = \"api/main.ts\"\n\n[build]\ncommand = \"npm run build\"\nwatch_dir = [\"src\", \"api\"]\n\n\
+                 [assets]\ndirectory = \"dist\"\nnot_found_handling = \"single-page-application\"\nrun_worker_first = [\"/api/*\"]\n"
+            ),
+            "# Secrets for `21ci dev` (copy to .dev.vars; never commit it)\n",
+            vec![
+                file("api/main.ts", SPA_API_MAIN),
+                file(
+                    "package.json",
+                    format!("{{\n  \"name\": \"{name}\",\n  \"private\": true,\n  \"type\": \"module\",\n  \"scripts\": {{\n    \"dev\": \"vite\",\n    \"build\": \"vite build\"\n  }},\n  \"devDependencies\": {{\n    \"vite\": \"^6.0.0\"\n  }}\n}}\n"),
+                ),
+                file(
+                    "index.html",
+                    format!("<!doctype html>\n<html lang=\"en\">\n  <head><meta charset=\"utf-8\" /><title>{name}</title></head>\n  <body>\n    <div id=\"app\"></div>\n    <script type=\"module\" src=\"/src/main.js\"></script>\n  </body>\n</html>\n"),
+                ),
+                file(
+                    "src/main.js",
+                    "const res = await fetch(\"/api/hello\");\ndocument.querySelector(\"#app\").textContent = (await res.json()).message;\n",
+                ),
+            ],
+        ),
+        Template::ApiSqlCron => (
+            format!(
+                "{head}main = \"main.ts\"\n\n[[migrations]]\ndir = \"migrations\"\n\n[[schedules]]\nid = \"cleanup\"\nevery = \"1h\"\n\n\
+                 [queues]\ntopics = [{{ name = \"{name}.created\" }}]\nconsumers = [{{ topic = \"{name}.created\", group = \"worker\", max_retries = 5, dlq = true }}]\n"
+            ),
+            "# Secrets for `21ci dev` (copy to .dev.vars; never commit it)\n",
+            vec![
+                file(
+                    "main.ts",
+                    "import { sql } from \"std:sql\";\n\nexport default {\n  async fetch(req: Request): Promise<Response> {\n    const rows = await sql.query(\"SELECT id, title FROM items ORDER BY id\", []);\n    return Response.json({ items: rows });\n  },\n  async scheduled(): Promise<void> {\n    await sql.execute(\"DELETE FROM items WHERE done = 1\", []);\n  },\n  async queue(batch: { messages: unknown[] }): Promise<void> {\n    for (const _m of batch.messages) {\n      // handle one message\n    }\n  },\n};\n",
+                ),
+                file(
+                    "migrations/0001_init.sql",
+                    "CREATE TABLE IF NOT EXISTS items (\n  id INTEGER PRIMARY KEY,\n  title TEXT NOT NULL,\n  done INTEGER NOT NULL DEFAULT 0\n);\n",
+                ),
+            ],
+        ),
+        Template::TelegramBot => (
+            format!(
+                "{head}main = \"main.ts\"\n\n[secrets]\nrequired = [\"TELEGRAM_BOT_TOKEN\", \"TELEGRAM_WEBHOOK_SECRET\"]\n\n[egress]\nallowed_hosts = [\"api.telegram.org\"]\n"
+            ),
+            "TELEGRAM_BOT_TOKEN=123456:replace-me\nTELEGRAM_WEBHOOK_SECRET=replace-me\n",
+            vec![file(
+                "main.ts",
+                "// Telegram webhook: set it with setWebhook(url = <service URL>, secret_token = TELEGRAM_WEBHOOK_SECRET).\nexport default async function (req: Request): Promise<Response> {\n  if (req.method !== \"POST\") return new Response(\"ok\");\n  if (req.headers.get(\"x-telegram-bot-api-secret-token\") !== Deno.env.get(\"TELEGRAM_WEBHOOK_SECRET\")) {\n    return new Response(\"forbidden\", { status: 403 });\n  }\n  const update = await req.json();\n  const msg = update.message;\n  if (msg?.text) {\n    await fetch(`https://api.telegram.org/bot${Deno.env.get(\"TELEGRAM_BOT_TOKEN\")}/sendMessage`, {\n      method: \"POST\",\n      headers: { \"content-type\": \"application/json\" },\n      body: JSON.stringify({ chat_id: msg.chat.id, text: `you said: ${msg.text}` }),\n    });\n  }\n  return new Response(\"ok\");\n}\n",
+            )],
+        ),
+        Template::Ai => (
+            format!(
+                "{head}main = \"main.ts\"\n\n[limits]\nwall_time = \"120s\"\n\n[secrets]\nrequired = [\"OPENAI_API_KEY\"]\n\n[egress]\nallowed_hosts = [\"api.openai.com\", \"api.anthropic.com\"]\n"
+            ),
+            "OPENAI_API_KEY=sk-replace-me\n",
+            vec![file(
+                "main.ts",
+                "export default async function (req: Request): Promise<Response> {\n  const { prompt } = await req.json().catch(() => ({ prompt: \"\" }));\n  if (!prompt) return Response.json({ error: \"send {\\\"prompt\\\": \\\"...\\\"}\" }, { status: 400 });\n  const r = await fetch(\"https://api.openai.com/v1/chat/completions\", {\n    method: \"POST\",\n    headers: {\n      \"content-type\": \"application/json\",\n      authorization: `Bearer ${Deno.env.get(\"OPENAI_API_KEY\")}`,\n    },\n    body: JSON.stringify({ model: \"gpt-4o-mini\", messages: [{ role: \"user\", content: prompt }] }),\n  });\n  return Response.json(await r.json(), { status: r.status });\n}\n",
+            )],
+        ),
+        Template::Websocket => (
+            format!(
+                "{head}main = \"main.ts\"\ndurable = true\n\n[triggers]\nwebsocket = true\n\n[ws]\nallowed_origins = [\"https://chat.example.com\"]\n"
+            ),
+            "# Secrets for `21ci dev` (copy to .dev.vars; never commit it)\n",
+            vec![file(
+                "main.ts",
+                "// Chat room: see sample/apps/chat-room in the runtime repository for the full WebSocket handler contract.\nexport default async function (req: Request): Promise<Response> {\n  if (req.headers.get(\"upgrade\") !== \"websocket\") {\n    return new Response(\"connect with a WebSocket\", { status: 426 });\n  }\n  return new Response(null, { status: 101 });\n}\n",
+            )],
+        ),
+        Template::Deno | Template::DenoKv | Template::WasmRust | Template::WasmJs => unreachable!("not a project template"),
+    };
+    let mut v = vec![
+        file("21ci.toml", toml),
+        file(".dev.vars.example", vars_example),
+        file(".gitignore", GITIGNORE),
+        file(
+            "README.md",
+            format!("# {name}\n\n```bash\n21ci dev                 # local node, watch, redeploy\n21ci deploy --create    # build, upload assets, apply 21ci.toml\n```\n\nConfiguration is in `21ci.toml` (schema: `21ci config schema`; check: `21ci config check`).\n"),
+        ),
+    ];
+    v.append(&mut extra);
     v
 }
 
@@ -179,7 +335,18 @@ mod tests {
 
     #[test]
     fn every_template_has_files_and_none_mentions_deploy_sh() {
-        for t in [Template::Deno, Template::DenoKv, Template::WasmRust, Template::WasmJs] {
+        for t in [
+            Template::Deno,
+            Template::DenoKv,
+            Template::WasmRust,
+            Template::WasmJs,
+            Template::AstroFunctions,
+            Template::SpaApi,
+            Template::ApiSqlCron,
+            Template::TelegramBot,
+            Template::Ai,
+            Template::Websocket,
+        ] {
             let fs = files(t, "demo");
             assert!(!fs.is_empty());
             for f in &fs {
@@ -199,5 +366,26 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted);
+    }
+
+    #[test]
+    fn project_templates_write_a_valid_config_and_ignore_dev_vars() {
+        for t in [
+            Template::AstroFunctions,
+            Template::SpaApi,
+            Template::ApiSqlCron,
+            Template::TelegramBot,
+            Template::Ai,
+            Template::Websocket,
+        ] {
+            let fs = files(t, "demo");
+            let get = |p: &str| fs.iter().find(|f| f.path == p).unwrap_or_else(|| panic!("{} lacks {p}", t.as_str()));
+            let eff = crate::project::parse(&get("21ci.toml").content, None, "21ci.toml").unwrap();
+            assert_eq!(eff.slug, "demo");
+            assert!(get(".gitignore").content.contains(".dev.vars*\n!.dev.vars.example"));
+            get(".dev.vars.example");
+            let main = eff.p.main.clone().unwrap_or_else(|| "main.ts".into());
+            get(&main);
+        }
     }
 }
