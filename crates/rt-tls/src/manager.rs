@@ -578,8 +578,6 @@ mod tests {
         base: &str,
         max_orders: u32,
     ) -> (Arc<AcmeManager>, Arc<SqliteMetaStore>) {
-        let meta = SqliteMetaStore::open(&dir.join("meta.db")).unwrap();
-        let challenges = Challenges::new();
         let acme = AcmeConfig {
             enabled: true,
             directory_url: url.into(),
@@ -587,6 +585,18 @@ mod tests {
             max_orders_per_hour: max_orders,
             ..AcmeConfig::default()
         };
+        manager_with(dir, acme, base, 10, None)
+    }
+
+    fn manager_with(
+        dir: &std::path::Path,
+        acme: AcmeConfig,
+        base: &str,
+        max_certs: u32,
+        dns: Option<Arc<dyn ChallengeSink>>,
+    ) -> (Arc<AcmeManager>, Arc<SqliteMetaStore>) {
+        let meta = SqliteMetaStore::open(&dir.join("meta.db")).unwrap();
+        let challenges = Challenges::new();
         let m = AcmeManager::new(
             AcmeSettings {
                 acme,
@@ -594,12 +604,145 @@ mod tests {
             },
             meta.clone(),
             Arc::new(LocalSecrets::new(&MasterKey::generate())),
-            Arc::new(Plans(10)),
+            Arc::new(Plans(max_certs)),
             CertResolver::new(challenges.clone()),
             challenges,
-            None,
+            dns,
         );
         (m, meta)
+    }
+
+    /// Records TXT records; serves every name.
+    #[derive(Default)]
+    struct Dns {
+        puts: Mutex<Vec<(String, String)>>,
+        removed: Mutex<Vec<(String, String)>>,
+        deny: bool,
+    }
+    impl ChallengeSink for Dns {
+        fn serves(&self, _: &str) -> bool {
+            true
+        }
+        fn put_txt(&self, name: &str, value: &str) -> Result<(), &'static str> {
+            if self.deny {
+                return Err("zone_not_allowed");
+            }
+            self.puts.lock().push((name.into(), value.into()));
+            Ok(())
+        }
+        fn remove_txt(&self, name: &str, value: &str) {
+            self.removed.lock().push((name.into(), value.into()));
+        }
+    }
+
+    /// A CA that accepts the account and order, offers `offered` challenges for one authorization in
+    /// state `authz_status`, and ends the order as `invalid`.
+    async fn fake_ca(server: &MockServer, authz_status: &str, offered: &[&str]) {
+        let base = server.base_url();
+        let nonce = "nonce-1";
+        server
+            .mock_async(|when, then| {
+                when.method(GET).path("/directory");
+                then.status(200).json_body(serde_json::json!({
+                    "newNonce": format!("{base}/nonce"),
+                    "newAccount": format!("{base}/acct"),
+                    "newOrder": format!("{base}/order"),
+                }));
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(HEAD).path("/nonce");
+                then.status(200).header("replay-nonce", nonce);
+            })
+            .await;
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/acct");
+                then.status(201)
+                    .header("replay-nonce", nonce)
+                    .header("location", format!("{base}/acct/1"))
+                    .json_body(serde_json::json!({"status": "valid"}));
+            })
+            .await;
+        let order = |status: &str| {
+            serde_json::json!({
+                "status": status,
+                "authorizations": [format!("{base}/authz/1")],
+                "finalize": format!("{base}/fin"),
+                "identifiers": [{"type": "dns", "value": "x"}],
+            })
+        };
+        let created = order("pending");
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/order");
+                then.status(201)
+                    .header("replay-nonce", nonce)
+                    .header("location", format!("{base}/order/1"))
+                    .json_body(created.clone());
+            })
+            .await;
+        let ended = order("invalid");
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/order/1");
+                then.status(200).header("replay-nonce", nonce).json_body(ended.clone());
+            })
+            .await;
+        let challenges: Vec<_> = offered
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "type": t,
+                    "url": format!("{base}/chal/{t}"),
+                    "token": "tok",
+                    "status": "pending",
+                })
+            })
+            .collect();
+        let authz = serde_json::json!({
+            "identifier": {"type": "dns", "value": "x"},
+            "status": authz_status,
+            "challenges": challenges,
+        });
+        server
+            .mock_async(|when, then| {
+                when.method(POST).path("/authz/1");
+                then.status(200).header("replay-nonce", nonce).json_body(authz.clone());
+            })
+            .await;
+        for t in offered {
+            server
+                .mock_async(|when, then| {
+                    when.method(POST).path(format!("/chal/{t}"));
+                    then.status(200)
+                        .header("replay-nonce", nonce)
+                        .json_body(serde_json::json!({
+                            "type": t,
+                            "url": format!("{base}/chal/{t}"),
+                            "token": "tok",
+                            "status": "processing",
+                        }));
+                })
+                .await;
+        }
+    }
+
+    fn acme_with(url: &str, challenges: Vec<AcmeChallenge>) -> AcmeConfig {
+        AcmeConfig {
+            enabled: true,
+            directory_url: url.into(),
+            accept_terms: true,
+            challenges,
+            ..AcmeConfig::default()
+        }
+    }
+
+    async fn failed_reason(meta: &SqliteMetaStore, host: &str) -> String {
+        let r = meta.tls_cert_get(host).await.unwrap().unwrap();
+        assert_eq!(r.status, "failed");
+        r.last_error.unwrap()
     }
 
     #[test]
@@ -692,5 +835,233 @@ mod tests {
         assert!(!m.resolver().has("old.example.com"));
         assert!(meta.tls_cert_get("old.example.com").await.unwrap().is_none());
         assert!(m.state("old.example.com").is_none());
+    }
+
+    #[tokio::test]
+    async fn http01_order_ending_invalid_fails_cleans_up_and_stores_the_account() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["http-01", "dns-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Http01]);
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("order ended"));
+        assert_eq!(m.challenges().http_response("tok"), None);
+        assert!(meta.node_secret_get(ACCOUNT_SECRET).await.unwrap().is_some());
+        // The account is cached, and reloaded from its sealed copy once the cache is gone.
+        m.account().await.unwrap();
+        *m.account.lock().await = None;
+        m.account().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn alpn01_challenge_is_published_and_removed() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["tls-alpn-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::TlsAlpn01]);
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("order ended"));
+        assert!(m.challenges().alpn_cert("base.test").is_none());
+    }
+
+    #[tokio::test]
+    async fn dns01_records_txt_for_apex_and_wildcard_and_removes_them() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["dns-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Dns01]);
+        acme.base_domain_wildcard = true;
+        let dns = Arc::new(Dns::default());
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, Some(dns.clone()));
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("order ended"));
+        assert!(failed_reason(&meta, "*.base.test").await.contains("order ended"));
+        let puts = dns.puts.lock().clone();
+        assert_eq!(puts.len(), 2);
+        assert!(puts.iter().all(|(n, _)| n == "_acme-challenge.base.test"));
+        assert_eq!(*dns.removed.lock(), puts);
+    }
+
+    #[tokio::test]
+    async fn dns01_refused_by_the_zone_fails_the_order() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["dns-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Dns01]);
+        let dns = Arc::new(Dns {
+            deny: true,
+            ..Dns::default()
+        });
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, Some(dns));
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("zone_not_allowed"));
+    }
+
+    #[tokio::test]
+    async fn no_answerable_challenge_fails_the_order() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["dns-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        // dns-01 is the only offer but this node has no DNS server.
+        let acme = acme_with(
+            &server.url("/directory"),
+            vec![AcmeChallenge::Http01, AcmeChallenge::Dns01],
+        );
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("no usable challenge"));
+    }
+
+    #[tokio::test]
+    async fn invalid_authorization_fails_and_valid_one_is_skipped() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "invalid", &["http-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Http01]);
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        assert!(failed_reason(&meta, "base.test").await.contains("authorization is"));
+
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "valid", &["http-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Http01]);
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        // The authorization needed no challenge; the order still ends invalid.
+        assert!(failed_reason(&meta, "base.test").await.contains("order ended"));
+    }
+
+    #[tokio::test]
+    async fn order_cap_stops_the_pass() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["http-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let mut acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Http01]);
+        acme.base_domain_wildcard = true;
+        acme.max_orders_per_hour = 1;
+        let (m, meta) = manager_with(dir.path(), acme, "base.test", 10, None);
+        m.tick().await;
+        // `*.base.test` is dns-only, so it fails without a DNS server; the cap leaves one host unordered.
+        let rows = meta.tls_certs_list(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+    }
+
+    #[test]
+    fn pick_takes_the_first_preferred_offer_the_node_can_answer() {
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(
+            "http://127.0.0.1:1/dir",
+            vec![AcmeChallenge::Dns01, AcmeChallenge::TlsAlpn01, AcmeChallenge::Http01],
+        );
+        let (m, _) = manager_with(dir.path(), acme.clone(), "", 10, None);
+        let offers = [ChallengeType::Http01, ChallengeType::TlsAlpn01, ChallengeType::Dns01];
+        // Without DNS, dns-01 is skipped.
+        assert_eq!(
+            m.pick(&offers, false, "_acme-challenge.a"),
+            Some(ChallengeType::TlsAlpn01)
+        );
+        // Wildcards can only use dns-01.
+        assert_eq!(m.pick(&offers, true, "_acme-challenge.a"), None);
+        assert_eq!(
+            m.pick(&[ChallengeType::Http01], false, "n"),
+            Some(ChallengeType::Http01)
+        );
+        assert_eq!(m.pick(&[], false, "n"), None);
+        let (m, _) = manager_with(dir.path(), acme, "", 10, Some(Arc::new(Dns::default())));
+        assert_eq!(m.pick(&offers, true, "n"), Some(ChallengeType::Dns01));
+        assert_eq!(m.pick(&offers, false, "n"), Some(ChallengeType::Dns01));
+    }
+
+    #[tokio::test]
+    async fn plan_limit_counts_issued_certs_and_exempts_the_system_tenant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager_with(dir.path(), AcmeConfig::default(), "", 1, None);
+        let tenant = TenantId::from_u128(7);
+        assert!(!m.over_plan(tenant).await.unwrap());
+        let mut r = row("issued", true, Some(1));
+        r.host = "held.test".into();
+        r.tenant_id = tenant;
+        meta.tls_cert_put(r).await.unwrap();
+        assert!(m.over_plan(tenant).await.unwrap());
+        assert!(!m.over_plan(TenantId::from_u128(8)).await.unwrap());
+        assert!(!m.over_plan(system_tenant()).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn fail_creates_the_row_then_updates_it_and_backs_off_longer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager_with(dir.path(), AcmeConfig::default(), "", 10, None);
+        let t = TenantId::from_u128(1);
+        m.fail("h.test", t, "first", 1_000).await.unwrap();
+        assert_eq!(failed_reason(&meta, "h.test").await, "first");
+        assert_eq!(m.backoff.lock()["h.test"].next_at, 1_000 + 3_600_000);
+        m.fail("h.test", t, "second", 2_000).await.unwrap();
+        assert_eq!(failed_reason(&meta, "h.test").await, "second");
+        assert_eq!(m.backoff.lock()["h.test"].next_at, 2_000 + 7_200_000);
+        let s = m.state("H.Test").unwrap();
+        assert_eq!((s.status.as_str(), s.last_error.as_deref()), ("failed", Some("second")));
+    }
+
+    #[tokio::test]
+    async fn load_restores_failed_backoff_and_skips_expired_and_unusable_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 20);
+        let t = TenantId::from_u128(1);
+        let put = |host: &str, status: &str, chain: Option<&str>, sealed: Option<Vec<u8>>, na: Option<i64>| {
+            let r = TlsCertRow {
+                host: host.into(),
+                tenant_id: t,
+                chain_pem: chain.map(str::to_string),
+                key_sealed: sealed,
+                not_before: None,
+                not_after: na,
+                status: status.into(),
+                last_error: None,
+                updated_at: 5_000,
+            };
+            let meta = meta.clone();
+            async move { meta.tls_cert_put(r).await.unwrap() }
+        };
+        put("failed.test", "failed", None, None, None).await;
+        put("expired.test", "issued", Some("x"), Some(vec![1]), Some(1)).await;
+        put("badseal.test", "issued", Some("x"), Some(vec![1, 2, 3]), None).await;
+        let sealed = m.secrets.seal(&key_aad("badpem.test"), b"not a key").to_bytes();
+        put("badpem.test", "issued", Some("x"), Some(sealed), None).await;
+        m.load().await.unwrap();
+        assert_eq!(m.backoff.lock()["failed.test"].next_at, 5_000 + 3_600_000);
+        for h in ["failed.test", "expired.test", "badseal.test", "badpem.test"] {
+            assert!(!m.resolver().has(h), "{h}");
+        }
+        assert_eq!(m.state("expired.test").unwrap().status, "issued");
+    }
+
+    #[test]
+    fn open_key_rejects_garbage_wrong_aad_and_non_utf8() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 20);
+        assert!(matches!(m.open_key("h", &[0]), Err(TlsError::Seal(_))));
+        let sealed = m.secrets.seal(&key_aad("a"), b"k").to_bytes();
+        assert!(matches!(m.open_key("b", &sealed), Err(TlsError::Seal(_))));
+        assert_eq!(m.open_key("a", &sealed).unwrap(), "k");
+        let sealed = m.secrets.seal(&key_aad("a"), &[0xff, 0xfe]).to_bytes();
+        assert!(matches!(m.open_key("a", &sealed), Err(TlsError::Seal(_))));
+    }
+
+    #[tokio::test]
+    async fn https_directory_builds_a_client_and_unreachable_ca_is_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = manager(dir.path(), "https://127.0.0.1:1/dir", "", 20);
+        let _builder = m.builder();
+        // Nothing listens there: account creation fails with an error, not a panic.
+        assert!(m.account().await.is_err());
+    }
+
+    #[test]
+    fn tls_error_wraps_acme_errors() {
+        let e: TlsError = instant_acme::Error::Other("boom".into()).into();
+        assert!(e.to_string().starts_with("acme: "));
     }
 }

@@ -41,3 +41,49 @@ pub fn parse_chain(chain_pem: &str, key_pem: &str) -> Result<ParsedCert, TlsErro
         not_after,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pair(host: &str) -> (String, String) {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec![host.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        (cert.pem(), key.serialize_pem())
+    }
+
+    fn err(r: Result<ParsedCert, TlsError>) -> String {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn parses_validity_window() {
+        let (c, k) = pair("a.test");
+        let p = parse_chain(&c, &k).unwrap();
+        assert!(p.not_before < p.not_after);
+    }
+
+    #[test]
+    fn rejects_empty_chain_missing_key_and_mismatch() {
+        let (c, k) = pair("a.test");
+        let (_, other_key) = pair("b.test");
+        assert!(err(parse_chain("", &k)).contains("empty chain"));
+        assert!(err(parse_chain(&c, "")).contains("no private key"));
+        assert!(err(parse_chain(&c, &other_key)).contains("does not match"));
+    }
+
+    #[test]
+    fn rejects_garbage_leaf_and_unusable_key() {
+        let (c, k) = pair("a.test");
+        let bad_leaf = "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n";
+        assert!(err(parse_chain(bad_leaf, &k)).contains("leaf"));
+        let bad_key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        assert!(err(parse_chain(&c, bad_key)).contains("key"));
+    }
+}
