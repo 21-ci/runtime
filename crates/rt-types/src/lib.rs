@@ -60,6 +60,7 @@ pub use model::{
     MAX_ALLOWED_CALLERS, MAX_ENVIRONMENT_LEN, NO_EGRESS_HOST,
 };
 pub use model::{validate_rate_rules, RateBy, RateRule, MAX_RATE_RULES, MAX_RATE_RULE_VALUE};
+pub use model::{BlockLevel, PublicBlock};
 pub use outcome::{BuildFailReason, BuildFailure, Diagnostic, KillReason, Outcome, RejectReason, Reply, TaskTimings};
 pub use plan::{EgressDefault, Plan, PlanLimitsMax, TriggerKind};
 pub use project::{

@@ -39,6 +39,7 @@ pub mod mcp;
 pub mod migrations;
 pub mod projects;
 pub mod promote;
+pub mod public_block;
 pub mod scratch;
 pub mod sdks;
 pub mod secret_refs;

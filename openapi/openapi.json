@@ -7315,6 +7315,151 @@
         }
       }
     },
+    "/v1/services/{s}/public-block": {
+      "put": {
+        "tags": [
+          "services"
+        ],
+        "summary": "Refuse public ingress of the service (503 `service_blocked`) until the block is removed.",
+        "operationId": "public_block_put",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublicBlockDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "services"
+        ],
+        "summary": "Resume public ingress (idempotent).",
+        "operationId": "public_block_delete",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/services/{s}/queue": {
       "get": {
         "tags": [
@@ -9596,6 +9741,89 @@
           },
           "404": {
             "description": "not_found: unknown, or not visible to this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/versions/{v}/dependencies": {
+      "get": {
+        "tags": [
+          "versions"
+        ],
+        "summary": "Packages the build of a version fetched, with who imports whom. Empty for a WASM version or one\nwhose build has not produced a bundle.",
+        "operationId": "version_dependencies",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "path",
+            "description": "version number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -13522,6 +13750,62 @@
           }
         }
       },
+      "DependencyList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DependencyView"
+            }
+          }
+        }
+      },
+      "DependencyView": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "ecosystem",
+          "direct",
+          "parents"
+        ],
+        "properties": {
+          "direct": {
+            "type": "boolean",
+            "description": "Imported by the service's own code (not only by other packages)."
+          },
+          "ecosystem": {
+            "type": "string",
+            "description": "`npm`, `jsr` or `url`."
+          },
+          "integrity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Digest of the fetched module as locked at build time."
+          },
+          "name": {
+            "type": "string",
+            "description": "Package name (`zod`, `@std/path`), or `host/path` for a plain URL module."
+          },
+          "parents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`name@version` of the packages that import it."
+          },
+          "version": {
+            "type": "string",
+            "description": "Resolved version as written in the module URL; empty when unknown."
+          }
+        }
+      },
       "DnsCheckView": {
         "type": "object",
         "description": "Last DNS check of a custom host.",
@@ -15318,6 +15602,29 @@
           }
         }
       },
+      "PublicBlockDto": {
+        "type": "object",
+        "description": "Body and view of a public block.",
+        "required": [
+          "reason",
+          "level"
+        ],
+        "properties": {
+          "level": {
+            "type": "string",
+            "description": "`low`, `medium` or `high`."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why ingress is refused (at most 1000 bytes)."
+          },
+          "since": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms the block was set; the server fills it in when the request leaves it out."
+          }
+        }
+      },
       "PublishBody": {
         "type": "object",
         "description": "Body of `POST /v1/pubsub/publish`.",
@@ -16186,6 +16493,17 @@
           "project_id": {
             "type": "string",
             "description": "Id of the project the service belongs to (`prj_…`)."
+          },
+          "public_block": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PublicBlockDto",
+                "description": "Set while public ingress answers `503 service_blocked`; omitted otherwise."
+              }
+            ]
           },
           "runtime": {
             "type": "string"

@@ -762,6 +762,26 @@ impl WasmServiceConfig {
     }
 }
 
+/// Severity of a [`PublicBlock`] (the finding that caused it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockLevel {
+    Low,
+    Medium,
+    High,
+}
+
+/// A service whose public ingress is refused (`503 service_blocked`); the control API and
+/// internal triggers keep working.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublicBlock {
+    pub reason: String,
+    pub level: BlockLevel,
+    /// When the block was set (unix ms); filled in by the server when a request leaves it out.
+    #[serde(default)]
+    pub since: UnixMs,
+}
+
 /// A service (the `GET /v1/services/{s}` resource minus `status`/`effective`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Service {
@@ -782,6 +802,9 @@ pub struct Service {
     #[serde(default = "crate::project::default_project")]
     pub project: String,
     pub config: ServiceConfig,
+    /// Set while public ingress is refused; `None` = served.
+    #[serde(default)]
+    pub public_block: Option<PublicBlock>,
     /// Version the service serves (derived from `versions.is_live`).
     pub live_version: Option<VersionNo>,
     pub etag: Etag,

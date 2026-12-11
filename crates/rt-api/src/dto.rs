@@ -664,6 +664,9 @@ pub struct ServiceView {
     /// `{"allowed_callers": […]}`.
     #[schema(value_type = Object)]
     pub call: serde_json::Value,
+    /// Set while public ingress answers `503 service_blocked`; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_block: Option<crate::public_block::PublicBlockDto>,
     /// `{"reuse_instances": bool}`; omitted while no WASM knob is set.
     #[serde(skip_serializing_if = "serde_json::Value::is_null")]
     #[schema(value_type = Object)]

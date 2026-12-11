@@ -564,6 +564,17 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         return plain_error(404, "not_found");
     };
     let entry = route.entry.clone();
+    // A blocked service refuses all public ingress (vulnerability auto-lock), key-protected
+    // services included: a vulnerable dependency is reachable by any caller. The internal
+    // listener (cron, queue, stream, control plane) is never blocked.
+    if !internal
+        && s.service_table
+            .load()
+            .get(&entry.service)
+            .is_some_and(|svc| svc.public_block.is_some())
+    {
+        return limited(503, "service_blocked", std::time::Duration::from_secs(300));
+    }
     if !entry.triggers.http {
         // No handler: only static assets can answer (after access and ingress checks below).
         if upgrade {

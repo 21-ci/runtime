@@ -15,7 +15,7 @@ use async_trait::async_trait;
 use rt_types::{
     ApiKey, BuildFailure, BuildState, CompileMode, Digest, Etag, EventId, HostMapping, HostStatus, KeyId,
     MigrationEntry, MigrationFile, NewKey, NewProject, NewSchedule, NewService, NewSwitch, NewTenant, NewVersion,
-    NodeEvent, Profile, Project, ProjectId, ProjectPatch, RouteEntry, RouteSnapshot, Schedule, ScheduleId,
+    NodeEvent, Profile, Project, ProjectId, ProjectPatch, PublicBlock, RouteEntry, RouteSnapshot, Schedule, ScheduleId,
     ScheduleKind, SecretsVersion, Service, ServiceConfig, ServiceId, ServicePatch, Switch, SwitchId, SwitchKind,
     SwitchPatch, SwitchState, Tenant, TenantId, UnixMs, UsageBatch, Version, VersionNo, VersionOrigin,
 };
@@ -41,6 +41,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (7, include_str!("../migrations/meta_0007_secret_refs.sql")),
     (8, include_str!("../migrations/meta_0008_telemetry.sql")),
     (9, include_str!("../migrations/meta_0009_project_config.sql")),
+    (10, include_str!("../migrations/meta_0010_public_block.sql")),
 ];
 
 /// The persisted part of the anonymous daily report.
@@ -248,6 +249,10 @@ pub trait MetaStore: Send + Sync {
     /// Compat settings of a service (flags enable `nodejs_compat`).
     async fn service_compat(&self, _id: ServiceId) -> Result<ServiceCompat> {
         Ok(ServiceCompat::default())
+    }
+    /// Set (`Some`) or clear (`None`) the public-ingress block of a service. The default refuses.
+    async fn set_service_public_block(&self, _id: ServiceId, _block: Option<PublicBlock>) -> Result<()> {
+        Err(StoreError::Invalid("public block unsupported".into()))
     }
     async fn schema_version(&self) -> Result<u32>;
 
@@ -716,6 +721,7 @@ impl SqliteMetaStore {
                 project_id: project.id,
                 project: project.slug.clone(),
                 config: s.config,
+                public_block: None,
                 live_version: None,
                 etag: Etag(1),
                 created_at_ms: now,
@@ -883,7 +889,7 @@ fn key_row(r: &Row<'_>) -> rusqlite::Result<ApiKey> {
 /// slug comes from its row. Both are correlated subqueries, so the query needs no join.
 const SERVICE_COLS: &str = "id, tenant_id, slug, runtime, name, profile, config, \
      (SELECT number FROM versions WHERE versions.service_id = services.id AND versions.is_live = 1), \
-     etag, created_at, updated_at, environment, project_id, (SELECT slug FROM projects WHERE projects.id = services.project_id)";
+     etag, created_at, updated_at, environment, project_id, (SELECT slug FROM projects WHERE projects.id = services.project_id), public_block";
 
 fn service_row(r: &Row<'_>) -> rusqlite::Result<Service> {
     Ok(Service {
@@ -904,6 +910,7 @@ fn service_row(r: &Row<'_>) -> rusqlite::Result<Service> {
         environment: r.get(11)?,
         project_id: parse_col(&r.get::<_, String>(12)?, 12)?,
         project: r.get(13)?,
+        public_block: r.get::<_, Option<String>>(14)?.map(|j| json_col(&j, 14)).transpose()?,
     })
 }
 
@@ -1598,6 +1605,10 @@ fn clamp_i64(v: u64) -> i64 {
 impl MetaStore for SqliteMetaStore {
     async fn service_compat(&self, id: ServiceId) -> Result<ServiceCompat> {
         SqliteMetaStore::service_compat(self, id).await
+    }
+
+    async fn set_service_public_block(&self, id: ServiceId, block: Option<PublicBlock>) -> Result<()> {
+        SqliteMetaStore::set_service_public_block(self, id, block).await
     }
 
     async fn schema_version(&self) -> Result<u32> {
@@ -4459,6 +4470,21 @@ impl SqliteMetaStore {
             let n = c.execute(
                 "UPDATE services SET compatibility_date = ?2, compatibility_flags = ?3 WHERE id = ?1",
                 params![service.to_string(), compat.date, to_json(&compat.flags)?],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_service_public_block(&self, service: ServiceId, block: Option<PublicBlock>) -> Result<()> {
+        let json = block.as_ref().map(to_json).transpose()?;
+        self.write(move |c| {
+            let n = c.execute(
+                "UPDATE services SET public_block = ?2 WHERE id = ?1",
+                params![service.to_string(), json],
             )?;
             if n == 0 {
                 return Err(StoreError::NotFound);

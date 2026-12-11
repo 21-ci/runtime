@@ -737,6 +737,7 @@ fn service_view_of(s: &ApiState, svc: &Service, versions: &[Version]) -> Service
         project: svc.project.clone(),
         environment: svc.environment.clone(),
         call: blk(&svc.config.call),
+        public_block: svc.public_block.as_ref().map(crate::public_block::block_dto),
         wasm: if svc.config.wasm.is_unset() {
             Value::Null
         } else {
@@ -2338,7 +2339,7 @@ async fn versions_list(State(s): State<ApiState>, a: Auth, Path(id): Path<String
     ))
 }
 
-async fn find_version(s: &ApiState, a: &Auth, id: &str, v: &str) -> Result<(Service, Version), ApiError> {
+pub(crate) async fn find_version(s: &ApiState, a: &Auth, id: &str, v: &str) -> Result<(Service, Version), ApiError> {
     let svc = load_service(s, a, id).await?;
     let v = s
         .meta
@@ -4216,6 +4217,8 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::tokens::tokens_create, crate::tokens::tokens_list, crate::tokens::tokens_delete,
         crate::projects::projects_create, crate::projects::projects_list, crate::projects::projects_get,
         crate::projects::projects_patch, crate::projects::projects_delete, crate::projects::environments_get,
+        crate::public_block::public_block_put, crate::public_block::public_block_delete,
+        crate::public_block::version_dependencies,
         services_create, services_list, services_get, services_patch, services_delete, crate::apply::apply,
         versions_upload, versions_list, versions_get, versions_source, versions_rebuild, versions_build_logs, services_types,
         services_set_live, services_switch, switches_list, switches_get, switches_rollback,
@@ -4410,6 +4413,14 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/services/{s}/versions", post(versions_upload).get(versions_list))
         .route("/v1/services/{s}/versions/{v}", get(versions_get))
         .route("/v1/services/{s}/versions/{v}/source", get(versions_source))
+        .route(
+            "/v1/services/{s}/versions/{v}/dependencies",
+            get(crate::public_block::version_dependencies),
+        )
+        .route(
+            "/v1/services/{s}/public-block",
+            put(crate::public_block::public_block_put).delete(crate::public_block::public_block_delete),
+        )
         .route("/v1/services/{s}/versions/{v}/rebuild", post(versions_rebuild))
         .route("/v1/services/{s}/types", get(services_types))
         .route("/v1/services/{s}/versions/{v}/build/logs", get(versions_build_logs))

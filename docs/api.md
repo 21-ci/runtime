@@ -209,6 +209,15 @@ Refusals: `429 rate_limited` with `Retry-After`, counted in `rt_ingress_rate_lim
 
 Over `ingress.rate_keys_max` (or 1/8 of it for one service), new clients of a rule share one budget. Create and `PATCH` return `ingress_warnings` when a `by: ip` rule is stored on a node with no `ingress.trusted_proxies`: behind a proxy, all clients would count as one.
 
+#### Public block
+
+| Method | Path | Scope | Notes |
+|---|---|---|---|
+| PUT | `/v1/services/{s}/public-block` | `services:write` | `{reason, level: low\|medium\|high, since?}` (`since` defaults to now, unix ms); returns the service with `public_block: {reason, level, since}`. Audited as `service.public_blocked` |
+| DELETE | `/v1/services/{s}/public-block` | `services:write` | `204`, idempotent. Audited as `service.public_unblocked` |
+
+While a service has a public block, requests reaching it through public ingress (hosts and `/s/{slug}/…`) get `503 service_blocked` with `Retry-After: 300`. The control API, internal triggers (cron, queue, stream) and callers using the internal listener or an invoke key are not blocked.
+
 ### Versions and builds
 
 | Method | Path | Scope | Notes |
@@ -218,6 +227,7 @@ Over `ingress.rate_keys_max` (or 1/8 of it for one service), new clients of a ru
 | GET | `/v1/services/{s}/versions` | `services:read` | array |
 | GET | `/v1/services/{s}/versions/{v}` | `services:read` | `{version, source_digest, lock_digest, build_state: pending\|building\|ready\|failed, failure, created_at}`; `failure` is `null` or `{reason: syntax\|resolve\|fetch\|lock_mismatch\|timeout\|oom\|too_large\|internal, message, diagnostics}` |
 | GET | `/v1/services/{s}/versions/{v}/source` | `services:read` | uploaded bytes |
+| GET | `/v1/services/{s}/versions/{v}/dependencies` | `services:read` | `{items: [{name, version, ecosystem: npm\|jsr\|url, direct, parents: ["name@version"], integrity?}]}` read from the stored bundle module graph: the packages the build fetched, `direct` when the service's own code imports them, `parents` the packages that import them, `integrity` the digest locked at build time. `version` is `""` when the module URL carries none. Empty for WASM versions and versions without a bundle |
 | GET | `/v1/services/{s}/migrations` | `services:read` | `{applied: [{name, sha256, applied_at, version}], pending_for_latest: [{name, sha256}]}` |
 | POST | `/v1/services/{s}/versions/{v}/migrations` | `deploy` | WASM only: `{files: [{name, sql}]}`, `201` version; write-once, before it is live. `409 migrations_from_source` (Deno), `migrations_already_set`, `version_is_live` |
 | POST | `/v1/services/{s}/versions/{v}/rebuild` | `deploy` | `202`; clears a failed build |
@@ -411,6 +421,7 @@ Failures are `text/plain` with the reason as body and in `x-rt-reason` (never JS
 | `rate_limited`, `quota_exceeded` (plan quotas), `tenant_concurrency`, `service_concurrency` (legacy, no longer produced: capacity waits in a queue instead) | 429 (+ `Retry-After`) |
 | `guest_error` (uncaught exception; body never contains the message, see logs) | 500 |
 | `cpu_limit`, `oom`, `build_failed` | 502 |
+| `service_blocked` (public ingress refused by a public block; `Retry-After: 300`; the internal listener and key-protected services are not affected) | 503 |
 | `draining`, `shed`, `overloaded`, `queue_timeout`, `memory`, `restarting` (a request that waits for memory ends as `queue_timeout`; `memory` refuses a WebSocket upgrade while the node is short of memory) | 503 |
 | `route_stale` (a control change is being applied; retry after 1 s) | 503 |
 | `timeout` (wall limit) | 504 |
