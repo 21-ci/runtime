@@ -286,3 +286,29 @@ async fn dns_zones_records_and_serials() {
     assert!(m.dns_zone_delete("example.com").await.expect("del"));
     assert!(m.dns_records_list("example.com").await.expect("list").is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_public_block_is_stored_read_back_and_cleared() {
+    let m = meta();
+    let t = mk_tenant(&m, "a").await;
+    let svc = mk_service(&m, &t, "site").await;
+    let get = |m: std::sync::Arc<rt_store::SqliteMetaStore>| async move {
+        m.get_service(TenantScope::Tenant(t.id), svc.id)
+            .await
+            .expect("get")
+            .expect("service")
+            .public_block
+    };
+    assert!(get(m.clone()).await.is_none());
+    let block = rt_types::PublicBlock {
+        reason: "CVE-1".into(),
+        level: rt_types::BlockLevel::High,
+        since: 42,
+    };
+    m.set_service_public_block(svc.id, Some(block.clone()))
+        .await
+        .expect("set");
+    assert_eq!(get(m.clone()).await, Some(block));
+    m.set_service_public_block(svc.id, None).await.expect("clear");
+    assert!(get(m.clone()).await.is_none());
+}

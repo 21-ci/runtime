@@ -18,7 +18,7 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "reserved"
         | "scratch_source_reserved"
         | "async_not_allowed" => StatusCode::FORBIDDEN,
-        "not_found" => StatusCode::NOT_FOUND,
+        "not_found" | "version_not_found" => StatusCode::NOT_FOUND,
         "archive_gone" => StatusCode::GONE,
         "backup_disabled" => StatusCode::SERVICE_UNAVAILABLE,
         "backup_running"

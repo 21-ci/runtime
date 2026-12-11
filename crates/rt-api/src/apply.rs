@@ -828,3 +828,404 @@ pub(crate) async fn apply(
         warnings,
     }))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http::Method;
+    use rt_types::NewVersion;
+    use rt_types::{CompileMode, Digest, KeyId, ServiceId, TenantId};
+
+    use crate::test_support::{node, service, tenant, TestNode};
+
+    struct CronPlans;
+    impl rt_sec::PlanSource for CronPlans {
+        fn plan_for(&self, _: TenantId) -> rt_types::Plan {
+            let mut p = rt_types::Plan::default();
+            p.allowed_triggers.push(rt_types::TriggerKind::Cron);
+            p
+        }
+    }
+
+    async fn cron_node() -> TestNode {
+        let mut n = node().await;
+        let plans: std::sync::Arc<dyn rt_sec::PlanSource> = std::sync::Arc::new(CronPlans);
+        n.state.quotas = std::sync::Arc::new(rt_sec::LocalQuotaEnforcer::new(plans.clone()));
+        n.state.plans = plans;
+        n
+    }
+
+    async fn post(n: &TestNode, t: TenantId, svc: ServiceId, dry: bool, body: Value) -> (http::StatusCode, Value) {
+        let q = if dry { "?dry_run=1" } else { "" };
+        let (st, _, v) = n
+            .call(
+                Method::POST,
+                &format!("/v1/services/{svc}/apply{q}"),
+                Some(t),
+                Some(body),
+            )
+            .await;
+        (st, v)
+    }
+
+    fn keys(v: &Value) -> Vec<String> {
+        v["changes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| {
+                format!(
+                    "{}:{}:{}",
+                    c["kind"].as_str().unwrap(),
+                    c["op"].as_str().unwrap(),
+                    c["key"].as_str().unwrap()
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn small_helpers() {
+        assert!(truthy(Some("1")) && truthy(Some("true")) && !truthy(Some("0")) && !truthy(None));
+        assert!(valid_schedule_id("a_b-1"));
+        for bad in ["", "-a", "A", "a b", &"a".repeat(65)] {
+            assert!(!valid_schedule_id(bad), "{bad}");
+        }
+        assert_eq!(
+            store_err(rt_store::StoreError::Invalid("x".into())).code,
+            "validation_failed"
+        );
+        assert_eq!(
+            store_err(rt_store::StoreError::Conflict("topic_limit")).code,
+            "quota_exceeded"
+        );
+        assert!(typed::<LimitsConfig>("/p", &json!({"nope": 1})).is_err());
+    }
+
+    #[tokio::test]
+    async fn config_vars_and_compat_diff_then_apply_then_noop() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        n.state
+            .meta
+            .put_env(
+                svc,
+                [("OLD".to_string(), "1".to_string()), ("KEEP".into(), "k".into())].into(),
+            )
+            .await
+            .unwrap();
+        let body = json!({"manifest": {
+            "compatibility_date": "2024-01-01",
+            "compatibility_flags": [],
+            "access": "private",
+            "profile": null,
+            "durable": true,
+            "ws": null,
+            "triggers": {},
+            "limits": {"wall_ms": 1234},
+            "egress": {"allowed_hosts": ["example.com"]},
+            "vars": {"KEEP": "k2", "NEW": "n"},
+        }});
+        let (st, dry) = post(&n, t, svc, true, body.clone()).await;
+        assert_eq!(st, http::StatusCode::OK, "{dry}");
+        assert_eq!(dry["dry_run"], true);
+        let k = keys(&dry);
+        for want in [
+            "vars:create:NEW",
+            "vars:update:KEEP",
+            "vars:delete:OLD",
+            "access:update:access",
+            "durable:update:durable",
+            "limits:update:limits",
+            "egress:update:egress",
+        ] {
+            assert!(k.contains(&want.to_string()), "{want} in {k:?}");
+        }
+        // A dry run wrote nothing.
+        assert_eq!(n.state.meta.get_env(svc).await.unwrap().len(), 2);
+
+        let (st, done) = post(&n, t, svc, false, body.clone()).await;
+        assert_eq!(st, http::StatusCode::OK, "{done}");
+        assert_eq!(done["dry_run"], false);
+        let env: BTreeMap<_, _> = n.state.meta.get_env(svc).await.unwrap().into_iter().collect();
+        assert_eq!(
+            env,
+            [("KEEP".to_string(), "k2".to_string()), ("NEW".into(), "n".into())].into()
+        );
+
+        let (st, again) = post(&n, t, svc, false, body).await;
+        assert_eq!(st, http::StatusCode::OK, "{again}");
+        assert!(keys(&again).is_empty(), "{again}");
+    }
+
+    #[tokio::test]
+    async fn topics_consumers_and_schedules_create_update_and_prune() {
+        let n = cron_node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let m1 = json!({
+            "topics": [{"name": "orders"}],
+            "consumers": [{"topic": "orders", "group": "g", "max_batch": 5, "max_retries": 2, "dlq": true}],
+            "schedules": [
+                {"id": "tick", "kind": "interval", "every_seconds": 60},
+                {"id": "nightly", "kind": "cron", "cron": "0 3 * * *", "timezone": "UTC", "payload": {"a": 1}},
+            ],
+        });
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": m1})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        let k = keys(&v);
+        for want in [
+            "topic:create:orders",
+            "consumer:create:orders/g",
+            "schedule:create:tick",
+            "schedule:create:nightly",
+        ] {
+            assert!(k.contains(&want.to_string()), "{want} in {k:?}");
+        }
+        assert_eq!(n.state.meta.list_schedules(svc).await.unwrap().len(), 2);
+
+        // Same manifest: nothing to do.
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": m1})).await;
+        assert!(keys(&v).is_empty(), "{v}");
+
+        // Changed consumer and schedule are updates; a missing one is only removed with prune.
+        let m2 = json!({
+            "consumers": [{"topic": "orders", "group": "g", "max_batch": 9}],
+            "schedules": [{"id": "tick", "kind": "interval", "every_seconds": 120, "enabled": false}],
+        });
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": m2})).await;
+        let k = keys(&v);
+        assert!(k.contains(&"consumer:update:orders/g".to_string()), "{k:?}");
+        assert!(k.contains(&"schedule:update:tick".to_string()), "{k:?}");
+        assert!(!k.iter().any(|x| x.contains(":delete:")), "{k:?}");
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": m2, "prune": true})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        let k = keys(&v);
+        assert!(k.contains(&"schedule:delete:nightly".to_string()), "{k:?}");
+        assert_eq!(n.state.meta.list_schedules(svc).await.unwrap().len(), 1);
+
+        // prune without consumers in the manifest drops the managed consumer.
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": {}, "prune": true})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        let k = keys(&v);
+        assert!(k.contains(&"consumer:delete:orders/g".to_string()), "{k:?}");
+        assert!(k.contains(&"schedule:delete:tick".to_string()), "{k:?}");
+    }
+
+    #[tokio::test]
+    async fn domains_claim_redirects_and_prune() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let m = json!({"domains": [{"host": "App.Example.com.", "tls": "external", "dns": "external", "redirect_from": ["www.example.com"]}]});
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": m})).await;
+        let k = keys(&v);
+        assert!(k.contains(&"domain:create:app.example.com".to_string()), "{k:?}");
+        assert!(k.contains(&"domain:create:www.example.com".to_string()), "{k:?}");
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": m})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        assert_eq!(v["domains"].as_array().unwrap().len(), 2, "{v}");
+
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": m})).await;
+        assert!(keys(&v).is_empty(), "{v}");
+
+        // Dropping the redirect is an update of that host, and prune removes managed hosts.
+        let m2 = json!({"domains": [{"host": "app.example.com", "tls": "external"}, {"host": "www.example.com", "tls": "external"}]});
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": m2})).await;
+        assert!(keys(&v).contains(&"domain:update:www.example.com".to_string()), "{v}");
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": {"domains": []}, "prune": true})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        assert_eq!(
+            keys(&v).iter().filter(|k| k.starts_with("domain:delete")).count(),
+            2,
+            "{v}"
+        );
+    }
+
+    #[tokio::test]
+    async fn activation_switches_the_live_version() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": {}, "activate_version": 7})).await;
+        assert_eq!(v["error"]["code"], "version_not_found", "{v}");
+        assert_eq!(st, http::StatusCode::NOT_FOUND);
+        n.state
+            .meta
+            .add_version(
+                svc,
+                NewVersion {
+                    source_digest: Digest::of(b"v1"),
+                    compile: CompileMode::Lazy,
+                },
+            )
+            .await
+            .unwrap();
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": {}, "activate_version": 1})).await;
+        assert_eq!(keys(&v), ["version:update:live"]);
+        let (st, v) = post(&n, t, svc, false, json!({"manifest": {}, "activate_version": 1})).await;
+        assert_eq!(st, http::StatusCode::OK, "{v}");
+        assert_eq!(v["activated"], 1);
+        // Already live: no step, still reported as active.
+        let (_, v) = post(&n, t, svc, false, json!({"manifest": {}, "activate_version": 1})).await;
+        assert!(keys(&v).is_empty());
+        assert_eq!(v["activated"], 1);
+    }
+
+    #[tokio::test]
+    async fn a_failing_step_after_a_write_is_apply_partial() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        // vars are written, then the topic limit stops the run.
+        let topics: Vec<_> = (0..200).map(|i| json!({"name": format!("t{i}")})).collect();
+        let (st, v) = post(
+            &n,
+            t,
+            svc,
+            false,
+            json!({"manifest": {"vars": {"A": "1"}, "topics": topics}}),
+        )
+        .await;
+        assert_eq!(st, http::StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["code"], "apply_partial");
+        assert_eq!(v["error"]["details"]["applied"][0]["kind"], "vars");
+        assert_eq!(v["error"]["details"]["failed"]["kind"], "topic");
+
+        // The first step failing is its own error, not partial.
+        let svc2 = service(&n, t, "app2", json!({})).await;
+        let topics: Vec<_> = (0..200).map(|i| json!({"name": format!("t{i}")})).collect();
+        let (_, v) = post(&n, t, svc2, false, json!({"manifest": {"topics": topics}})).await;
+        assert_eq!(v["error"]["code"], "quota_exceeded", "{v}");
+    }
+
+    #[tokio::test]
+    async fn validation_errors_name_the_path() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let cases = [
+            (json!({"compatibility_date": "nope"}), "/manifest/compatibility_date"),
+            (
+                json!({"compatibility_date": "2999-01-01"}),
+                "/manifest/compatibility_date",
+            ),
+            (
+                json!({"compatibility_flags": ["no_such_flag_xyz"]}),
+                "/manifest/compatibility_flags",
+            ),
+            (json!({"secrets_required": ["MISSING"]}), ""),
+            (json!({"egress": {"tcp_ports": [5432]}}), ""),
+            (
+                json!({"schedules": [{"id": "Bad Id", "kind": "cron"}]}),
+                "/manifest/schedules/0/id",
+            ),
+            (
+                json!({"schedules": [{"id": "a", "kind": "interval"}, {"id": "a", "kind": "interval"}]}),
+                "/manifest/schedules/1/id",
+            ),
+            (
+                json!({"schedules": [{"id": "a", "kind": "weekly"}]}),
+                "/manifest/schedules/0/kind",
+            ),
+            (json!({"topics": [{"name": "bad name!"}]}), "/manifest/topics/0/name"),
+            (
+                json!({"domains": [{"host": "a.example.com", "tls": "x"}]}),
+                "/manifest/domains/0/tls",
+            ),
+            (
+                json!({"domains": [{"host": "a.example.com", "dns": "x"}]}),
+                "/manifest/domains/0/dns",
+            ),
+            (json!({"limits": {"bogus": 1}}), "/manifest/limits"),
+            (json!({"ws": {"bogus": 1}}), "/manifest/ws"),
+            (json!({"triggers": {"bogus": 1}}), "/manifest/triggers"),
+            (
+                json!({"consumers": [{"topic": "ghost", "group": "g"}]}),
+                "/manifest/consumers/0/topic",
+            ),
+            (
+                json!({"topics": [{"name": "t"}], "consumers": [{"topic": "t", "group": "g", "max_retries": 99999999}]}),
+                "/manifest/consumers/0/max_retries",
+            ),
+        ];
+        for (m, path) in cases {
+            let (st, v) = post(&n, t, svc, true, json!({"manifest": m})).await;
+            assert!(st.is_client_error(), "{m} -> {st} {v}");
+            if !path.is_empty() {
+                assert_eq!(v["error"]["details"]["path"], path, "{m} -> {v}");
+            }
+        }
+        let (st, v) = post(&n, t, svc, true, json!({"manifest": {"egress": {"tcp_ports": [5432]}}})).await;
+        assert_eq!(
+            (st, v["error"]["code"].as_str()),
+            (http::StatusCode::FORBIDDEN, Some("egress_port_not_allowed"))
+        );
+        let (_, v) = post(&n, t, svc, true, json!({"manifest": {"secrets_required": ["MISSING"]}})).await;
+        assert_eq!(v["error"]["code"], "secrets_missing");
+        let (_, v) = post(
+            &n,
+            t,
+            svc,
+            true,
+            json!({"manifest": {"compatibility_date": "2999-01-01"}}),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], "compat_date_unsupported");
+        let (_, v) = post(
+            &n,
+            t,
+            svc,
+            true,
+            json!({"manifest": {"compatibility_flags": ["no_such_flag_xyz"]}}),
+        )
+        .await;
+        assert_eq!(v["error"]["code"], "compat_flag_unknown");
+    }
+
+    #[tokio::test]
+    async fn another_tenants_service_is_404_and_a_key_needs_its_scopes() {
+        let n = node().await;
+        let a = tenant(&n, "acme").await;
+        let b = tenant(&n, "other").await;
+        let svc = service(&n, a, "app", json!({})).await;
+        let (st, v) = post(&n, b, svc, false, json!({"manifest": {}})).await;
+        assert_eq!(st, http::StatusCode::NOT_FOUND, "{v}");
+
+        let auth = |scopes: Vec<Scope>| Auth {
+            principal: rt_sec::Principal::Tenant {
+                tenant: a,
+                key: KeyId::new(),
+                scopes: scopes.into_iter().collect(),
+                project_ids: None,
+                environments: None,
+            },
+            scope: rt_store::TenantScope::Tenant(a),
+        };
+        let body = |activate| ApplyBody {
+            manifest: ApplyManifest::default(),
+            activate_version: activate,
+            prune: false,
+        };
+        let call = |au: Auth, b: ApplyBody| {
+            let s = n.state.clone();
+            async move {
+                apply(
+                    State(s),
+                    au,
+                    Path(svc.to_string()),
+                    ApiQuery(ApplyQuery::default()),
+                    ApiJson(b),
+                )
+                .await
+                .map(|_| ())
+            }
+        };
+        let e = call(auth(vec![]), body(None)).await.unwrap_err();
+        assert_eq!(e.code, "insufficient_scope");
+        let e = call(auth(vec![Scope::ServicesWrite]), body(Some(1))).await.unwrap_err();
+        assert_eq!(e.code, "insufficient_scope");
+        call(auth(vec![Scope::ServicesWrite]), body(None)).await.unwrap();
+    }
+}
