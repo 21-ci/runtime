@@ -5961,6 +5961,7 @@ dependencies = [
  "rt-backup",
  "rt-build",
  "rt-cache",
+ "rt-cluster",
  "rt-config",
  "rt-exec-deno",
  "rt-exec-wasm",

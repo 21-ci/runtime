@@ -11,6 +11,7 @@
 pub mod archive_fetch;
 pub mod backup;
 pub mod build_exec;
+pub mod cluster;
 pub mod cli;
 pub mod control_plane;
 pub mod policy;

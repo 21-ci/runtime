@@ -763,6 +763,10 @@ impl NodeInfo for NodeImpl {
         !self.draining.load(Ordering::Relaxed)
     }
 
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
     fn apply_live_config(&self, update: &NodeConfigUpdate) -> Result<Vec<String>, String> {
         if let Some(p) = &update.default_profile {
             let profile: Profile = p.parse()?;
@@ -1901,12 +1905,23 @@ pub async fn start_with(
             });
         })
     };
+    let fence = Arc::new(rt_store::EpochFence::new());
+    let cluster_node = rt_cluster::ClusterNode::open(&data_dir, &cfg.cluster)
+        .await
+        .map_err(startup("cluster"))?;
+    let cluster = Arc::new(crate::cluster::ClusterAdapter::new(
+        cluster_node.clone(),
+        &data_dir,
+        &cfg.cluster.peer_listen,
+    ));
     let schedule_engine = Arc::new(
         ScheduleEngine::new(clock.clone(), scheduler.clone(), specs.clone())
             .with_metrics(metrics.clone())
             .with_persist(persist_next_due)
             // `plan.allowed_triggers` at fire time too (in-memory plan cache, never meta.db).
-            .with_plans(plans.clone()),
+            .with_plans(plans.clone())
+            // Disarmed until `cluster::arm_initial` / the leadership task decide (single mode arms at once).
+            .with_fence(fence.clone()),
     );
     let queue_engine = Arc::new(
         QueueEngine::new(
@@ -2180,9 +2195,23 @@ pub async fn start_with(
         archives,
         tls: tls_status,
         dns: Arc::new(rt_api::state::NoDns),
-        cluster: Arc::new(rt_api::state::SingleNodeCluster),
+        cluster: cluster.clone(),
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
+    {
+        let peer_routes = crate::cluster::peer_routes(
+            cluster_node.clone(),
+            local_data.clone(),
+            artifacts.clone(),
+            invoke_router(state.clone(), Listener::Public),
+            control_router(state.clone()),
+        );
+        cluster.set_peer_routes(peer_routes);
+        crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
+        if cluster.is_member() {
+            cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;
+        }
+    }
     rt_api::refresh_routes(&state)
         .await
         .map_err(|e| ServerError::Startup(e.message))?;
@@ -2377,6 +2406,17 @@ pub async fn start_with(
     {
         let e = schedule_engine.clone();
         background.push(tokio::spawn(async move { e.run().await }));
+        // Cluster: leader-driven arming of schedules (+ epoch fence) and WAL replication on followers.
+        background.push(tokio::spawn(crate::cluster::run_leadership(
+            cluster.clone(),
+            schedule_engine.clone(),
+            fence.clone(),
+        )));
+        background.push(tokio::spawn(crate::cluster::run_replication(
+            cluster.clone(),
+            local_data.clone(),
+            service_table.clone(),
+        )));
         let q = queue_engine.clone();
         background.push(tokio::spawn(async move { q.run().await }));
         let d = delayed_engine.clone();
