@@ -16,6 +16,7 @@ allow_tcp_internal = false      # a TCP internal listener needs this opt-in (no 
 
 [routing]
 base_domain = "local.test"
+public_target = ""
 
 [hosts]
 pending_ttl = "7d"              # Unverified custom-host claims expire
@@ -198,6 +199,46 @@ denied_ports = []               # Allow everything in dev
 denied_hosts = []
 denied_cidrs = []
 allow_https_downgrade = false
+tcp_enabled = true
+tcp_allowed_ports = [465, 587]                 # SMTP submission for local mail tests
+tcp_max_sockets_per_task = 4
+tcp_idle_timeout = "60s"
+
+[assets]
+max_file_bytes = 26214400       # 25 MiB
+max_files = 20000
+upload_ttl = "1h"
+
+[tls]
+enabled = false
+listen = "0.0.0.0:443"
+http_redirect = true
+min_version = "1.2"
+
+[acme]
+enabled = false
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+contact = []
+accept_terms = false
+challenges = ["tls-alpn-01", "http-01"]
+renew_before = "30d"
+check_interval = "1h"
+max_orders_per_hour = 20
+base_domain_wildcard = false
+
+[dns]
+enabled = false
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+nameservers = []
+public_ipv4 = []
+public_ipv6 = []
+soa_email = ""
+default_ttl = "300s"
+max_records_per_zone = 500
+verify_interval = "5m"
+rate_limit_qps_per_ip = 100
+operator_zones = []
 
 [queue]
 batch_size = 1

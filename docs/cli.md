@@ -144,6 +144,7 @@ List commands (`tenant list`, `service list`) show one page; `--limit N` sets th
 
 | Group | Commands |
 |---|---|
+| project file | [`deploy`](#deploy), [`dev`](#dev), [`domains`](#domains), [`dns`](#dns), [`config schema`, `config check`](#config-schema-config-check) |
 | setup | [`config`](#contexts-and-configuration), [`init`](#init), [`doctor`](#doctor), [`whoami`](#whoami), [`limits`](#limits), [`completion`](#install), [`version`](#install) |
 | operator | [`tenant`](#tenant-operator), [`key`](#key-operator), [`plan`](#plan-operator), [`node`](#node-operator), [`sdk`](#sdk) (publish, grants) |
 | projects and tokens | [`project`](#project), [`token`](#token) |
@@ -154,6 +155,77 @@ List commands (`tenant list`, `service list`) show one page; `--limit N` sets th
 | events | [`topic`](#topic), [`consumer`](#consumer), [`pubsub`](#pubsub), [`invocation`](#invocation) |
 | observability | [`logs`](#logs), [`stats`](#stats), [`events`](#events) |
 | API docs | [`openapi`, `docs`](#openapi-docs) |
+
+### deploy
+
+```bash
+21ci deploy [-f 21ci.toml] [--env NAME] [--create] [--create-project] [-y] [--dry-run] [--no-build] [--wait BOOL] [--wait-timeout 120s]
+```
+
+Applies the project file to its service in one pass: run `build.command` (skip with `--no-build`), upload `[assets]` (only blobs the node lacks), ask the node for a **dry-run diff** (`POST …/apply?dry_run=1`), print it, then upload a version without activating it, send its migrations, wait for the build (`--wait`, default on) and finally apply the manifest with `activate_version`, which makes the version live. `--dry-run` stops after the diff: nothing is uploaded or changed. Changes are listed as `+` create, `~` update, `-` delete with `kind key: from -> to`; secret values never appear. Without `-y` the diff is confirmed on a terminal (`--json` and pipes need `-y`).
+
+- A missing service is created with `--create` (and its project with `--create-project`); without them a terminal is asked, a script fails with `not_found`.
+- The apply uses `prune`: schedules, consumers and domains that were created by an earlier apply and left out of the file are deleted.
+- A missing required secret fails with `secrets_missing`; the CLI prints `21ci secret put NAME` for each.
+- `--env NAME` merges `[env.NAME]` over the file and selects that environment.
+- With `--json` the result is `{service, version, assets: {uploaded, reused}, apply, urls, domains}` (`{service, dry_run, apply}` for `--dry-run`).
+
+```console
+$ 21ci deploy --dry-run
+  ~ vars GREETING: "yo" -> "hi"
+$ 21ci deploy -y
+Live:     version 4
+URL:      https://api.example.com/s/hello/
+```
+
+### dev
+
+```bash
+21ci dev [-f 21ci.toml] [--env NAME] [--port N] [--api URL]
+```
+
+Runs the project on a local node (or on `--api`), deploys it with the `deploy` pipeline and redeploys when files change. The public port is `--port`, else `dev.port`, else 8787. Secrets come from `.dev.vars` next to the project file.
+
+### domains
+
+```bash
+21ci domains add    <host> [-f FILE] [--env NAME] [--no-write]
+21ci domains verify <host> [-f FILE] [--env NAME]
+21ci domains status [host] [-f FILE] [--env NAME]
+```
+
+Work on the service named by the project file (it must exist: `21ci deploy --create`). `add` attaches the host (`PUT …/hosts/{host}`), prints its DNS records (the `_rt-verify.<host>` TXT token when the claim is pending) and appends a `[[domains]]` entry to the file (or to `[[env.NAME.domains]]` with `--env`) unless it is already listed or `--no-write` is given. `verify` asks the node to check the DNS now. `status` lists claim, DNS and TLS state of every domain, or of one host. Hosts are normalised like [`host`](#host).
+
+```console
+$ 21ci domains add shop.example.com
+Domain:   shop.example.com (status: pending, tls: -)
+  _rt-verify.shop.example.com TXT q8kB2…
+Added shop.example.com to 21ci.toml
+$ 21ci domains verify shop.example.com
+Domain:   shop.example.com (status: verified, tls: pending)
+```
+
+### dns
+
+```bash
+21ci dns zone add <zone>
+21ci dns zone list
+21ci dns zone rm  <zone>                                     # alias: remove
+21ci dns records list <zone>
+21ci dns records set  <zone> <name> <TYPE> <value> [--ttl N] # TYPE: A AAAA CNAME TXT NS MX CAA SRV
+21ci dns records rm   <zone> <id>                            # alias: remove
+```
+
+Hosted DNS zones of the node. `zone add` prints the nameservers to delegate the zone to. `records set` creates a record; `<name>` is relative to the zone (`@` is the apex), `<TYPE>` is case-insensitive, and for MX, CAA and SRV `<value>` is a JSON object. `--json` prints the API objects.
+
+### config schema, config check
+
+```bash
+21ci config schema                   # JSON Schema of 21ci.toml on stdout
+21ci config check [-f FILE] [--env NAME]
+```
+
+`schema` prints the schema for editor validation (`#:schema` / taplo). `check` loads and validates the project file offline (unknown keys, bad `[env.*]` overrides, invalid values are rejected with a line number; exit 2) and prints `file: ok (service …, project …, environment …)`; with `--json` also the rendered apply manifest. No node is contacted.
 
 ### init
 
@@ -1356,3 +1428,25 @@ Not covered: `/metrics`, `/healthz`, `/readyz` on the metrics listener (scrape o
 ## Versus `sample/scripts/deploy.sh`
 
 `21ci push` follows `deploy.sh` (same artifact formats, same slug cleanup, same `?activate=1&compile=`), with these differences: the service is only created with `--create` (the script always creates it); the lookup uses `GET /v1/services?slug=` instead of paging through the list; `--wait` waits for the build and implies `--compile eager`; a directory with a single source file and no `rt.json` is uploaded as that file whatever its name; and there is no `jq`/`curl` dependency. `invoke.sh` maps to `21ci invoke` (`--fail` is its exit-22 behaviour).
+
+## Project file commands (21ci.toml)
+
+These commands read `21ci.toml` (nearest one from the current directory upwards). The global `--config` is the
+contexts file, so the project file is chosen with `-f/--file PATH`; `--env NAME` merges `[env.NAME]` and targets the
+service `<name>-<NAME>`. An invalid file exits 2 with `config_invalid`.
+
+| Command | What it does |
+|---|---|
+| `21ci config schema` | print the JSON Schema of `21ci.toml` |
+| `21ci config check [-f F] [--env E]` | validate offline; `--json` adds the apply manifest |
+| `21ci deploy [--create] [--create-project] [-y] [--dry-run] [--no-build] [--wait BOOL] [--wait-timeout D]` | build, upload missing assets, show the apply diff, confirm, create the version, apply, print URL, domains and DNS records. `--json` needs `-y` |
+| `21ci dev [--port N] [--remote-node URL]` | start a local node (`rt --dev`, or docker via `dev.rt`), load `.dev.vars` (and `.dev.vars.<env>`) as secrets, deploy, redeploy on change |
+| `21ci secret put NAME [--from-file F]` | write a secret of the project's service |
+| `21ci secret bulk FILE` | write every `NAME=value` of a dotenv file |
+| `21ci domains add HOST [--no-write]` | attach, print DNS records, append `[[domains]]` to the file |
+| `21ci domains verify HOST` / `status [HOST]` | re-check DNS / show claim, DNS and TLS state |
+| `21ci dns zone add\|list\|rm` | hosted zones |
+| `21ci dns records list ZONE`, `set ZONE NAME TYPE VALUE [--ttl N]`, `rm ZONE ID` | zone records (VALUE is JSON for MX/CAA/SRV) |
+
+`21ci init --template` also accepts `astro-functions`, `spa-api`, `api-sql-cron`, `telegram-bot`, `ai`, `websocket`;
+each writes `21ci.toml`, `.dev.vars.example` and a `.gitignore` covering `.dev.vars*` (except the example).

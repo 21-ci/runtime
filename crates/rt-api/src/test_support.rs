@@ -336,6 +336,12 @@ pub async fn node() -> TestNode {
         fetches: Arc::default(),
         uploads: Arc::new(tokio::sync::Semaphore::new(crate::MAX_CONCURRENT_UPLOADS)),
         archives: Arc::new(crate::state::NoArchiveFetcher),
+        assets: Arc::new(crate::assets::Assets::new(
+            rt_store::AssetStore::open(root, meta.clone()).expect("asset store"),
+            meta.clone(),
+        )),
+        tls: Arc::new(crate::state::NoTls),
+        dns: Arc::new(crate::state::NoDns),
     };
     TestNode {
         dir,

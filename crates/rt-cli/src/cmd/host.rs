@@ -19,7 +19,7 @@ use crate::fmt;
 const VERIFY_LABEL: &str = "_rt-verify";
 
 /// Lowercase, no trailing dot, `[a-z0-9.-]`, at most 253 bytes: what the server accepts.
-fn normalize_host(h: &str) -> Result<String> {
+pub(super) fn normalize_host(h: &str) -> Result<String> {
     let host = h.trim().trim_end_matches('.').to_ascii_lowercase();
     let ok = !host.is_empty()
         && host.len() <= 253

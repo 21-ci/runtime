@@ -492,6 +492,34 @@ impl ArchiveFetcher for NoArchiveFetcher {
     }
 }
 
+/// Certificate state of custom hosts (`HostView.tls`). Implemented by `rt-server` over `rt-tls`.
+pub trait TlsStatus: Send + Sync {
+    /// `None` when the node has no `[tls]` / `[acme]` or the host has no certificate state yet.
+    fn status(&self, host: &str) -> Option<crate::dto::TlsView>;
+}
+
+/// Built-in DNS server control (`rt-dns`), implemented by `rt-server`.
+pub trait DnsControl: Send + Sync {
+    /// Reload the in-memory zone index from `meta.db` after a zone or record change.
+    fn reload(&self);
+}
+
+/// [`TlsStatus`] of a node without certificate management.
+pub struct NoTls;
+
+impl TlsStatus for NoTls {
+    fn status(&self, _host: &str) -> Option<crate::dto::TlsView> {
+        None
+    }
+}
+
+/// [`DnsControl`] of a node without the built-in DNS server.
+pub struct NoDns;
+
+impl DnsControl for NoDns {
+    fn reload(&self) {}
+}
+
 /// Everything the handlers need. Cheap to clone.
 #[derive(Clone)]
 pub struct ApiState {
@@ -547,6 +575,12 @@ pub struct ApiState {
     pub backups: Arc<dyn crate::backups::BackupControl>,
     /// The data browser's concurrency and rate limits (`data_browse.rs`).
     pub data_browse: Arc<crate::data_browse::DataBrowseGate>,
+    /// Static assets: blob store, concrete meta store and the parsed-config cache.
+    pub assets: Arc<crate::assets::Assets>,
+    /// Certificate state of custom hosts.
+    pub tls: Arc<dyn TlsStatus>,
+    /// Built-in DNS server control.
+    pub dns: Arc<dyn DnsControl>,
 }
 
 #[cfg(test)]

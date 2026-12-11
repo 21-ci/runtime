@@ -36,6 +36,9 @@ pub struct Bundle {
     pub handler_form: HandlerForm,
     pub lock_digest: Option<Digest>,
     pub modules: Vec<BundleModule>,
+    /// Enabled compatibility flags (`nodejs_compat`); part of the digest only when non-empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub compat_flags: Vec<String>,
 }
 
 #[derive(Debug, Error)]
@@ -56,7 +59,12 @@ impl Bundle {
             handler_form,
             lock_digest,
             modules: Vec::new(),
+            compat_flags: Vec::new(),
         }
+    }
+
+    pub fn has_compat_flag(&self, flag: &str) -> bool {
+        self.compat_flags.iter().any(|f| f == flag)
     }
 
     /// Sort modules by specifier (the canonical order).

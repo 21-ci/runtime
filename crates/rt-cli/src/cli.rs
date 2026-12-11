@@ -182,6 +182,20 @@ pub enum Command {
         #[command(subcommand)]
         cmd: SecretCmd,
     },
+    /// Build, upload assets and apply the project file (21ci.toml) to its service
+    Deploy(DeployArgs),
+    /// Run the project on a local node, redeploying on change
+    Dev(DevArgs),
+    /// Domains of the project's service (21ci.toml): add, verify, status
+    Domains {
+        #[command(subcommand)]
+        cmd: DomainsCmd,
+    },
+    /// Hosted DNS zones and records
+    Dns {
+        #[command(subcommand)]
+        cmd: DnsCmd,
+    },
     /// Custom hosts of a service (claims, DNS verification)
     Host {
         #[command(subcommand)]
@@ -271,6 +285,10 @@ pub enum Command {
 
 #[derive(Subcommand, Debug)]
 pub enum ConfigCmd {
+    /// Print the JSON Schema of 21ci.toml
+    Schema,
+    /// Validate 21ci.toml (and one environment of it) without a node
+    Check(ProjectArgs),
     /// Create or update a context (the first one becomes current)
     SetContext {
         name: String,
@@ -309,6 +327,141 @@ pub struct InitArgs {
     /// Write into a directory that is not empty
     #[arg(long)]
     pub force: bool,
+}
+
+// ---- project file commands -------------------------------------------------------------------
+
+/// Which project file and environment a command works on. (The global `--config` is the CLI
+/// contexts file, so the project file is `--file`.)
+#[derive(Args, Debug, Clone, Default)]
+pub struct ProjectArgs {
+    /// Project file (default: the nearest 21ci.toml from the current directory upwards)
+    #[arg(short = 'f', long = "file", value_name = "PATH")]
+    pub file: Option<PathBuf>,
+    /// Merge [env.NAME] over the top level; the service is <name>-<NAME>
+    #[arg(long, value_name = "NAME")]
+    pub env: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct DeployArgs {
+    #[command(flatten)]
+    pub project: ProjectArgs,
+    /// Create the service (and with --create-project its project) when missing
+    #[arg(long)]
+    pub create: bool,
+    /// Create the project too when it does not exist
+    #[arg(long)]
+    pub create_project: bool,
+    /// Skip the confirmation after the diff
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+    /// Show the diff and stop: nothing is uploaded or changed
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Do not run build.command
+    #[arg(long)]
+    pub no_build: bool,
+    /// Wait for the version build before applying
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set, value_name = "BOOL")]
+    pub wait: bool,
+    /// Give up waiting after this long
+    #[arg(long, value_parser = parse_duration_arg, default_value = "120s", value_name = "DURATION")]
+    pub wait_timeout: Duration,
+    /// Poll interval of --wait
+    #[arg(long, value_parser = parse_duration_arg, default_value = "1s", hide = true)]
+    pub wait_interval: Duration,
+}
+
+#[derive(Args, Debug)]
+pub struct DevArgs {
+    #[command(flatten)]
+    pub project: ProjectArgs,
+    /// Public port of the local node (default: dev.port, 8787)
+    #[arg(long)]
+    pub port: Option<u16>,
+    /// Use this control API instead of starting a node (e.g. http://127.0.0.1:8081)
+    #[arg(long, value_name = "URL")]
+    pub remote_node: Option<String>,
+    /// Deploy once and exit
+    #[arg(long, hide = true)]
+    pub once: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DomainsCmd {
+    /// Attach HOST to the service, print its DNS records, and add it to 21ci.toml
+    Add {
+        host: String,
+        #[command(flatten)]
+        project: ProjectArgs,
+        /// Do not edit 21ci.toml
+        #[arg(long)]
+        no_write: bool,
+    },
+    /// Ask the node to check the DNS of HOST now
+    Verify {
+        host: String,
+        #[command(flatten)]
+        project: ProjectArgs,
+    },
+    /// Claim, DNS and TLS state of the service's domains (or one HOST)
+    Status {
+        host: Option<String>,
+        #[command(flatten)]
+        project: ProjectArgs,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DnsCmd {
+    /// Hosted zones
+    Zone {
+        #[command(subcommand)]
+        cmd: DnsZoneCmd,
+    },
+    /// Records of a hosted zone
+    Records {
+        #[command(subcommand)]
+        cmd: DnsRecordsCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DnsZoneCmd {
+    /// Add a zone; prints the nameservers to delegate to
+    Add {
+        zone: String,
+    },
+    List,
+    #[command(alias = "remove")]
+    Rm {
+        zone: String,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DnsRecordsCmd {
+    List {
+        zone: String,
+    },
+    /// Create a record. VALUE is text; for MX/CAA/SRV pass a JSON object
+    Set {
+        zone: String,
+        /// Record name, relative to the zone (@ for the apex)
+        name: String,
+        /// A, AAAA, CNAME, TXT, NS, MX, CAA or SRV
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        value: String,
+        #[arg(long)]
+        ttl: Option<u32>,
+    },
+    #[command(alias = "remove")]
+    Rm {
+        zone: String,
+        id: String,
+    },
 }
 
 // ---- shared ----------------------------------------------------------------------------------
@@ -1235,6 +1388,23 @@ pub enum SecretCmd {
         /// (one trailing newline is dropped)
         #[arg(long, value_name = "FILE")]
         from_file: Option<PathBuf>,
+    },
+    /// Write a secret of the project's service (21ci.toml); the value comes from --from-file or stdin
+    Put {
+        name: String,
+        #[command(flatten)]
+        project: ProjectArgs,
+        /// Read the value from this file (verbatim). Without it the value is read from stdin
+        #[arg(long, value_name = "FILE")]
+        from_file: Option<PathBuf>,
+    },
+    /// Write every NAME=value of a dotenv file as a secret of the project's service
+    Bulk {
+        /// Dotenv file (e.g. .dev.vars)
+        #[arg(value_name = "DOTENV")]
+        dotenv: PathBuf,
+        #[command(flatten)]
+        project: ProjectArgs,
     },
     /// List secret names, with source and last sync (values are never shown)
     List(SvcArg),

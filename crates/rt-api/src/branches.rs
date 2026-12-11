@@ -75,6 +75,7 @@ fn branch_config(parent: &Service, scratch: ScratchConfig, egress_of_parent: boo
         config.egress = EgressRules {
             allowed_hosts: vec![NO_EGRESS_HOST.to_string()],
             denied_hosts: Vec::new(),
+            tcp_ports: Vec::new(),
         };
     }
     config.scratch = Some(scratch);

@@ -370,6 +370,7 @@ fn restore_into(file: &mut Input, data_dir: &Path, tmp: &Path, opts: &RestoreOpt
     let mut blobs: HashMap<ServiceId, BlobFiles> = HashMap::new();
     let mut service_dbs = Vec::new();
     let mut digests = Vec::new();
+    let mut asset_blobs = Vec::new();
     for f in &manifest.files {
         match EntryKind::parse(&f.path)? {
             EntryKind::Blob(svc, name) => {
@@ -377,6 +378,7 @@ fn restore_into(file: &mut Input, data_dir: &Path, tmp: &Path, opts: &RestoreOpt
             }
             EntryKind::ServiceDb(svc) => service_dbs.push(svc),
             EntryKind::ArtifactBlob(d) => digests.push(d),
+            EntryKind::AssetBlob(t, d) => asset_blobs.push((t, d)),
             _ => {}
         }
     }
@@ -406,6 +408,16 @@ fn restore_into(file: &mut Input, data_dir: &Path, tmp: &Path, opts: &RestoreOpt
                 "digest_mismatch",
                 "an artifact does not match its name",
             ));
+        }
+    }
+
+    // Asset blobs are named by their content too.
+    for (t, d) in &asset_blobs {
+        let path = tmp.join(EntryKind::AssetBlob(*t, *d).target());
+        let mut hashed = HashReader::new(File::open(path)?);
+        io::copy(&mut hashed, &mut io::sink())?;
+        if hashed.finish().1 != d.hex() {
+            return Err(BackupError::new("digest_mismatch", "an asset does not match its name"));
         }
     }
 

@@ -14,6 +14,7 @@
 pub mod blocking;
 pub mod calls;
 pub mod egress;
+pub mod egress_tcp;
 pub mod events;
 pub mod facade;
 pub mod handle;
@@ -33,6 +34,7 @@ pub use egress::{
     is_https_downgrade, is_redirect, redirect_method, ConnectRewrite, EgressBudget, EgressError, EgressGuard,
     EgressGuardConfig, EgressIo, EgressPolicy, EgressUsage, GuardedEgress, Request, Resolver, Response, SystemResolver,
 };
+pub use egress_tcp::{GuardedTcp, TcpEgress, TcpEgressConfig, TcpError, TcpMode, TcpSockets, MAX_TCP_READ};
 pub use events::{
     check_append, check_info, check_publish, check_read, AppendEntry, AppendedOut, PublishOpts, PublishOut, PubsubBus,
     ReadOpts, ReadPage, ReadStart, Reply, RequestOpts, StreamBus, TopicInfo,

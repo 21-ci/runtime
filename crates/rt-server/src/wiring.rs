@@ -90,6 +90,8 @@ const NO_ROOT_TOKEN_CONTROL: &str = "disabled (503 control_disabled)";
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// How often tenant storage is re-measured on disk for the storage quota.
 const STORAGE_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+/// How often unreferenced asset blobs and expired upload sessions are collected.
+const ASSET_GC_INTERVAL: Duration = Duration::from_secs(600);
 /// Cadence of the expired-KV sweep over open service databases.
 const KV_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// How often warm floors are reconciled with the live services.
@@ -1477,6 +1479,8 @@ pub async fn start_with(
         meta_db.inject_faults(f.clone());
     }
     let backup_meta = meta_db.clone();
+    let tls_meta = backup_meta.clone();
+    let asset_meta = backup_meta.clone();
     let meta: Arc<dyn MetaStore> = meta_db;
     // queue.db also holds the one-off schedules of std:schedule (its `delayed` table).
     let queue_db = SqliteQueueStore::open(
@@ -1647,8 +1651,15 @@ pub async fn start_with(
     let guest_guard_cfg = guard_cfg.clone();
     #[cfg(debug_assertions)]
     let guest_guard_cfg = rt_host::local_test_origin::apply_to_guests(guest_guard_cfg);
-    let egress: Arc<dyn EgressGuard> =
-        Arc::new(GuardedEgress::new(guest_guard_cfg, denylist.clone()).with_metrics(metrics.clone()));
+    let tcp = Arc::new(rt_host::TcpEgress::new(
+        rt_host::TcpEgressConfig::from_config(&cfg.egress, &guest_guard_cfg),
+        denylist.clone(),
+    ));
+    let egress: Arc<dyn EgressGuard> = Arc::new(
+        GuardedEgress::new(guest_guard_cfg, denylist.clone())
+            .with_metrics(metrics.clone())
+            .with_tcp(tcp),
+    );
     let archives: Arc<dyn rt_api::ArchiveFetcher> = opts.archive_fetcher.clone().unwrap_or_else(|| {
         let guard = GuardedEgress::new(crate::archive_fetch::archive_guard_config(&guard_cfg), denylist.clone())
             .with_metrics(metrics.clone());
@@ -2115,6 +2126,19 @@ pub async fn start_with(
         refresher,
     });
     control.set_promoter(&promoter);
+    let tls = crate::tls::init(
+        &cfg,
+        tls_meta,
+        Arc::new(local_secrets(&master, master_previous.as_ref())),
+        plans.clone(),
+        None,
+    )
+    .await?;
+    let tls_status: Arc<dyn rt_api::state::TlsStatus> = match tls.as_ref().and_then(|t| t.manager.clone()) {
+        Some(m) => Arc::new(crate::tls::TlsStatusView(m)),
+        None => Arc::new(rt_api::state::NoTls),
+    };
+    let asset_store = rt_store::AssetStore::open(&data_dir, asset_meta.clone()).map_err(startup("asset store"))?;
     let state = ApiState {
         backups: Arc::new(crate::backup::BackupCtl(backups.clone())),
         // On the data directory's filesystem: an import is renamed into place.
@@ -2154,6 +2178,9 @@ pub async fn start_with(
         fetches: Arc::default(),
         uploads: Arc::new(tokio::sync::Semaphore::new(rt_api::MAX_CONCURRENT_UPLOADS)),
         archives,
+        tls: tls_status,
+        dns: Arc::new(rt_api::state::NoDns),
+        assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
     rt_api::refresh_routes(&state)
         .await
@@ -2236,9 +2263,21 @@ pub async fn start_with(
         }
     };
     let mut servers: Vec<JoinHandle<std::io::Result<()>>> = Vec::new();
+    let mut public_router = invoke_router(state.clone(), Listener::Public);
+    if let Some(t) = &tls {
+        public_router = crate::tls::public_front(public_router, t);
+        crate::tls::bind_tls(
+            t,
+            invoke_router(state.clone(), Listener::Public),
+            &limits,
+            &shutdown_rx,
+            &mut servers,
+        )
+        .await?;
+    }
     let public = bind_tcp(
         &cfg.listeners.public,
-        invoke_router(state.clone(), Listener::Public),
+        public_router,
         &limits,
         &shutdown_rx,
         &mut servers,
@@ -2298,6 +2337,35 @@ pub async fn start_with(
     // 12. background tasks
     let mut background: Vec<JoinHandle<()>> = Vec::new();
     let mut periodic: Vec<PeriodicPass> = Vec::new();
+    if let Some(m) = tls.as_ref().and_then(|t| t.manager.clone()) {
+        let (task, pass) = spawn_periodic(cfg.acme.check_interval, false, move |_| {
+            let m = m.clone();
+            async move { m.tick().await }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    {
+        // Unreferenced asset blobs and expired upload sessions.
+        let assets = asset_store.clone();
+        let (task, pass) = spawn_periodic(ASSET_GC_INTERVAL, true, move |_| {
+            let (assets, meta) = (assets.clone(), asset_meta.clone());
+            async move {
+                match assets.gc(rt_store::ASSET_GRACE).await {
+                    Ok(g) if g.blobs + g.strays > 0 => {
+                        tracing::info!(blobs = g.blobs, strays = g.strays, bytes = g.bytes, "asset gc");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "asset gc failed"),
+                }
+                if let Err(e) = meta.asset_uploads_purge_expired(now_ms()).await {
+                    tracing::warn!(error = %e, "purging expired asset uploads failed");
+                }
+            }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
     background.extend(crate::telemetry::start(
         &cfg,
         meta.clone(),

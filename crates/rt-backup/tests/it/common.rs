@@ -90,6 +90,25 @@ impl Node {
         )
         .await
         .expect("version");
+        let assets = rt_store::AssetStore::open(root, meta.clone()).expect("assets");
+        let page = Bytes::from_static(b"<h1>site</h1>");
+        let page_sha = rt_types::Digest::of(&page).hex();
+        assets.put(tenant.id, &page_sha, None, page).await.expect("asset");
+        meta.asset_manifest_set(
+            svc.id,
+            rt_types::VersionNo(1),
+            tenant.id,
+            vec![rt_store::AssetEntry {
+                path: "/index.html".into(),
+                sha256: page_sha,
+                size: 13,
+                content_type: "text/html".into(),
+            }],
+            serde_json::json!({}),
+            serde_json::json!([]),
+        )
+        .await
+        .expect("manifest");
         let sealed = secrets.seal(&secret_aad(tenant.id, svc.id, "TOKEN"), b"s3cret");
         meta.put_secret(svc.id, "TOKEN", sealed.to_bytes())
             .await
@@ -211,10 +230,26 @@ pub fn read_entries(archive: &Path) -> Vec<RawEntry> {
 pub fn write_entries(path: &Path, entries: &[RawEntry]) {
     let mut out = File::create(path).expect("create");
     for e in entries {
+        if e.path.len() >= 100 {
+            // Past 99 bytes the name needs a GNU long-name entry; the builder writes it as the writer does.
+            assert!(
+                e.link.is_none() && e.kind == tar::EntryType::Regular,
+                "long names are for regular files"
+            );
+            let mut h = tar::Header::new_gnu();
+            h.set_size(e.body.len() as u64);
+            h.set_mode(0o600);
+            h.set_entry_type(e.kind);
+            let mut b = tar::Builder::new(Vec::new());
+            b.append_data(&mut h, &e.path, &e.body[..]).expect("long entry");
+            let blocks = b.into_inner().expect("blocks");
+            // The builder ends the archive; this entry is not the last.
+            out.write_all(&blocks[..blocks.len() - 1024]).expect("long entry");
+            continue;
+        }
         let mut h = tar::Header::new_old();
         {
             let old = h.as_old_mut();
-            assert!(e.path.len() < old.name.len(), "test path too long");
             old.name[..e.path.len()].copy_from_slice(e.path.as_bytes());
             if let Some(link) = &e.link {
                 old.linkname[..link.len()].copy_from_slice(link.as_bytes());

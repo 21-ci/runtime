@@ -5,6 +5,9 @@
 //! beyond `tokio::sync` for body channels. Every other crate depends on this one.
 
 pub mod body;
+pub mod challenge;
+pub mod codes;
+pub mod compat;
 pub mod control;
 pub mod digest;
 pub mod events;
@@ -12,6 +15,7 @@ pub mod ids;
 pub mod kinds;
 pub mod limits;
 pub mod migrations;
+pub mod mime;
 pub mod model;
 pub mod outcome;
 pub mod path_pattern;
@@ -24,6 +28,11 @@ pub mod task;
 pub mod upload;
 
 pub use body::{body_channel, Body, BodyError, BodySender};
+pub use challenge::ChallengeSink;
+pub use compat::{
+    check_compat_date, node_module, parse_compat_flags, valid_compat_date, CompatError, CompatFlag, NodeModule,
+    MAX_COMPAT_DATE, MAX_COMPAT_FLAGS, NODE_BUILTINS, NODE_UNSUPPORTED,
+};
 pub use control::{
     BuildReport, ConfigDelta, ConfigEvent, ConfigSnapshot, ConfigStream, ControlPlane, CpError, CONTROL_PLANE_VERSION,
 };
@@ -39,6 +48,7 @@ pub use migrations::{
     build_migrations, file_of, plan_migrations, AppliedMigration, MigrationEntry, MigrationFailure, MigrationFile,
     MigrationSetError, MAX_MIGRATION_BYTES, MAX_MIGRATION_FILES,
 };
+pub use mime::{content_type_for, DEFAULT_CONTENT_TYPE};
 pub use model::PENDING_FETCHING;
 pub use model::{
     default_environment, scope_admits, valid_environment, valid_service_slug, Access, ApiKey, BuildState, CallAccess,
@@ -50,6 +60,7 @@ pub use model::{
     MAX_ALLOWED_CALLERS, MAX_ENVIRONMENT_LEN, NO_EGRESS_HOST,
 };
 pub use model::{validate_rate_rules, RateBy, RateRule, MAX_RATE_RULES, MAX_RATE_RULE_VALUE};
+pub use model::{BlockLevel, PublicBlock};
 pub use outcome::{BuildFailReason, BuildFailure, Diagnostic, KillReason, Outcome, RejectReason, Reply, TaskTimings};
 pub use plan::{EgressDefault, Plan, PlanLimitsMax, TriggerKind};
 pub use project::{

@@ -10,6 +10,7 @@
 //! No other crate writes SQL against these databases.
 
 pub mod artifact;
+pub mod assets;
 pub mod backups;
 pub mod blocking;
 pub mod browse;
@@ -29,6 +30,7 @@ pub mod stream;
 pub mod sync_sql;
 
 pub use artifact::{ArtifactStore, LocalArtifactStore, ARTIFACT_GRACE};
+pub use assets::{sha_ok, AssetGc, AssetStore, ASSET_GRACE};
 pub use backups::BackupRow;
 pub use blocking::{charge_cpu, with_cpu_meter, BlockingRunner, CpuMeter, TokioBlocking};
 pub use browse::{
@@ -47,8 +49,10 @@ pub use delayed::{
 pub use error::{Result, StoreError};
 pub use faults::{Fault, Faults};
 pub use meta::{
-    HostRelease, MetaStore, Page, PageReq, SecretMeta, SecretRef, SecretRefTarget, ServiceFilter, SqliteMetaStore,
-    TelemetryCounts, TelemetryState, TenantPatch, TenantScope, UsageRow, WarmFloorCap, MIGRATIONS as META_MIGRATIONS,
+    AssetBlobRow, AssetEntry, AssetUploadRow, DnsRecordRow, DnsZoneRow, HostRelease, MetaStore, Page, PageReq,
+    SecretMeta, SecretRef, SecretRefTarget, ServiceCompat, ServiceFilter, SqliteMetaStore, TelemetryCounts,
+    TelemetryState, TenantPatch, TenantScope, TlsCertRow, UsageRow, WarmFloorCap, META_TRIGGERS,
+    MIGRATIONS as META_MIGRATIONS,
 };
 pub use queue::{
     DlqEntry, Leased, NewMessage, QueueStats, QueueStore, RetryResult, SqliteQueueStore, MIGRATIONS as QUEUE_MIGRATIONS,

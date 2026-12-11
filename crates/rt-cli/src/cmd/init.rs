@@ -86,6 +86,7 @@ pub fn run(json: bool, a: &InitArgs) -> Result<()> {
             name.replace('-', "_")
         ),
         template::Template::WasmJs => format!("./build.sh && 21ci push dist/app.wasm --service {name} --create"),
+        _ => "21ci deploy --create".to_string(),
     };
     fmt::emitln(&format!("Next: cd {} && {push}", a.dir.display()));
     Ok(())

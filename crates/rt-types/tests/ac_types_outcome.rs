@@ -150,6 +150,7 @@ fn every_documented_reason_except_ingress_only_ones_is_produced_by_some_outcome(
         ("method_not_allowed", 405),
         ("too_large", 413),
         ("route_stale", 503),
+        ("service_blocked", 503),
         // async invocation: refused at accept, before any task exists
         ("async_not_allowed", 403),
         ("async_backlog_full", 429),

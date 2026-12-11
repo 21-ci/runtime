@@ -153,6 +153,8 @@ Service routing and discovery:
 [routing]
 base_domain = "fn.example.com"  # Base domain for service URLs
                                  # Services become {slug}.fn.example.com
+public_target = ""               # CNAME target custom hosts point at (e.g. "edge.example.net");
+                                 # empty: hosts are told A/AAAA from dns.public_ipv4/ipv6
 ```
 
 ### Custom Hosts
@@ -471,6 +473,73 @@ tenant, 0 = only the node cap), `max_sockets_per_object` and `ws_max_message_byt
 message over it closes the socket with 1009); `allowed_triggers` must list `websocket`. A service
 can narrow them with its `ws` block (`allowed_origins`, `warm`, `max_sockets`, docs/api.md).
 
+### Static Assets and Outbound TCP (`[assets]`, `[egress]`)
+
+Limits for the static assets a version carries (restart required):
+
+```toml
+[assets]
+max_file_bytes = 26214400  # Largest single file in bytes (25 MiB); 413 assets_too_large
+max_files = 20000          # Files per version; 413 assets_too_many
+upload_ttl = "1h"          # An asset upload session expires after this (410 upload_expired)
+```
+
+Sizes are plain byte counts. The tenant-wide total is the plan's `assets_max_bytes`.
+
+Guest TCP sockets (`connect()` from `cloudflare:sockets` / `std:sockets/tcp`) are off by default:
+
+```toml
+[egress]
+tcp_enabled = false           # false: connect() fails with tcp_disabled
+tcp_allowed_ports = []        # Ports connect() may reach, e.g. [465, 587] for SMTP submission
+tcp_max_sockets_per_task = 4  # 1..=64; one more fails with tcp_too_many_sockets
+tcp_idle_timeout = "60s"      # A socket without traffic this long is closed
+```
+
+A port is usable only if it is in `tcp_allowed_ports`, in the plan's `egress_tcp_ports` and in the
+service's `egress.tcp_ports`. `denied_ports` applies to `fetch` only. `denied_hosts`,
+`denied_cidrs` and the private-address checks apply to `connect()` as they do to `fetch`.
+
+### HTTPS, Certificates and DNS (`[tls]`, `[acme]`, `[dns]`)
+
+All three are off by default and restart-required.
+
+```toml
+[tls]
+enabled = false
+listen = "0.0.0.0:443"
+http_redirect = true   # The plain public listener answers 308 to https (not /.well-known/acme-challenge/)
+min_version = "1.2"    # "1.2" | "1.3"
+
+[acme]
+enabled = false        # Needs tls.enabled and accept_terms = true
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"  # https; http to loopback only (Pebble)
+contact = []           # mailto: URLs
+accept_terms = false
+challenges = ["tls-alpn-01", "http-01"]  # Order of preference; "dns-01" needs dns.enabled
+renew_before = "30d"   # At least 1d
+check_interval = "1h"  # At least 60s
+max_orders_per_hour = 20
+base_domain_wildcard = false  # *.routing.base_domain via dns-01; needs dns.enabled and the base domain in dns.operator_zones
+
+[dns]
+enabled = false        # Needs nameservers and soa_email
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+nameservers = []       # This node's name servers, e.g. ["ns1.example.net", "ns2.example.net"]
+public_ipv4 = []       # A records for hosts under hosted zones
+public_ipv6 = []       # AAAA records
+soa_email = ""         # SOA RNAME as a host name: "hostmaster.example.net"
+default_ttl = "300s"   # 1s..1d
+max_records_per_zone = 500   # 1..=10000
+verify_interval = "5m" # How often pending zones are checked for NS delegation (at least 60s)
+rate_limit_qps_per_ip = 100
+operator_zones = []    # Zones the operator hosts itself, e.g. the base domain
+```
+
+Listeners must be `host:port` (no unix sockets). Plans cap tenants with `acme_max_certs` and
+`dns_max_zones` (0 = no hosted DNS).
+
 ### Other Sections
 
 Remaining sections keep the shape of the defconfigs; every key is listed in `config/schema.json`.
@@ -484,7 +553,7 @@ Remaining sections keep the shape of the defconfigs; every key is listed in `con
 | `[deploy]` | `retain_versions` (10), `auto_rollback` (true), `drain_max` (`"15m"`, bounded `1s`..`24h`; restart required): the longest a superseded version may keep a switch in `draining` after a live-version flip. The drain deadline is the longest task wall or queue timeout plus 30 s, capped by this. `dry_run_max_mb` (256, at least 1; restart required): the most data a branch's `copy_data` may copy, database and blobs together; over it the create is `413 copy_data_too_large`, and a migration dry run is `413 dry_run_too_large`. `migration_budget` (`"60s"`, bounded `1s`..`1h`): how long one version's SQL migrations may take at a promote; over it they roll back with `409 migration_timeout`. |
 | `[import]` | `max_bundle_mb` (4096, at least 1; restart required): the largest app bundle `POST /v1/services/import` takes, counted as it arrives; over it the import is `413 too_large`. A bundle may unpack to eight times this. |
 | `[sysmon]` `[rebalance]` `[io]` `[disk]` `[s3]` `[supervisor]` `[secrets]` `[egress]` `[logs]` `[metrics]` `[otel]` | see the defconfigs |
-| `[plans.<name>]` | tenant plans (a `free` plan always exists), see [SECURITY.md](https://github.com/21-ci/runtime/blob/main/SECURITY.md#tenancy-plans-and-quotas). Preview keys: `max_scratch` (5; 0 = no cap of its own), `scratch_ttl_max` (604800 seconds; 0 = no cap). Event keys: `max_async_pending` (pending async invocations per service, free 10000), `max_topics` (topics per tenant, free 10), `max_topic_partitions` (1..=16, free 4), `max_stream_mb` (stream record MB per tenant, free 100), `max_stream_retention_hours` (free 72). Platform caps, 0 = none: `cpu_ms_per_day` (free 0), `max_projects` (free 20), `max_environments_per_project` (free 10), `max_branches` (free 10), `max_secrets_per_service` (free 100), `max_custom_hosts` (free 10), `max_versions_retained` and `log_retention_days` (free 0 = the node's value; a plan only lowers it), `max_fetches_per_call` and `max_log_lines_per_call` (free 0 = trigger defaults; a plan only lowers them). See the hosted plan example below; `limits_max.min_run_time_ms` (largest `scaling.min_run_time_ms`, free 60000; the effective cap is the lower of it and `sched.min_run_time_max_ms`). `allowed_triggers` values: `http`, `interval`, `cron`, `queue`, `call`, `websocket`, `pubsub`, `stream` (free default: all but `cron`) |
+| `[plans.<name>]` | tenant plans (a `free` plan always exists), see [SECURITY.md](https://github.com/21-ci/runtime/blob/main/SECURITY.md#tenancy-plans-and-quotas). Preview keys: `max_scratch` (5; 0 = no cap of its own), `scratch_ttl_max` (604800 seconds; 0 = no cap). Event keys: `max_async_pending` (pending async invocations per service, free 10000), `max_topics` (topics per tenant, free 10), `max_topic_partitions` (1..=16, free 4), `max_stream_mb` (stream record MB per tenant, free 100), `max_stream_retention_hours` (free 72). Platform caps, 0 = none: `cpu_ms_per_day` (free 0), `max_projects` (free 20), `max_environments_per_project` (free 10), `max_branches` (free 10), `max_secrets_per_service` (free 100), `max_custom_hosts` (free 10), `max_versions_retained` and `log_retention_days` (free 0 = the node's value; a plan only lowers it), `max_fetches_per_call` and `max_log_lines_per_call` (free 0 = trigger defaults; a plan only lowers them). See the hosted plan example below; `limits_max.min_run_time_ms` (largest `scaling.min_run_time_ms`, free 60000; the effective cap is the lower of it and `sched.min_run_time_max_ms`). `allowed_triggers` values: `http`, `interval`, `cron`, `queue`, `call`, `websocket`, `pubsub`, `stream` (free default: all but `cron`) Project-config keys: `assets_max_bytes` (1073741824, static-asset bytes per tenant), `egress_tcp_ports` (`[]`, ports `connect()` may use; empty = no outbound TCP), `acme_max_certs` (10), `dns_max_zones` (0 = no hosted DNS). |
 | `[[binding]]` | operator platform bindings (reachable from operator SDK services only). Operator SDKs are not configured here: `21ci sdk publish`; a leftover `[[sdk]]` fails to load |
 
 Hosted plan example. Defconfigs state no plans, so a node runs the built-in `free` until you add these:

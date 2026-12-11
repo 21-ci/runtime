@@ -2,7 +2,7 @@
 //!
 //! Order (docs/deploy.md): the caller's GC pause, then `meta.db`, which fixes the set of services
 //! and versions; `queue.db`, `streams.db`; each service in that meta snapshot under its hold;
-//! artifacts the meta copy references. Scratch is one database at a time: each is copied, checked,
+//! artifacts and asset blobs the meta copy references. Scratch is one database at a time: each is copied, checked,
 //! compressed into the archive and deleted.
 
 use std::collections::BTreeSet;
@@ -147,6 +147,8 @@ fn schema_version(db: &Path) -> Result<u32> {
 struct MetaFacts {
     services: Vec<ServiceId>,
     artifacts: BTreeSet<Digest>,
+    /// Blobs of every version's asset manifest.
+    assets: BTreeSet<(TenantId, Digest)>,
 }
 
 fn read_meta_facts(meta_copy: &Path) -> Result<MetaFacts> {
@@ -170,7 +172,18 @@ fn read_meta_facts(meta_copy: &Path) -> Result<MetaFacts> {
         .iter()
         .filter_map(|d| d.strip_prefix(Digest::PREFIX).and_then(|h| Digest::from_hex(h).ok()))
         .collect();
-    Ok(MetaFacts { services, artifacts })
+    let assets = c
+        .prepare("SELECT DISTINCT tenant_id, sha256 FROM asset_manifests")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?
+        .iter()
+        .filter_map(|(t, h)| Some((t.parse().ok()?, Digest::from_hex(h).ok()?)))
+        .collect();
+    Ok(MetaFacts {
+        services,
+        artifacts,
+        assets,
+    })
 }
 
 /// Open one sealed secret of the meta copy under the current keys: a backup whose secrets nothing
@@ -373,7 +386,16 @@ pub fn create_archive_to(
         }
     }
 
-    // 5. manifest and MAC, last
+    // 5. asset blobs the meta copy references (content-addressed per tenant, sharded on disk)
+    let assets = src.data_dir.join("assets");
+    for (tenant, d) in &facts.assets {
+        check_cancel(cancel)?;
+        let hex = d.hex();
+        let path = assets.join(tenant.to_string()).join(&hex[..2]).join(&hex);
+        w.add_file(&EntryKind::AssetBlob(*tenant, *d), &path)?;
+    }
+
+    // 6. manifest and MAC, last
     let Writer { mut tar, files } = w;
     let manifest = Manifest {
         format: FORMAT,

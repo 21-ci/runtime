@@ -127,6 +127,13 @@ async fn run_build(deps: Arc<BuildDeps>, spec: TaskSpec, cx: ExecCx) -> Outcome 
         lock,
         timeout,
     };
+    let compat_flags = match (&deps.meta, svc) {
+        (Some(meta), s) if s != ServiceId::from_u128(0) => match meta.service_compat(s).await {
+            Ok(c) => rt_types::parse_compat_flags(&c.flags).unwrap_or_default(),
+            Err(_) => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
     let mut bcx = BuildCx {
         artifacts: deps.artifacts.clone(),
         fetcher: deps.fetcher.clone(),
@@ -137,6 +144,7 @@ async fn run_build(deps: Arc<BuildDeps>, spec: TaskSpec, cx: ExecCx) -> Outcome 
         sdks: deps.sdks.clone(),
         reservation: cx.reservation,
         deadline: cx.deadline,
+        compat_flags,
     };
     let built = deps.builder.build(&req, &mut bcx).await;
     // (lock digest, bundle digest) of a build whose artifact is stored and loads.
