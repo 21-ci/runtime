@@ -126,14 +126,7 @@ impl ClusterAdapter {
             | ClusterError::TokenRejected
             | ClusterError::CaMismatch => 400,
             ClusterError::Unreachable(_) => 502,
-            ClusterError::NotLeader { .. } => {
-                if self.node.leader_addr().is_some() {
-                    307
-                } else {
-                    503
-                }
-            }
-            ClusterError::NoQuorum => 503,
+            ClusterError::NotLeader { .. } | ClusterError::NoQuorum => 503,
             ClusterError::UnknownNode(_) => 404,
             ClusterError::Io(_) | ClusterError::Internal(_) => 500,
         };
@@ -152,6 +145,14 @@ impl ClusterControl for ClusterAdapter {
 
     fn leader_addr(&self) -> Option<String> {
         self.node.leader_addr()
+    }
+
+    fn leader_id(&self) -> Option<String> {
+        self.node.leader_id()
+    }
+
+    fn is_fenced_leader(&self) -> bool {
+        !self.is_member() || self.node.is_fenced_leader()
     }
 
     fn node_id(&self) -> Option<String> {
