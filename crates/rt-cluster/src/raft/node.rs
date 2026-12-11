@@ -175,6 +175,11 @@ impl RaftNode {
         self.sm.nodes()
     }
 
+    /// Whether `id` was removed or left and may never rejoin.
+    pub fn is_revoked(&self, id: &str) -> bool {
+        self.sm.is_revoked(id)
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.sm.epoch()
     }

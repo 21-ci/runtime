@@ -62,6 +62,13 @@ fn internal(e: impl std::fmt::Display) -> ClusterError {
     ClusterError::Internal(e.to_string())
 }
 
+/// Generic unreachable error: the target and OS error stay in the debug log, never in the API answer (they would
+/// turn a join address into a port-scan oracle).
+fn unreachable(addr: &str, e: &reqwest::Error) -> ClusterError {
+    tracing::debug!(%addr, error = %e, "peer unreachable");
+    ClusterError::Unreachable("peer unreachable".to_string())
+}
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -76,6 +83,10 @@ pub struct PeerAuth(pub bool);
 /// Per-request marker: the `node-<id>.rt-cluster` SAN of the presented client certificate, if any.
 #[derive(Debug, Clone)]
 pub struct PeerSan(pub Option<String>);
+
+/// Per-request marker: the remote socket IP of the connection.
+#[derive(Debug, Clone, Copy)]
+pub struct PeerAddr(pub std::net::IpAddr);
 
 fn pem_der(pem: &str, label: &str) -> Result<Vec<u8>, ClusterError> {
     let (_, p) = x509_parser::pem::parse_x509_pem(pem.as_bytes()).map_err(internal)?;
@@ -330,7 +341,7 @@ impl PeerClient {
             if error_chain_mentions(&e, PIN_MISMATCH) {
                 ClusterError::CaMismatch
             } else {
-                ClusterError::Unreachable(format!("{addr}: {}", e.without_url()))
+                unreachable(addr, &e)
             }
         })?;
         if resp.status().is_success() {
@@ -339,7 +350,7 @@ impl PeerClient {
         let status = resp.status();
         match resp.json::<WireError>().await {
             Ok(w) => Err(w.into_error()),
-            Err(_) => Err(ClusterError::Internal(format!("{addr}: peer answered {status}"))),
+            Err(_) => Err({ tracing::debug!(%status, "peer answered without an error body"); ClusterError::Internal("peer answered with an error".to_string()) }),
         }
     }
 
@@ -358,7 +369,7 @@ impl PeerClient {
             .timeout(timeout)
             .body(body);
         let resp = self.send(req, addr).await?;
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| ClusterError::Unreachable(format!("{addr}: {}", e.without_url())))
+        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| unreachable(addr, &e))
     }
 
     /// POST a JSON body; decode the JSON response. A `NotLeader` answer is returned as `NotLeader`.
@@ -370,7 +381,7 @@ impl PeerClient {
     ) -> Result<Resp, ClusterError> {
         let bytes = serde_json::to_vec(body).map_err(internal)?;
         let out = self.post_bytes(addr, path, bytes, Duration::from_secs(15)).await?;
-        serde_json::from_slice(&out).map_err(|e| ClusterError::Internal(format!("{addr}: bad response: {e}")))
+        serde_json::from_slice(&out).map_err(|e| { tracing::debug!(error = %e, "bad peer response"); ClusterError::Internal("bad peer response".to_string()) })
     }
 
     /// POST that also reports where a non-leader pointed us (`WireError.leader_addr`), for join redirects.
@@ -391,13 +402,13 @@ impl PeerClient {
             let err = if error_chain_mentions(&e, PIN_MISMATCH) {
                 ClusterError::CaMismatch
             } else {
-                ClusterError::Unreachable(format!("{addr}: {}", e.without_url()))
+                unreachable(addr, &e)
             };
             (err, None)
         })?;
         let status = resp.status();
         if status.is_success() {
-            let b = resp.bytes().await.map_err(|e| (ClusterError::Unreachable(e.without_url().to_string()), None))?;
+            let b = resp.bytes().await.map_err(|e| (unreachable("peer", &e), None))?;
             return serde_json::from_slice(&b).map_err(|e| (internal(e), None));
         }
         match resp.json::<WireError>().await {
@@ -405,7 +416,7 @@ impl PeerClient {
                 let leader_addr = w.leader_addr.clone();
                 Err((w.into_error(), leader_addr))
             }
-            Err(_) => Err((ClusterError::Internal(format!("{addr}: peer answered {status}")), None)),
+            Err(_) => Err(({ tracing::debug!(%status, "peer answered without an error body"); ClusterError::Internal("peer answered with an error".to_string()) }, None)),
         }
     }
 
@@ -413,9 +424,9 @@ impl PeerClient {
     pub async fn get_bytes(&self, addr: &str, path: &str) -> Result<Vec<u8>, ClusterError> {
         let resp = self.send(self.http.get(Self::url(addr, path)).timeout(Duration::from_secs(300)), addr).await?;
         if resp.content_length().is_some_and(|n| n > MAX_GET_BYTES) {
-            return Err(ClusterError::Invalid(format!("{addr}: response larger than {MAX_GET_BYTES} bytes")));
+            return Err(ClusterError::Invalid(format!("response larger than {MAX_GET_BYTES} bytes")));
         }
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| ClusterError::Unreachable(format!("{addr}: {}", e.without_url())))
+        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| unreachable(addr, &e))
     }
 }
 
@@ -444,6 +455,18 @@ impl RaftTransport for HttpTransport {
 pub struct PeerServer {
     local_addr: SocketAddr,
     task: JoinHandle<()>,
+}
+
+/// 403 answer for a certificate that chains to the CA but is not allowed to call this route.
+pub fn forbidden(message: &str) -> Response {
+    let body = WireError {
+        code: "internal".to_string(),
+        message: message.to_string(),
+        leader_id: None,
+        leader_addr: None,
+        protocol: None,
+    };
+    (StatusCode::FORBIDDEN, Json(body)).into_response()
 }
 
 async fn require_client_cert(req: Request, next: Next) -> Response {
@@ -489,7 +512,7 @@ impl Drop for PeerServer {
 async fn accept_loop(listener: TcpListener, tls: Arc<TlsSlot>, app: Router) {
     let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     loop {
-        let (stream, _) = match listener.accept().await {
+        let (stream, remote) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 tracing::warn!(error = %e, "peer accept failed");
@@ -515,6 +538,7 @@ async fn accept_loop(listener: TcpListener, tls: Arc<TlsSlot>, app: Router) {
                 async move {
                     req.extensions_mut().insert(PeerAuth(authed));
                     req.extensions_mut().insert(PeerSan(san));
+                    req.extensions_mut().insert(PeerAddr(remote.ip()));
                     app.oneshot(req.map(Body::new)).await
                 }
             });

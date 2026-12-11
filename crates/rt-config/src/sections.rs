@@ -1194,6 +1194,8 @@ section! {
         pub role: rt_types::cluster::NodeRole,
         pub heartbeat_ms: u32,
         pub election_timeout_ms: u32,
+        /// Dial loopback, link-local and cloud-metadata peer addresses (development and tests only).
+        pub allow_loopback: bool,
     }
 }
 impl Default for ClusterConfig {
@@ -1208,6 +1210,7 @@ impl Default for ClusterConfig {
             role: rt_types::cluster::NodeRole::Voter,
             heartbeat_ms: 500,
             election_timeout_ms: 4000,
+            allow_loopback: false,
         }
     }
 }

@@ -3,7 +3,7 @@
 //! [`StateMachine`] has no I/O; the openraft adapter in `store.rs` drives it from committed log entries.
 //! Every command is deterministic (time comes in the command), so all replicas converge.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rt_types::cluster::{
     valid_priority, valid_timing, ClusterMode, ClusterSettings, ClusterView, Epoch, NodePatch, NodeRole,
@@ -35,6 +35,8 @@ pub struct StateMachine {
     tokens: BTreeMap<String, TokenRecord>,
     epoch: Epoch,
     leader: Option<String>,
+    /// Ids of nodes that were removed or left; they can never rejoin (their certificates stay valid until expiry).
+    revoked: BTreeSet<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -45,6 +47,8 @@ struct SnapshotWire {
     tokens: BTreeMap<String, TokenRecord>,
     epoch: Epoch,
     leader: Option<String>,
+    #[serde(default)]
+    revoked: BTreeSet<String>,
 }
 
 fn hex(hash: &[u8; 32]) -> String {
@@ -95,6 +99,9 @@ impl StateMachine {
                 if self.nodes.contains_key(&node.id) {
                     return Err(ClusterError::Invalid(format!("node {} already exists", node.id)));
                 }
+                if self.revoked.contains(&node.id) {
+                    return Err(ClusterError::Invalid(format!("node {} was removed from the cluster", node.id)));
+                }
                 self.nodes.insert(node.id.clone(), node);
                 Ok(())
             }
@@ -102,6 +109,7 @@ impl StateMachine {
                 if self.nodes.remove(&node_id).is_none() {
                     return Err(ClusterError::UnknownNode(node_id));
                 }
+                self.revoked.insert(node_id.clone());
                 if self.leader.as_deref() == Some(node_id.as_str()) {
                     self.leader = None;
                 }
@@ -210,6 +218,11 @@ impl StateMachine {
         self.nodes.get(id)
     }
 
+    /// Whether `id` was removed (or left) and so may never rejoin.
+    pub fn is_revoked(&self, id: &str) -> bool {
+        self.revoked.contains(id)
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }
@@ -262,6 +275,7 @@ impl StateMachine {
             tokens: self.tokens.clone(),
             epoch: self.epoch,
             leader: self.leader.clone(),
+            revoked: self.revoked.clone(),
         };
         // Plain data with string map keys: serialization cannot fail.
         serde_json::to_vec(&wire).unwrap_or_default()
@@ -280,6 +294,7 @@ impl StateMachine {
             tokens: wire.tokens,
             epoch: wire.epoch,
             leader: wire.leader,
+            revoked: wire.revoked,
         })
     }
 }

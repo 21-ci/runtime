@@ -1682,6 +1682,12 @@
         "default": 4000,
         "help": "Election timeout in ms (>= 4 x heartbeat, <= 60000)",
         "profile_scoped": false
+      },
+      "allow_loopback": {
+        "type": "bool",
+        "default": false,
+        "help": "Dial loopback, link-local and cloud-metadata peer addresses (development and tests only)",
+        "profile_scoped": false
       }
     }
   },

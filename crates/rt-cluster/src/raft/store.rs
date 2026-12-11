@@ -300,6 +300,10 @@ impl SmHandle {
     pub fn node(&self, id: &str) -> Option<NodeView> {
         self.lock().sm.node(id).cloned()
     }
+
+    pub fn is_revoked(&self, id: &str) -> bool {
+        self.lock().sm.is_revoked(id)
+    }
 }
 
 impl RaftSnapshotBuilder<TypeConfig> for SmHandle {

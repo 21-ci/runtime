@@ -15,7 +15,9 @@ use crate::ClusterError;
 
 const NODE_ID_FILE: &str = "node_id";
 const CA_VALIDITY_YEARS: i32 = 20;
-const NODE_VALIDITY_DAYS: i64 = 825;
+/// Node leaf lifetime. Removed ids are refused by membership checks (TLS-layer revocation is absent), so expiry only
+/// bounds a leaked key. KNOWN GAP: no automatic renewal yet; a member must leave and rejoin before expiry.
+const NODE_VALIDITY_DAYS: i64 = 365;
 
 fn internal(e: impl std::fmt::Display) -> ClusterError {
     ClusterError::Internal(e.to_string())

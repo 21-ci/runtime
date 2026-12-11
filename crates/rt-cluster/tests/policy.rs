@@ -17,6 +17,7 @@ fn cfg(addr: &str) -> ClusterConfig {
     let mut c = ClusterConfig::default();
     c.peer_listen = addr.into();
     c.advertise_addr = addr.into();
+    c.allow_loopback = true;
     c.heartbeat_ms = 200;
     c.election_timeout_ms = 1000;
     c

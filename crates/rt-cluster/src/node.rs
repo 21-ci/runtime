@@ -9,7 +9,7 @@
 //! joiner's peer listener to come up with its fresh certificate and admits it to raft membership.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -39,7 +39,7 @@ pub use crate::raft::LeaderChange;
 use crate::health::{preferred_leader, FailureDetector, Load};
 use crate::identity::{write_private, ClusterCa, NodeIdentity, NodeKeys};
 use crate::peer::{
-    self, ApiError, HttpTransport, PeerClient, PeerSan, PeerServer, TlsSlot, HEARTBEAT_PATH, JOIN_PATH, LEAVE_PATH,
+    self, ApiError, HttpTransport, PeerAddr, PeerClient, PeerSan, PeerServer, TlsSlot, HEARTBEAT_PATH, JOIN_PATH, LEAVE_PATH,
     RAFT_APPEND_PATH, RAFT_SNAPSHOT_PATH, RAFT_TRANSFER_PATH, RAFT_VOTE_PATH,
 };
 use crate::raft::{RaftCommand, RaftNode, RaftNodeConfig, RpcKind};
@@ -54,6 +54,11 @@ const EVENT_CAP: usize = 500;
 /// Minimum spacing between automatic failback attempts.
 const FAILBACK_COOLDOWN: Duration = Duration::from_secs(30);
 const DEFAULT_TTL_SECS: u32 = 900;
+/// Forced-promotion requests are accepted at most once per this long.
+const PROMOTE_COOLDOWN: Duration = Duration::from_secs(10);
+const MAX_CONCURRENT_JOINS: usize = 4;
+const JOIN_WINDOW: Duration = Duration::from_secs(60);
+const JOIN_MAX_PER_WINDOW: usize = 10;
 const MAX_TTL_SECS: u32 = 86_400;
 const MAX_FIELD_LEN: usize = 64;
 const STATE_FILE: &str = "state.json";
@@ -230,6 +235,7 @@ struct Member {
     det_params: Mutex<(u32, u32)>,
     /// Contact addresses that worked for a node id (preferred over its advertised one).
     learned: Mutex<HashMap<String, String>>,
+    last_promote: Mutex<Option<Instant>>,
     own_addr: Mutex<String>,
     last_states: Mutex<HashMap<String, NodeState>>,
     last_rtt: Mutex<Option<f64>>,
@@ -443,6 +449,9 @@ struct Inner {
     events: Mutex<VecDeque<ClusterEvent>>,
     last_leader_event: Mutex<Option<(Option<String>, u64)>>,
     leader_tx: broadcast::Sender<LeaderChange>,
+    /// Per-IP `/peer/v1/join` attempt times (sliding window).
+    join_hits: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    join_slots: Arc<tokio::sync::Semaphore>,
     /// Serialises create / join / leave.
     op: tokio::sync::Mutex<()>,
 }
@@ -456,6 +465,27 @@ pub struct ClusterNode {
 impl Inner {
     fn member(&self) -> Result<Arc<Member>, ClusterError> {
         self.member.load_full().ok_or(ClusterError::NotEnabled)
+    }
+
+    /// Sliding-window limiter for join attempts from one remote IP.
+    fn join_rate_ok(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let mut hits = lock(&self.join_hits);
+        if hits.len() >= 1024 {
+            hits.retain(|_, q| q.back().is_some_and(|t| now.duration_since(*t) < JOIN_WINDOW));
+            if hits.len() >= 1024 {
+                return false;
+            }
+        }
+        let q = hits.entry(ip).or_default();
+        while q.front().is_some_and(|t| now.duration_since(*t) >= JOIN_WINDOW) {
+            q.pop_front();
+        }
+        if q.len() >= JOIN_MAX_PER_WINDOW {
+            return false;
+        }
+        q.push_back(now);
+        true
     }
 
     fn effective(&self, addr: &str) -> String {
@@ -546,6 +576,7 @@ impl Inner {
             detector: Mutex::new(FailureDetector::new(self.cfg.heartbeat_ms, self.cfg.election_timeout_ms)),
             det_params: Mutex::new((self.cfg.heartbeat_ms, self.cfg.election_timeout_ms)),
             learned: Mutex::new(HashMap::new()),
+            last_promote: Mutex::new(None),
             own_addr: Mutex::new(own_addr),
             last_states: Mutex::new(HashMap::new()),
             last_rtt: Mutex::new(None),
@@ -595,7 +626,9 @@ impl Inner {
         if let Some(s) = lock(&self.server).as_ref() {
             return Ok(s.local_addr());
         }
-        let router = peer_router(Arc::downgrade(self)).merge(extra);
+        let router = peer_router(Arc::downgrade(self))
+            .merge(extra)
+            .layer(axum::middleware::from_fn_with_state(Arc::downgrade(self), member_gate));
         let server = PeerServer::bind(addr, self.tls.clone(), router).await?;
         let bound = server.local_addr();
         {
@@ -672,6 +705,8 @@ impl ClusterNode {
             events: Mutex::new(VecDeque::new()),
             last_leader_event: Mutex::new(None),
             leader_tx,
+            join_hits: Mutex::new(HashMap::new()),
+            join_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_JOINS)),
             op: tokio::sync::Mutex::new(()),
         });
         if let Some(mat) = load(&inner.cluster_dir)? {
@@ -709,6 +744,19 @@ impl ClusterNode {
 
     pub fn leader_addr(&self) -> Option<String> {
         self.inner.member.load().as_ref().and_then(|m| m.leader_addr())
+    }
+
+    pub fn leader_id(&self) -> Option<String> {
+        self.inner.member.load().as_ref().and_then(|m| m.raft.leader_id())
+    }
+
+    /// Leader in raft *and* the node whose epoch bump is committed (fences a deposed leader).
+    pub fn is_fenced_leader(&self) -> bool {
+        self.inner
+            .member
+            .load()
+            .as_ref()
+            .is_some_and(|m| m.raft.is_leader() && m.raft.bumped_leader().as_deref() == Some(m.node_id.as_str()))
     }
 
     pub fn epoch(&self) -> Epoch {
@@ -873,7 +921,7 @@ impl ClusterNode {
             csr_pem,
         };
         let client = PeerClient::pinned(&body.ca_sha256)?;
-        let (resp, contact) = join_request(&client, candidates, &wire).await?;
+        let (resp, contact) = join_request(&client, candidates, &wire, inner.cfg.allow_loopback).await?;
 
         let ca_der_hash = peer::cert_pem_sha256(&resp.ca_cert_pem)?;
         if ca_der_hash != body.ca_sha256 || resp.cluster_id != body.cluster_id {
@@ -1087,6 +1135,7 @@ async fn join_request(
     client: &PeerClient,
     candidates: Vec<String>,
     wire: &JoinWire,
+    allow_loopback: bool,
 ) -> Result<(JoinResp, String), ClusterError> {
     let mut queue: VecDeque<String> = candidates.into();
     let mut tried: HashSet<String> = HashSet::new();
@@ -1094,6 +1143,10 @@ async fn join_request(
     let mut last: Option<ClusterError> = None;
     while let Some(addr) = queue.pop_front() {
         if !tried.insert(addr.clone()) {
+            continue;
+        }
+        if let Err(e) = check_dialable(&addr, allow_loopback).await {
+            last = Some(e);
             continue;
         }
         match client.post_json_redirect::<_, JoinResp>(&addr, JOIN_PATH, wire).await {
@@ -1110,6 +1163,69 @@ async fn join_request(
         }
     }
     Err(last.unwrap_or_else(|| ClusterError::Unreachable("no address to try".to_string())))
+}
+
+/// Addresses a peer must never be dialled at: loopback, unspecified, link-local (incl. 169.254.169.254) and the
+/// AWS IPv6 metadata endpoint.
+fn blocked_ip(ip: IpAddr) -> bool {
+    let ip = ip.to_canonical();
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => {
+            (v6.segments()[0] & 0xffc0) == 0xfe80 || v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254)
+        }
+    }
+}
+
+/// Refuse a `host:port` whose resolved IPs include a blocked one (unless `allow_loopback`). The refusal is the
+/// same generic `cluster_unreachable` as a connect failure.
+async fn check_dialable(addr: &str, allow_loopback: bool) -> Result<(), ClusterError> {
+    if allow_loopback {
+        return Ok(());
+    }
+    let refuse = || ClusterError::Unreachable("peer unreachable".to_string());
+    let resolved = tokio::net::lookup_host(addr).await.map_err(|_| refuse())?;
+    let mut any = false;
+    for sa in resolved {
+        any = true;
+        if blocked_ip(sa.ip()) {
+            tracing::debug!(%addr, "refused to dial a loopback, link-local or metadata address");
+            return Err(refuse());
+        }
+    }
+    if any {
+        Ok(())
+    } else {
+        Err(refuse())
+    }
+}
+
+/// Node id carried by a `node-<id>.rt-cluster` certificate SAN.
+fn san_node_id(san: &PeerSan) -> Option<&str> {
+    san.0.as_deref()?.strip_prefix("node-")?.strip_suffix(".rt-cluster")
+}
+
+/// Peer accept gate: once this node knows the membership, only a current member's certificate may call any
+/// `/peer/v1/*` route other than `join` (a removed or departed node keeps a CA-signed certificate until expiry).
+/// A node whose raft state is still empty (freshly joined, not yet replicated) accepts every CA-signed peer.
+async fn member_gate(State(w): State<Weak<Inner>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    let is_join = req.method() == axum::http::Method::POST && req.uri().path() == JOIN_PATH;
+    if !is_join {
+        if let Some(m) = w.upgrade().and_then(|i| i.member.load_full()) {
+            let nodes = m.raft.nodes();
+            if !nodes.is_empty() {
+                let id = req.extensions().get::<PeerSan>().and_then(san_node_id);
+                let ok = id.is_some_and(|id| nodes.iter().any(|n| n.id == id && n.state != NodeState::Left));
+                if !ok {
+                    return peer::forbidden("certificate does not belong to a current cluster member");
+                }
+            }
+        }
+    }
+    next.run(req).await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1177,9 +1293,16 @@ async fn h_heartbeat(
     Ok((StatusCode::OK, Json(body)))
 }
 
-async fn h_leave(State(s): State<PeerState>, Json(req): Json<NodeIdReq>) -> Result<Json<Empty>, ApiError> {
+async fn h_leave(
+    State(s): State<PeerState>,
+    Extension(san): Extension<PeerSan>,
+    Json(req): Json<NodeIdReq>,
+) -> Result<Json<Empty>, ApiError> {
     let inner = s.inner()?;
     let m = inner.member()?;
+    if san_node_id(&san) != Some(req.node_id.as_str()) {
+        return Err(ClusterError::Invalid("a node can only leave on its own behalf".to_string()).into());
+    }
     if !m.raft.is_leader() {
         return Err(ApiError {
             error: ClusterError::NotLeader { leader: m.raft.leader_id() },
@@ -1198,10 +1321,28 @@ async fn h_leave(State(s): State<PeerState>, Json(req): Json<NodeIdReq>) -> Resu
     Ok(Json(Empty {}))
 }
 
-async fn h_promote(State(s): State<PeerState>, Json(req): Json<NodeIdReq>) -> Result<Json<Empty>, ApiError> {
+async fn h_promote(
+    State(s): State<PeerState>,
+    Extension(san): Extension<PeerSan>,
+    Json(req): Json<NodeIdReq>,
+) -> Result<Json<Empty>, ApiError> {
     let m = s.member()?;
     if req.node_id != m.node_id {
         return Err(ClusterError::Invalid("promotion must be requested on the target node".to_string()).into());
+    }
+    let caller = san_node_id(&san).unwrap_or_default();
+    let nodes = m.raft.nodes();
+    let trusted = m.raft.leader_id().as_deref() == Some(caller)
+        || nodes.iter().any(|n| n.id == caller && n.role == NodeRole::Voter);
+    if !trusted {
+        return Err(ClusterError::Invalid("only the leader or a voter can request a promotion".to_string()).into());
+    }
+    {
+        let mut last = lock(&m.last_promote);
+        if last.is_some_and(|t| t.elapsed() < PROMOTE_COOLDOWN) {
+            return Err(ClusterError::Invalid("promotion requests are limited to one per 10 seconds".to_string()).into());
+        }
+        *last = Some(Instant::now());
     }
     if !m.raft.is_leader() {
         m.raft.elect_now().await?;
@@ -1209,8 +1350,20 @@ async fn h_promote(State(s): State<PeerState>, Json(req): Json<NodeIdReq>) -> Re
     Ok(Json(Empty {}))
 }
 
-async fn h_join(State(s): State<PeerState>, Json(w): Json<JoinWire>) -> Result<Json<JoinResp>, ApiError> {
+async fn h_join(
+    State(s): State<PeerState>,
+    Extension(PeerAddr(ip)): Extension<PeerAddr>,
+    Json(w): Json<JoinWire>,
+) -> Result<Json<JoinResp>, ApiError> {
     let inner = s.inner()?;
+    if !inner.join_rate_ok(ip) {
+        return Err(ClusterError::Invalid("too many join attempts, retry later".to_string()).into());
+    }
+    let _slot = inner
+        .join_slots
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| ClusterError::Invalid("too many concurrent join attempts, retry later".to_string()))?;
     let m = inner.member()?;
     if !m.raft.is_leader() {
         return Err(ApiError {
@@ -1226,6 +1379,9 @@ async fn h_join(State(s): State<PeerState>, Json(w): Json<JoinWire>) -> Result<J
     if m.raft.nodes().iter().any(|n| n.id == w.node_id) {
         return Err(ClusterError::AlreadyMember.into());
     }
+    if m.raft.is_revoked(&w.node_id) {
+        return Err(ClusterError::Invalid("this node id was removed from the cluster".to_string()).into());
+    }
     let advertise = token::normalize_address(&w.advertise_addr, DEFAULT_PEER_PORT)?;
     let priority = w.priority.unwrap_or(50);
     if !valid_priority(priority) {
@@ -1236,12 +1392,15 @@ async fn h_join(State(s): State<PeerState>, Json(w): Json<JoinWire>) -> Result<J
     if w.version.len() > MAX_FIELD_LEN {
         return Err(ClusterError::Invalid("version is too long".to_string()).into());
     }
+    // The leader will dial this address to admit the joiner: it must not point at loopback or a metadata service.
+    check_dialable(&advertise, inner.cfg.allow_loopback).await?;
 
-    // Sign first (no side effect), then spend the token; a failure before the burn leaves the token usable.
-    let cert = ca.sign_node_csr(&w.csr_pem, &w.node_id)?;
+    // Spend the token before signing, so repeated bad-secret requests cost a raft rejection, not a signature.
+    // A signing failure after the burn costs the token (the operator issues another).
     m.raft
         .propose(RaftCommand::BurnJoinToken { hash: bound_hash(&w.secret, w.role), now_secs: now_ms() / 1000 })
         .await?;
+    let cert = ca.sign_node_csr(&w.csr_pem, &w.node_id)?;
 
     let node = inner.node_view(
         &w.node_id,

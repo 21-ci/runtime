@@ -31,6 +31,7 @@ fn cfg() -> ClusterConfig {
     let mut c = ClusterConfig::default();
     c.peer_listen = "127.0.0.1:0".into();
     c.advertise_addr = "127.0.0.1:7946".into();
+    c.allow_loopback = true;
     c
 }
 
