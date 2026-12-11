@@ -462,7 +462,7 @@ impl LocalDb {
             precheck(sql)?;
             conn.with_guest(|c| {
                 let prep = prepare_guest_raw(c, sql).map_err(LocalError::from_sqlite)?;
-                let columns = prep.column_names().into_iter().map(str::to_string).collect();
+                let columns = prep.column_names().map(str::to_string).collect();
                 let param_names = (1..=prep.parameter_count())
                     .map(|i| prep.parameter_name(i).map(str::to_string))
                     .collect();

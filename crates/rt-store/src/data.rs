@@ -848,7 +848,7 @@ fn run_prepared(
     } else {
         prep.execute(params).map_err(map_sql_err)?;
     }
-    let columns: Vec<String> = prep.column_names().into_iter().map(str::to_string).collect();
+    let columns: Vec<String> = prep.column_names().map(str::to_string).collect();
     let affected = if c.total_changes() > before { c.changes() } else { 0 };
     Ok(SqlResult {
         columns,
