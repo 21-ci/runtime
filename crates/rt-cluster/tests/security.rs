@@ -48,11 +48,12 @@ fn removed_node_id_can_never_be_added_again_even_after_snapshot_restore() {
 }
 
 fn cfg(allow_loopback: bool) -> ClusterConfig {
-    let mut c = ClusterConfig::default();
-    c.peer_listen = "127.0.0.1:0".into();
-    c.advertise_addr = "127.0.0.1:7946".into();
-    c.allow_loopback = allow_loopback;
-    c
+    ClusterConfig {
+        peer_listen: "127.0.0.1:0".into(),
+        advertise_addr: "127.0.0.1:7946".into(),
+        allow_loopback,
+        ..ClusterConfig::default()
+    }
 }
 
 struct Pair {

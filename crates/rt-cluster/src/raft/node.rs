@@ -284,18 +284,17 @@ impl RaftNode {
             if leader.as_deref() == Some(node.id.as_str())
                 && m.state.is_leader()
                 && node.bumped_term.load(Ordering::Acquire) != m.current_term.saturating_add(1)
+                && bump.as_ref().is_none_or(JoinHandle::is_finished)
             {
-                if bump.as_ref().is_none_or(JoinHandle::is_finished) {
-                    let w = this.clone();
-                    let term = m.current_term;
-                    bump = Some(tokio::spawn(async move {
-                        let Some(n) = w.upgrade() else { return };
-                        let cmd = RaftCommand::BumpEpoch { leader: n.id.clone() };
-                        if n.propose(cmd).await.is_ok() {
-                            n.bumped_term.store(term.saturating_add(1), Ordering::Release);
-                        }
-                    }));
-                }
+                let w = this.clone();
+                let term = m.current_term;
+                bump = Some(tokio::spawn(async move {
+                    let Some(n) = w.upgrade() else { return };
+                    let cmd = RaftCommand::BumpEpoch { leader: n.id.clone() };
+                    if n.propose(cmd).await.is_ok() {
+                        n.bumped_term.store(term.saturating_add(1), Ordering::Release);
+                    }
+                }));
             }
             let cur = LeaderChange {
                 leader_id: leader,

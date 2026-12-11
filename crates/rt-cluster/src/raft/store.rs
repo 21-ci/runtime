@@ -21,6 +21,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::{Reply, StateMachine, TypeConfig};
 use crate::ClusterError;
 
+/// A snapshot's metadata and its bytes.
+type StoredSnapshot = (SnapshotMetaOf<TypeConfig>, Vec<u8>);
+
 fn io_err<E: std::error::Error + Send + Sync + 'static>(e: E) -> io::Error {
     io::Error::other(e)
 }
@@ -114,7 +117,7 @@ impl LogStore {
         .map_err(io_err)
     }
 
-    fn load_snapshot(&self) -> Result<Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>, io::Error> {
+    fn load_snapshot(&self) -> Result<Option<StoredSnapshot>, io::Error> {
         let conn = self.lock();
         let row: Option<(Vec<u8>, Vec<u8>)> = conn
             .query_row("SELECT meta, data FROM snapshot WHERE id = 1", [], |r| {

@@ -30,7 +30,6 @@ pub fn check_address(flag: &str, addr: &str) -> Result<String> {
         }
     } else if a.matches(':').count() == 1 {
         a.split_once(':')
-            .map(|(h, p)| (h, p))
             .filter(|(h, _)| !h.is_empty())
             .map(|(_, p)| p)
             .or(Some(""))

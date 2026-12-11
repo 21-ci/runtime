@@ -28,11 +28,12 @@ fn now_secs() -> i64 {
 }
 
 fn cfg() -> ClusterConfig {
-    let mut c = ClusterConfig::default();
-    c.peer_listen = "127.0.0.1:0".into();
-    c.advertise_addr = "127.0.0.1:7946".into();
-    c.allow_loopback = true;
-    c
+    ClusterConfig {
+        peer_listen: "127.0.0.1:0".into(),
+        advertise_addr: "127.0.0.1:7946".into(),
+        allow_loopback: true,
+        ..ClusterConfig::default()
+    }
 }
 
 fn create_req(name: &str) -> CreateClusterRequest {
@@ -54,15 +55,6 @@ fn expect_err<T>(r: Result<T, ClusterError>) -> ClusterError {
 
 fn is_lower_hex_64(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-/// Polls `cond` until it holds or the deadline passes (test-only synchronisation).
-async fn wait_until<F: FnMut() -> bool>(mut cond: F, what: &str) {
-    let deadline = Instant::now() + Duration::from_secs(15);
-    while !cond() {
-        assert!(Instant::now() < deadline, "timed out waiting for {what}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
 }
 
 async fn single_leader(dir: &Path) -> ClusterNode {
