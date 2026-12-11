@@ -90,6 +90,25 @@ impl Node {
         )
         .await
         .expect("version");
+        let assets = rt_store::AssetStore::open(root, meta.clone()).expect("assets");
+        let page = Bytes::from_static(b"<h1>site</h1>");
+        let page_sha = rt_types::Digest::of(&page).hex();
+        assets.put(tenant.id, &page_sha, None, page).await.expect("asset");
+        meta.asset_manifest_set(
+            svc.id,
+            rt_types::VersionNo(1),
+            tenant.id,
+            vec![rt_store::AssetEntry {
+                path: "/index.html".into(),
+                sha256: page_sha,
+                size: 13,
+                content_type: "text/html".into(),
+            }],
+            serde_json::json!({}),
+            serde_json::json!([]),
+        )
+        .await
+        .expect("manifest");
         let sealed = secrets.seal(&secret_aad(tenant.id, svc.id, "TOKEN"), b"s3cret");
         meta.put_secret(svc.id, "TOKEN", sealed.to_bytes())
             .await
