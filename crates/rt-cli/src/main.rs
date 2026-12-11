@@ -79,6 +79,8 @@ fn run(cli: &Cli, json: bool) -> Result<()> {
         Command::Tenant { cmd } => cmd::tenant::run(&app, cmd),
         Command::Key { cmd } => cmd::key::run(&app, cmd),
         Command::Token { cmd } => cmd::token::run(&app, cmd),
+        Command::Cluster { cmd } => cmd::cluster::run(&app, cmd),
+        Command::Witness(a) => cmd::cluster::witness(&app, a),
         Command::Project { cmd } => cmd::project::run(&app, cmd),
         Command::Mcp(_) => cmd::mcp::run(&app),
         Command::Service { cmd } => cmd::service::run(&app, cmd),
