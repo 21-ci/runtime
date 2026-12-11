@@ -644,3 +644,152 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seg(kind: SegmentKind, pages: Vec<(u32, Vec<u8>)>) -> Segment {
+        Segment {
+            kind,
+            epoch: Epoch(7),
+            from: 3,
+            to: 9,
+            page_size: 4,
+            page_count: 12,
+            pages,
+        }
+    }
+
+    #[test]
+    fn segment_round_trips_both_kinds() {
+        for kind in [SegmentKind::Snapshot, SegmentKind::Incremental] {
+            let s = seg(kind, vec![(1, vec![1, 2, 3, 4]), (5, vec![9, 9, 9, 9])]);
+            let back = decode_segment(&encode_segment(&s)).expect("decodes");
+            assert_eq!(std::mem::discriminant(&back.kind), std::mem::discriminant(&s.kind));
+            assert_eq!(back.epoch.0, 7);
+            assert_eq!((back.from, back.to, back.page_size, back.page_count), (3, 9, 4, 12));
+            assert_eq!(back.pages, s.pages);
+        }
+    }
+
+    #[test]
+    fn segment_decode_rejects_malformed_input() {
+        let good = encode_segment(&seg(SegmentKind::Incremental, vec![(1, vec![1, 2, 3, 4])]));
+        // truncated at every length
+        for n in 0..good.len() {
+            assert!(decode_segment(&good[..n]).is_none(), "len {n}");
+        }
+        // trailing garbage
+        let mut extra = good.clone();
+        extra.push(0);
+        assert!(decode_segment(&extra).is_none());
+        // unknown kind
+        let mut bad = good;
+        bad[0] = 2;
+        assert!(decode_segment(&bad).is_none());
+    }
+
+    #[test]
+    fn request_envelope_round_trips_and_drops_hop_headers() {
+        let req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/services?x=1")
+            .header("x-custom", "yes")
+            .header("connection", "close")
+            .header("content-length", "3")
+            .body(())
+            .unwrap();
+        let (parts, _) = req.into_parts();
+        let raw = encode_request(&parts, b"abc");
+        let (out, control) = decode_request(&raw).expect("decodes");
+        assert!(control);
+        assert_eq!(out.method(), Method::POST);
+        assert_eq!(out.uri().to_string(), "/v1/services?x=1");
+        assert_eq!(out.headers().get("x-custom").unwrap(), "yes");
+        assert!(out.headers().get("connection").is_none());
+        assert_eq!(out.headers().get("content-length").unwrap(), "3");
+        assert!(out.extensions().get::<PeerChannel>().is_some());
+    }
+
+    #[test]
+    fn request_decode_flags_non_control_paths_and_rejects_garbage() {
+        let req = axum::http::Request::builder().uri("/hello").body(()).unwrap();
+        let (parts, _) = req.into_parts();
+        let (_, control) = decode_request(&encode_request(&parts, b"")).unwrap();
+        assert!(!control);
+        assert!(decode_request(b"not json").is_none());
+        assert!(decode_request(br#"{"method":"GET","uri":"/","headers":[],"body":"!!"}"#).is_none());
+    }
+
+    #[test]
+    fn response_envelope_round_trips() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert("x-a", HeaderValue::from_static("b"));
+        h.insert("transfer-encoding", HeaderValue::from_static("chunked"));
+        let resp = decode_response(&encode_response(StatusCode::CREATED, &h, b"payload")).expect("decodes");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert_eq!(resp.headers().get("x-a").unwrap(), "b");
+        assert!(resp.headers().get("transfer-encoding").is_none());
+    }
+
+    #[test]
+    fn response_decode_rejects_bad_status_and_body() {
+        assert!(decode_response(br#"{"status":99999,"headers":[],"body":""}"#).is_none());
+        assert!(decode_response(br#"{"status":200,"headers":[],"body":"***"}"#).is_none());
+        assert!(decode_response(b"[]").is_none());
+    }
+
+    async fn single() -> (ClusterAdapter, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = rt_config::ClusterConfig::default();
+        let node = ClusterNode::open(dir.path(), &cfg).await.unwrap();
+        (ClusterAdapter::new(node, dir.path(), "127.0.0.1:0"), dir)
+    }
+
+    #[tokio::test]
+    async fn single_mode_acts_as_leader_without_identity() {
+        let (a, _d) = single().await;
+        assert!(!a.is_member());
+        assert!(a.is_leader());
+        assert!(a.is_fenced_leader());
+        assert_eq!(a.node_id(), None);
+    }
+
+    #[tokio::test]
+    async fn forward_without_leader_is_503() {
+        let (a, _d) = single().await;
+        let req = axum::http::Request::builder().uri("/x").body(Body::empty()).unwrap();
+        let err = a.forward(req).await.unwrap_err();
+        assert_eq!(err.status, 503);
+        assert_eq!(err.code, "not_leader");
+    }
+
+    #[tokio::test]
+    async fn api_err_maps_every_error_to_status_and_code() {
+        let (a, _d) = single().await;
+        let cases: Vec<(ClusterError, u16, &str)> = vec![
+            (ClusterError::Invalid("x".into()), 422, "validation_failed"),
+            (ClusterError::ConfirmMismatch, 422, "confirmation_mismatch"),
+            (ClusterError::NotEnabled, 409, "cluster_not_enabled"),
+            (ClusterError::AlreadyMember, 409, "cluster_already_member"),
+            (ClusterError::Protocol(2), 409, "cluster_protocol_mismatch"),
+            (ClusterError::TokenMalformed, 400, "join_token_malformed"),
+            (ClusterError::TokenExpired, 400, "join_token_expired"),
+            (ClusterError::TokenRejected, 400, "join_token_rejected"),
+            (ClusterError::CaMismatch, 400, "cluster_ca_mismatch"),
+            (ClusterError::Unreachable("h".into()), 502, "cluster_unreachable"),
+            (ClusterError::NotLeader { leader: None }, 503, "not_leader"),
+            (ClusterError::NoQuorum, 503, "no_quorum"),
+            (ClusterError::UnknownNode("n".into()), 404, "node_not_found"),
+            (ClusterError::Internal("i".into()), 500, "internal"),
+            (ClusterError::Io(std::io::Error::other("io")), 500, "internal"),
+        ];
+        for (e, status, code) in cases {
+            let msg = e.to_string();
+            let out = a.api_err(e);
+            assert_eq!((out.status, out.code), (status, code));
+            assert_eq!(out.message, msg);
+        }
+    }
+}
