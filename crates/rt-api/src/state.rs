@@ -558,9 +558,17 @@ pub trait ClusterControl: Send + Sync {
     fn view(&self) -> ClusterFuture<'_, rt_types::cluster::ClusterView>;
     /// True when this node owns the services (always true outside a cluster).
     fn is_leader(&self) -> bool;
-    /// Control address (`host:port`) of the current leader, when known: the `Location` of a
-    /// `not_leader` redirect.
+    /// True when this node is the leader and its epoch is the fenced (bumped) one, i.e. the Raft
+    /// leader is itself. The gates serve locally only then; defaults to [`Self::is_leader`].
+    fn is_fenced_leader(&self) -> bool {
+        self.is_leader()
+    }
+    /// Control address (`host:port`) of the current leader, when known.
     fn leader_addr(&self) -> Option<String>;
+    /// Node id of the current leader, when known: `details.leader_id` of a `not_leader` answer.
+    fn leader_id(&self) -> Option<String> {
+        None
+    }
     /// This node's id when it is in a cluster (hop header, `x-rt-served-by`); the gates fall back
     /// to `view()` when `None`.
     fn node_id(&self) -> Option<String> {

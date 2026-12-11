@@ -383,7 +383,7 @@ Operator-only unless noted. A node without a cluster reports `mode: "single"`; c
 | GET | `/v1/cluster/heartbeat` | | public, rate limited per IP, `no-store`; `404` until `expose_heartbeat`; `200` healthy, `503` otherwise, same body |
 | GET | `/v1/node/ready` | | public; `503` while starting, draining, or (cluster) without quorum / not `up` |
 
-Forwarding: on a follower, leader-only mutations (`join-tokens`, `nodes/{id}`, `settings`, `leader/transfer`) and invoke traffic are proxied once to the leader with `x-rt-hop: <node id>`; a hop header from outside the peer channel is replaced (operator) or refused with `503 not_leader`. Leader responses carry `x-rt-served-by`. `not_leader` with a known leader is `307` to `https://<leader>/<same path>`, otherwise `503`. `no_quorum` is `503`.
+Forwarding: on a follower, leader-only mutations (`join-tokens`, `nodes/{id}`, `settings`, `leader/transfer`) and invoke traffic are proxied once to the leader with `x-rt-hop: <node id>`; a hop header from outside the peer channel is discarded, and a request that already carries a trusted hop and reaches a non-leader is refused with `503 not_leader` (no loops). Leader responses carry `x-rt-served-by`. `not_leader` is always `503` (never a redirect); `error.details.leader_id` names the leader when known. The unauthenticated heartbeat body is `{healthy, state}` only (operators also get `node_id`, `is_leader`, `weight`); clients with no resolvable address are refused `429`. `no_quorum` is `503`.
 
 ## Control error codes
 

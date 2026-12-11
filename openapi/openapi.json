@@ -233,7 +233,7 @@
         "operationId": "heartbeat",
         "responses": {
           "200": {
-            "description": "`HeartbeatView`: this node can serve traffic",
+            "description": "`{healthy, state}`; an operator also gets the full `HeartbeatView`: this node can serve traffic",
             "content": {
               "application/json": {
                 "schema": {
@@ -273,7 +273,7 @@
             }
           },
           "429": {
-            "description": "`rate_limited`",
+            "description": "`rate_limited` (also when the client address is unknown)",
             "content": {
               "application/json": {
                 "schema": {
@@ -283,7 +283,7 @@
             }
           },
           "503": {
-            "description": "`HeartbeatView`: up, not draining and with quorum is not true",
+            "description": "same body: up, not draining and with quorum is not true",
             "content": {
               "application/json": {
                 "schema": {

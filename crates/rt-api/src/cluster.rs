@@ -11,7 +11,7 @@ use std::sync::LazyLock;
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode, Uri};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -66,34 +66,30 @@ impl From<ApiError> for Reply {
 
 type R = Result<Response, Reply>;
 
-fn envelope(status: StatusCode, code: &str, message: String) -> Response {
+fn envelope(status: StatusCode, code: &str, message: String, details: serde_json::Value) -> Response {
     let body = ErrorEnvelope {
         error: ErrorBody {
             code: code.to_string(),
             message,
-            details: json!({}),
+            details,
         },
     };
     (status, Json(body)).into_response()
 }
 
-/// `not_leader` with a known leader is a `307` to the same path there; every other error is the
-/// status its code maps to.
-fn cluster_error(s: &ApiState, e: ClusterApiError, uri: &Uri) -> Response {
+/// Every error is the status its code maps to; `not_leader` is always a `503` and names the
+/// leader's node id (when known) in `details.leader_id`. It is never a redirect: the caller
+/// decides where to retry.
+fn cluster_error(s: &ApiState, e: ClusterApiError) -> Response {
     if e.code == "not_leader" {
-        if let Some(addr) = s.cluster.leader_addr() {
-            let target = format!("https://{addr}{}", uri.path_and_query().map_or("", |p| p.as_str()));
-            if let Ok(loc) = HeaderValue::from_str(&target) {
-                let mut r = Response::new(Body::empty());
-                *r.status_mut() = StatusCode::TEMPORARY_REDIRECT;
-                r.headers_mut().insert(header::LOCATION, loc);
-                return r;
-            }
-        }
-        return envelope(StatusCode::SERVICE_UNAVAILABLE, e.code, e.message);
+        let details = match s.cluster.leader_id() {
+            Some(id) => json!({ "leader_id": id }),
+            None => json!({}),
+        };
+        return envelope(StatusCode::SERVICE_UNAVAILABLE, e.code, e.message, details);
     }
     let status = StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    envelope(status, e.code, e.message)
+    envelope(status, e.code, e.message, json!({}))
 }
 
 fn invalid(msg: impl Into<String>) -> Reply {
@@ -176,8 +172,16 @@ pub(crate) async fn invoke_gate(State(s): State<ApiState>, req: Request<Body>, n
 }
 
 async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Response {
-    if s.cluster.is_leader() {
-        let mut resp = next.run(req).await;
+    let (mut parts, body) = req.into_parts();
+    let from_peer = parts.extensions.get::<PeerChannel>().is_some();
+    // A hop header is believed only over the peer channel; from anyone else it is client input.
+    let forged = !from_peer && parts.headers.contains_key(HOP_HEADER);
+    if forged {
+        parts.headers.remove(HOP_HEADER);
+    }
+    let hopped = parts.headers.contains_key(HOP_HEADER);
+    if s.cluster.is_fenced_leader() {
+        let mut resp = next.run(Request::from_parts(parts, body)).await;
         if let Some(id) = s.cluster.node_id() {
             if let Ok(v) = HeaderValue::from_str(&id) {
                 resp.headers_mut().insert(SERVED_BY_HEADER, v);
@@ -185,19 +189,16 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
         }
         return resp;
     }
-    let uri = req.uri().clone();
-    let (mut parts, body) = req.into_parts();
-    let hopped = parts.headers.contains_key(HOP_HEADER);
-    let not_leader = || envelope(StatusCode::SERVICE_UNAVAILABLE, "not_leader", "this node is not the leader".into());
-    if hopped && parts.extensions.get::<PeerChannel>().is_some() {
-        return not_leader();
+    // A request that already took its one hop and still lands on a non-leader (A -> B -> A) stops here.
+    if hopped {
+        return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
     }
     if control {
         crate::auth::seed_peer(&mut parts, s);
         let operator = matches!(s.auth.authenticate(&parts, Listener::Control), Ok(Principal::Operator));
         if !operator {
-            if hopped {
-                return not_leader();
+            if forged {
+                return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
             }
             // The handler refuses a non-operator itself; only the operator's request is worth a hop.
             return next.run(Request::from_parts(parts, body)).await;
@@ -208,12 +209,12 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
         None => s.cluster.view().await.node_id,
     };
     let Ok(hop) = HeaderValue::from_str(&id) else {
-        return not_leader();
+        return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
     };
     parts.headers.insert(HOP_HEADER, hop);
     match s.cluster.forward(Request::from_parts(parts, body)).await {
         Ok(resp) => resp,
-        Err(e) => cluster_error(s, e, &uri),
+        Err(e) => cluster_error(s, e),
     }
 }
 
@@ -235,7 +236,6 @@ pub(crate) async fn cluster_get(State(s): State<ApiState>, a: Auth) -> R {
 pub(crate) async fn cluster_create(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<CreateClusterRequest>,
 ) -> R {
     a.require_operator()?;
@@ -247,7 +247,7 @@ pub(crate) async fn cluster_create(
     check_label("zone", &b.zone)?;
     check_priority(b.priority)?;
     let data = json!({"name": b.name, "advertise_addr": b.advertise_addr, "priority": b.priority});
-    let view = s.cluster.create(b).await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    let view = s.cluster.create(b).await.map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.create", None, None, data);
     Ok((StatusCode::CREATED, Json(view)).into_response())
 }
@@ -263,7 +263,6 @@ pub(crate) async fn cluster_create(
 pub(crate) async fn cluster_join(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<JoinClusterRequest>,
 ) -> R {
     a.require_operator()?;
@@ -279,7 +278,7 @@ pub(crate) async fn cluster_join(
     check_priority(b.priority)?;
     // The token is a credential: only the addresses reach the audit trail.
     let data = json!({"address": b.address, "advertise_addr": b.advertise_addr, "priority": b.priority});
-    let view = s.cluster.join(b).await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    let view = s.cluster.join(b).await.map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.join", None, None, data);
     Ok((StatusCode::ACCEPTED, Json(view)).into_response())
 }
@@ -288,18 +287,18 @@ pub(crate) async fn cluster_join(
     (status = 204, description = "left the cluster"), (status = 403, body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 503, description = "`no_quorum`", body = ErrorEnvelope)))]
-pub(crate) async fn cluster_leave(State(s): State<ApiState>, a: Auth, uri: Uri) -> R {
+pub(crate) async fn cluster_leave(State(s): State<ApiState>, a: Auth) -> R {
     a.require_operator()?;
-    s.cluster.leave().await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    s.cluster.leave().await.map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.leave", None, None, json!({}));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
 #[utoipa::path(get, path = "/v1/cluster/nodes", tag = "cluster", responses(
     (status = 200, description = "`NodeView[]`", body = Object), (status = 403, body = ErrorEnvelope)))]
-pub(crate) async fn nodes_list(State(s): State<ApiState>, a: Auth, uri: Uri) -> R {
+pub(crate) async fn nodes_list(State(s): State<ApiState>, a: Auth) -> R {
     a.require_operator()?;
-    let nodes = s.cluster.nodes().await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    let nodes = s.cluster.nodes().await.map_err(|e| Reply(cluster_error(&s, e)))?;
     Ok(Json(nodes).into_response())
 }
 
@@ -312,7 +311,6 @@ pub(crate) async fn nodes_list(State(s): State<ApiState>, a: Auth, uri: Uri) -> 
 pub(crate) async fn nodes_patch(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     axum::extract::Path(id): axum::extract::Path<String>,
     ApiJson(b): ApiJson<NodePatch>,
 ) -> R {
@@ -328,7 +326,7 @@ pub(crate) async fn nodes_patch(
     s.cluster
         .patch_node(id, b)
         .await
-        .map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.node.update", None, None, data);
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -341,7 +339,6 @@ pub(crate) async fn nodes_patch(
 pub(crate) async fn nodes_delete(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> R {
     a.require_operator()?;
@@ -349,7 +346,7 @@ pub(crate) async fn nodes_delete(
     s.cluster
         .remove_node(id.clone())
         .await
-        .map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.node.remove", None, None, json!({"node_id": id}));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -362,7 +359,6 @@ pub(crate) async fn nodes_delete(
 pub(crate) async fn tokens_issue(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<JoinTokenRequest>,
 ) -> R {
     a.require_operator()?;
@@ -374,7 +370,7 @@ pub(crate) async fn tokens_issue(
         .cluster
         .issue_token(b)
         .await
-        .map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
     // Role and expiry only: the token is a credential and never leaves the response.
     audit(
         &s,
@@ -394,7 +390,6 @@ pub(crate) async fn tokens_issue(
 pub(crate) async fn settings_put(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<ClusterSettingsPatch>,
 ) -> R {
     a.require_operator()?;
@@ -417,7 +412,7 @@ pub(crate) async fn settings_put(
         .cluster
         .put_settings(b)
         .await
-        .map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.settings.update", None, None, data);
     Ok(Json(out).into_response())
 }
@@ -430,13 +425,12 @@ pub(crate) async fn settings_put(
 pub(crate) async fn leader_transfer(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<TransferRequest>,
 ) -> R {
     a.require_operator()?;
     check_node_id(&b.node_id)?;
     let id = b.node_id.clone();
-    s.cluster.transfer(b).await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    s.cluster.transfer(b).await.map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.leader.transfer", None, None, json!({"node_id": id}));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -449,7 +443,6 @@ pub(crate) async fn leader_transfer(
 pub(crate) async fn cluster_promote(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiJson(b): ApiJson<PromoteRequest>,
 ) -> R {
     a.require_operator()?;
@@ -459,10 +452,11 @@ pub(crate) async fn cluster_promote(
             StatusCode::UNPROCESSABLE_ENTITY,
             "confirmation_mismatch",
             format!("confirm must be `PROMOTE {}`", b.node_id),
+            json!({}),
         )));
     }
     let id = b.node_id.clone();
-    s.cluster.promote(b).await.map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+    s.cluster.promote(b).await.map_err(|e| Reply(cluster_error(&s, e)))?;
     audit(&s, &a, "cluster.promote", None, None, json!({"node_id": id}));
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -480,7 +474,6 @@ pub(crate) struct EventsQuery {
 pub(crate) async fn events_list(
     State(s): State<ApiState>,
     a: Auth,
-    uri: Uri,
     ApiQuery(q): ApiQuery<EventsQuery>,
 ) -> R {
     a.require_operator()?;
@@ -492,16 +485,32 @@ pub(crate) async fn events_list(
         .cluster
         .events(limit)
         .await
-        .map_err(|e| Reply(cluster_error(&s, e, &uri)))?;
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
     Ok(Json(events).into_response())
 }
 
 /// Requests per client IP in the current second (a bounded fixed window).
 static HEARTBEAT_HITS: LazyLock<DashMap<IpAddr, (u64, u32)>> = LazyLock::new(DashMap::new);
+/// Most client IPs tracked at once; beyond it new clients are refused until the sweep frees room.
+const HEARTBEAT_MAX_CLIENTS: usize = 10_000;
+static HEARTBEAT_SWEEPER: std::sync::Once = std::sync::Once::new();
+
+/// Drops windows older than the newest one, off the request path.
+fn start_heartbeat_sweeper() {
+    HEARTBEAT_SWEEPER.call_once(|| {
+        tokio::spawn(async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                let newest = HEARTBEAT_HITS.iter().map(|e| e.value().0).max().unwrap_or(0);
+                HEARTBEAT_HITS.retain(|_, (sec, _)| sec.saturating_add(2) > newest);
+            }
+        });
+    });
+}
 
 fn heartbeat_allowed(ip: IpAddr, now_secs: u64) -> bool {
-    if HEARTBEAT_HITS.len() > 10_000 {
-        HEARTBEAT_HITS.retain(|_, (sec, _)| *sec == now_secs);
+    if HEARTBEAT_HITS.len() >= HEARTBEAT_MAX_CLIENTS && !HEARTBEAT_HITS.contains_key(&ip) {
+        return false;
     }
     let mut e = HEARTBEAT_HITS.entry(ip).or_insert((now_secs, 0));
     if e.0 != now_secs {
@@ -512,28 +521,29 @@ fn heartbeat_allowed(ip: IpAddr, now_secs: u64) -> bool {
 }
 
 #[utoipa::path(get, path = "/v1/cluster/heartbeat", tag = "cluster", responses(
-    (status = 200, description = "`HeartbeatView`: this node can serve traffic", body = Object),
+    (status = 200, description = "`{healthy, state}`; an operator also gets the full `HeartbeatView`: this node can serve traffic", body = Object),
     (status = 404, description = "`expose_heartbeat` is off", body = ErrorEnvelope),
-    (status = 429, description = "`rate_limited`", body = ErrorEnvelope),
-    (status = 503, description = "`HeartbeatView`: up, not draining and with quorum is not true", body = Object)))]
+    (status = 429, description = "`rate_limited` (also when the client address is unknown)", body = ErrorEnvelope),
+    (status = 503, description = "same body: up, not draining and with quorum is not true", body = Object)))]
 pub(crate) async fn heartbeat(State(s): State<ApiState>, req: Request<Body>) -> Response {
-    let uri = req.uri().clone();
     let (mut parts, _) = req.into_parts();
     if !s.cluster.view().await.settings.expose_heartbeat {
         return ApiError::not_found().into_response();
     }
     crate::auth::seed_peer(&mut parts, &s);
+    // The real client behind a trusted proxy, else the socket peer. No address: refuse (fail closed).
     let ip = parts
         .extensions
         .get::<rt_sec::ClientIp>()
         .map(|c| c.0)
-        .or_else(|| parts.extensions.get::<IpAddr>().copied());
-    if let Some(ip) = ip {
-        if !heartbeat_allowed(ip, s.clock.unix_ms().max(0) as u64 / 1000) {
-            let mut e = ApiError::new("rate_limited", "too many heartbeat requests");
-            e.retry_after = Some(1);
-            return no_store(e.into_response());
-        }
+        .or_else(|| parts.extensions.get::<IpAddr>().copied())
+        .or_else(|| parts.extensions.get::<std::net::SocketAddr>().map(|a| a.ip()));
+    start_heartbeat_sweeper();
+    let allowed = ip.is_some_and(|ip| heartbeat_allowed(ip, s.clock.unix_ms().max(0) as u64 / 1000));
+    if !allowed {
+        let mut e = ApiError::new("rate_limited", "too many heartbeat requests");
+        e.retry_after = Some(1);
+        return no_store(e.into_response());
     }
     match s.cluster.heartbeat().await {
         Ok(hb) => {
@@ -542,8 +552,15 @@ pub(crate) async fn heartbeat(State(s): State<ApiState>, req: Request<Body>) -> 
             } else {
                 StatusCode::SERVICE_UNAVAILABLE
             };
-            no_store((status, Json(hb)).into_response())
+            let operator = parts.headers.contains_key(header::AUTHORIZATION)
+                && matches!(s.auth.authenticate(&parts, Listener::Control), Ok(Principal::Operator));
+            let body = if operator {
+                json!(hb)
+            } else {
+                json!({ "healthy": hb.healthy, "state": hb.state })
+            };
+            no_store((status, Json(body)).into_response())
         }
-        Err(e) => no_store(cluster_error(&s, e, &uri)),
+        Err(e) => no_store(cluster_error(&s, e)),
     }
 }

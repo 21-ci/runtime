@@ -131,6 +131,10 @@ impl ClusterControl for Fake {
         self.leader_addr.lock().clone()
     }
 
+    fn leader_id(&self) -> Option<String> {
+        self.leader_addr.lock().as_ref().map(|_| "n-leader".to_string())
+    }
+
     fn create(&self, _req: CreateClusterRequest) -> Out<'_, ClusterView> {
         done(self.record("create").map(|()| self.view()))
     }
@@ -241,9 +245,12 @@ async fn anon(n: &TestNode, method: Method, uri: &str, headers: &[(&str, &str)],
         }
         None => Body::empty(),
     };
+    let mut req = req.body(body).expect("request");
+    req.extensions_mut()
+        .insert(axum::extract::ConnectInfo("198.51.100.7:4000".parse::<std::net::SocketAddr>().expect("addr")));
     let resp = n
         .control()
-        .oneshot(req.body(body).expect("request"))
+        .oneshot(req)
         .await
         .expect("router");
     let status = resp.status();
@@ -414,19 +421,19 @@ async fn join_token_response_is_no_store_and_its_audit_entry_never_holds_the_tok
 // ---- errors -------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn not_leader_with_a_known_leader_redirects_307_with_location() {
+async fn not_leader_with_a_known_leader_is_503_naming_the_leader_never_a_redirect() {
     let f = fake(true, true, true);
     *f.fail.lock() = Some("not_leader");
     *f.leader_addr.lock() = Some(LEADER_ADDR.to_string());
     let n = with_cluster(f).await;
 
-    let (s, headers, _) = n
+    let (s, headers, b) = n
         .call(Method::POST, "/v1/cluster/leader/transfer", None, Some(json!({"node_id": "n-2"})))
         .await;
-    assert_eq!(s, StatusCode::TEMPORARY_REDIRECT);
-    let loc = headers.get("location").and_then(|v| v.to_str().ok()).unwrap_or_default();
-    assert!(loc.contains("10.0.0.9"), "Location must point at the leader: {loc:?}");
-    assert!(loc.ends_with("/v1/cluster/leader/transfer"), "Location keeps the request path: {loc:?}");
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(headers.get("location").is_none(), "never a redirect");
+    assert_eq!(b["error"]["code"], "not_leader");
+    assert_eq!(b["error"]["details"]["leader_id"], "n-leader");
 }
 
 #[tokio::test]
@@ -440,6 +447,7 @@ async fn not_leader_without_a_known_leader_is_503() {
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert!(headers.get("location").is_none(), "no leader known, so no redirect");
+    assert!(b["error"]["details"].get("leader_id").is_none());
     assert_eq!(b["error"]["code"], "not_leader");
 }
 
@@ -471,8 +479,9 @@ async fn exposed_heartbeat_needs_no_auth_and_is_no_store() {
     let n = with_cluster(f).await;
     let (s, headers, b) = anon(&n, Method::GET, "/v1/cluster/heartbeat", &[], None).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(b["node_id"], NODE);
     assert_eq!(b["healthy"], true);
+    assert_eq!(b["state"], "up");
+    assert!(b.get("node_id").is_none() && b.get("is_leader").is_none() && b.get("weight").is_none(), "anonymous body is {{healthy, state}} only: {b}");
     assert_eq!(headers.get("cache-control").map(|v| v.to_str().unwrap_or("")), Some("no-store"));
 }
 
@@ -483,8 +492,36 @@ async fn exposed_heartbeat_without_quorum_is_503_with_the_same_body() {
     let n = with_cluster(f).await;
     let (s, _, b) = anon(&n, Method::GET, "/v1/cluster/heartbeat", &[], None).await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(b["node_id"], NODE);
+    assert!(b.get("node_id").is_none());
     assert_eq!(b["healthy"], false);
+}
+
+#[tokio::test]
+async fn operator_heartbeat_keeps_the_full_view() {
+    let f = fake(true, false, true);
+    f.expose_heartbeat.store(true, Ordering::SeqCst);
+    let n = with_cluster(f).await;
+    let (s, _, b) = anon(
+        &n,
+        Method::GET,
+        "/v1/cluster/heartbeat",
+        &[("authorization", &format!("Bearer {}", crate::test_support::ROOT))],
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["node_id"], NODE);
+    assert_eq!(b["healthy"], true);
+}
+
+#[tokio::test]
+async fn heartbeat_without_a_resolvable_client_address_is_refused() {
+    let f = fake(true, false, true);
+    f.expose_heartbeat.store(true, Ordering::SeqCst);
+    let n = with_cluster(f).await;
+    let req = Request::builder().uri("/v1/cluster/heartbeat").body(Body::empty()).expect("request");
+    let resp = n.control().oneshot(req).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
 
 // ---- forwarding ---------------------------------------------------------------------------------
@@ -537,6 +574,30 @@ async fn a_client_supplied_hop_header_is_stripped_and_the_request_is_forwarded()
         .await;
     assert_eq!(s, StatusCode::OK, "a forged hop from the public ingress must not block forwarding");
     assert_eq!(*f.hops.lock(), vec![Some(NODE.to_string())], "the forged hop must be replaced, not kept");
+}
+
+#[tokio::test]
+async fn a_request_bouncing_between_two_non_leaders_stops_after_one_hop() {
+    let a = fake(true, false, true);
+    let b = fake(true, false, true);
+    let na = with_cluster(a.clone()).await;
+    let nb = with_cluster(b.clone()).await;
+
+    // A forwards to B over the "peer channel"; B, with a stale view, would forward back to A.
+    let mut req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/cluster/join-tokens")
+        .header("authorization", format!("Bearer {}", crate::test_support::ROOT))
+        .header("content-type", "application/json")
+        .header(HOP_HEADER, "n-a")
+        .body(Body::from(json!({"role": "voter"}).to_string()))
+        .expect("request");
+    req.extensions_mut().insert(crate::cluster::PeerChannel);
+    let resp = nb.control().oneshot(req).await.expect("router");
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(b.hops.lock().is_empty(), "B must not forward a hopped request back");
+    assert!(a.hops.lock().is_empty());
+    drop(na);
 }
 
 // ---- readiness ----------------------------------------------------------------------------------
