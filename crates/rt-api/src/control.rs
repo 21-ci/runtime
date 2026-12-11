@@ -3276,7 +3276,11 @@ pub(crate) async fn host_view_full(s: &ApiState, h: &HostMapping, ttl: Duration)
         v.managed_by = managed_by;
         v.redirect_to = redirect_to;
     }
-    if let Some(token) = h.verify_token.as_deref().filter(|_| h.status == HostStatus::PendingVerification) {
+    if let Some(token) = h
+        .verify_token
+        .as_deref()
+        .filter(|_| h.status == HostStatus::PendingVerification)
+    {
         v.dns_records.push(DnsRecordView {
             name: crate::hosts::verify_name(&h.host).trim_end_matches('.').to_string(),
             kind: "TXT".into(),
@@ -3501,8 +3505,10 @@ async fn hosts_verify(State(s): State<ApiState>, a: Auth, Path((id, host)): Path
         if let Some(last) = HOST_VERIFY_LAST.get(&host) {
             let wait = Duration::from_secs(10).saturating_sub(now.duration_since(*last));
             if !wait.is_zero() {
-                return Err(ApiError::new("rate_limited", "host verification is limited to once per 10 seconds")
-                    .with_details(json!({"retry_after_secs": wait.as_secs() + 1})));
+                return Err(
+                    ApiError::new("rate_limited", "host verification is limited to once per 10 seconds")
+                        .with_details(json!({"retry_after_secs": wait.as_secs() + 1})),
+                );
             }
         }
         if HOST_VERIFY_LAST.len() > 10_000 {
@@ -3513,7 +3519,14 @@ async fn hosts_verify(State(s): State<ApiState>, a: Auth, Path((id, host)): Path
             if let Ok(records) = TXT_RESOLVER.txt(&crate::hosts::verify_name(&host)).await {
                 if records.iter().any(|r| r.trim() == token) && s.meta.activate_host(&host, svc.id, token).await? {
                     refresh_routes(&s).await?;
-                    audit(&s, &a, "host.verified", Some(svc.tenant_id), Some(svc.id), json!({"host": host}));
+                    audit(
+                        &s,
+                        &a,
+                        "host.verified",
+                        Some(svc.tenant_id),
+                        Some(svc.id),
+                        json!({"host": host}),
+                    );
                 }
             }
         }

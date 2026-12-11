@@ -1655,8 +1655,11 @@ pub async fn start_with(
         rt_host::TcpEgressConfig::from_config(&cfg.egress, &guest_guard_cfg),
         denylist.clone(),
     ));
-    let egress: Arc<dyn EgressGuard> =
-        Arc::new(GuardedEgress::new(guest_guard_cfg, denylist.clone()).with_metrics(metrics.clone()).with_tcp(tcp));
+    let egress: Arc<dyn EgressGuard> = Arc::new(
+        GuardedEgress::new(guest_guard_cfg, denylist.clone())
+            .with_metrics(metrics.clone())
+            .with_tcp(tcp),
+    );
     let archives: Arc<dyn rt_api::ArchiveFetcher> = opts.archive_fetcher.clone().unwrap_or_else(|| {
         let guard = GuardedEgress::new(crate::archive_fetch::archive_guard_config(&guard_cfg), denylist.clone())
             .with_metrics(metrics.clone());
@@ -2272,7 +2275,14 @@ pub async fn start_with(
         )
         .await?;
     }
-    let public = bind_tcp(&cfg.listeners.public, public_router, &limits, &shutdown_rx, &mut servers).await?;
+    let public = bind_tcp(
+        &cfg.listeners.public,
+        public_router,
+        &limits,
+        &shutdown_rx,
+        &mut servers,
+    )
+    .await?;
     let control_addr = bind_tcp(
         &cfg.listeners.control,
         control_router(state.clone()),

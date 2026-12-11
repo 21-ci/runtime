@@ -95,13 +95,17 @@ fn key_aad(host: &str) -> Vec<u8> {
 fn due(row: Option<&TlsCertRow>, now: i64, renew_ms: i64) -> bool {
     let Some(row) = row else { return true };
     match row.status.as_str() {
-        "issued" | "renewing" if row.chain_pem.is_some() => row.not_after.is_none_or(|na| na.saturating_sub(renew_ms) <= now),
+        "issued" | "renewing" if row.chain_pem.is_some() => {
+            row.not_after.is_none_or(|na| na.saturating_sub(renew_ms) <= now)
+        }
         _ => true,
     }
 }
 
 fn backoff_delay(fails: u32) -> Duration {
-    BACKOFF_MIN.saturating_mul(1u32 << fails.saturating_sub(1).min(5)).min(BACKOFF_MAX)
+    BACKOFF_MIN
+        .saturating_mul(1u32 << fails.saturating_sub(1).min(5))
+        .min(BACKOFF_MAX)
 }
 
 impl AcmeManager {
@@ -166,11 +170,16 @@ impl AcmeManager {
                     },
                 );
             }
-            let (Some(chain), Some(sealed)) = (&row.chain_pem, &row.key_sealed) else { continue };
+            let (Some(chain), Some(sealed)) = (&row.chain_pem, &row.key_sealed) else {
+                continue;
+            };
             if row.not_after.is_some_and(|na| na <= now) {
                 continue;
             }
-            match self.open_key(&row.host, sealed).and_then(|key| parse_chain(chain, &key)) {
+            match self
+                .open_key(&row.host, sealed)
+                .and_then(|key| parse_chain(chain, &key))
+            {
                 Ok(p) => self.resolver.set(&row.host, p.key),
                 Err(e) => tracing::warn!(host = %row.host, error = %e, "stored certificate unusable"),
             }
@@ -196,7 +205,12 @@ impl AcmeManager {
             .into_iter()
             .map(|(h, t)| (h.to_ascii_lowercase(), t))
             .collect();
-        let base = self.settings.base_domain.trim().trim_end_matches('.').to_ascii_lowercase();
+        let base = self
+            .settings
+            .base_domain
+            .trim()
+            .trim_end_matches('.')
+            .to_ascii_lowercase();
         if !base.is_empty() {
             if self.settings.acme.base_domain_wildcard {
                 out.insert(format!("*.{base}"), system_tenant());
@@ -270,7 +284,11 @@ impl AcmeManager {
 
     /// Record a failure: row status, in-memory status, backoff.
     async fn fail(&self, host: &str, tenant: TenantId, msg: &str, now: i64) -> Result<(), TlsError> {
-        match self.meta.tls_cert_set_status(host, "failed", Some(msg.to_string()), now).await {
+        match self
+            .meta
+            .tls_cert_set_status(host, "failed", Some(msg.to_string()), now)
+            .await
+        {
             Ok(()) => {}
             Err(rt_store::StoreError::NotFound) => {
                 self.meta
@@ -554,7 +572,12 @@ mod tests {
         }
     }
 
-    fn manager(dir: &std::path::Path, url: &str, base: &str, max_orders: u32) -> (Arc<AcmeManager>, Arc<SqliteMetaStore>) {
+    fn manager(
+        dir: &std::path::Path,
+        url: &str,
+        base: &str,
+        max_orders: u32,
+    ) -> (Arc<AcmeManager>, Arc<SqliteMetaStore>) {
         let meta = SqliteMetaStore::open(&dir.join("meta.db")).unwrap();
         let challenges = Challenges::new();
         let acme = AcmeConfig {
@@ -643,7 +666,10 @@ mod tests {
             .unwrap()
             .self_signed(&key)
             .unwrap();
-        let sealed = m.secrets.seal(&key_aad("old.example.com"), key.serialize_pem().as_bytes()).to_bytes();
+        let sealed = m
+            .secrets
+            .seal(&key_aad("old.example.com"), key.serialize_pem().as_bytes())
+            .to_bytes();
         let parsed = parse_chain(&cert.pem(), &key.serialize_pem()).unwrap();
         meta.tls_cert_put(TlsCertRow {
             host: "old.example.com".into(),

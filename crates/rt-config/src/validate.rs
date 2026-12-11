@@ -373,10 +373,12 @@ fn check_vault(v: &crate::sections::VaultConfig, p: &mut Vec<String>) {
 
 /// `http://127.0.0.1`, `http://localhost` or `http://[::1]`, optionally with a port or path.
 fn plain_http_to_loopback(url: &str) -> bool {
-    ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|a| {
-        url.strip_prefix(a)
-            .is_some_and(|r| r.is_empty() || r.starts_with(':') || r.starts_with('/'))
-    })
+    ["http://127.0.0.1", "http://localhost", "http://[::1]"]
+        .iter()
+        .any(|a| {
+            url.strip_prefix(a)
+                .is_some_and(|r| r.is_empty() || r.starts_with(':') || r.starts_with('/'))
+        })
 }
 
 /// A DNS host name: 1..=253 bytes, labels 1..=63 of `[a-z0-9-]` (any case), not starting or ending
@@ -403,8 +405,18 @@ fn check_project_features(cfg: &Config, p: &mut Vec<String>) {
     if eg.tcp_allowed_ports.contains(&0) {
         p.push("egress.tcp_allowed_ports: ports must be 1..=65535".to_string());
     }
-    at_least(p, "egress.tcp_max_sockets_per_task", u64::from(eg.tcp_max_sockets_per_task), 1);
-    at_most(p, "egress.tcp_max_sockets_per_task", u64::from(eg.tcp_max_sockets_per_task), 64);
+    at_least(
+        p,
+        "egress.tcp_max_sockets_per_task",
+        u64::from(eg.tcp_max_sockets_per_task),
+        1,
+    );
+    at_most(
+        p,
+        "egress.tcp_max_sockets_per_task",
+        u64::from(eg.tcp_max_sockets_per_task),
+        64,
+    );
     if eg.tcp_idle_timeout < Duration::from_secs(1) {
         p.push("egress.tcp_idle_timeout must be at least 1s".to_string());
     }
@@ -419,7 +431,10 @@ fn check_project_features(cfg: &Config, p: &mut Vec<String>) {
     }
 
     if !cfg.routing.public_target.is_empty() && !dns_name_ok(&cfg.routing.public_target) {
-        p.push(format!("routing.public_target: `{}` is not a host name", cfg.routing.public_target));
+        p.push(format!(
+            "routing.public_target: `{}` is not a host name",
+            cfg.routing.public_target
+        ));
     }
 
     for (key, listen) in [
@@ -512,7 +527,12 @@ fn check_project_features(cfg: &Config, p: &mut Vec<String>) {
         p.push("dns.default_ttl must be within 1s..=1d".to_string());
     }
     at_least(p, "dns.max_records_per_zone", u64::from(dns.max_records_per_zone), 1);
-    at_most(p, "dns.max_records_per_zone", u64::from(dns.max_records_per_zone), 10_000);
+    at_most(
+        p,
+        "dns.max_records_per_zone",
+        u64::from(dns.max_records_per_zone),
+        10_000,
+    );
     if dns.verify_interval < Duration::from_secs(60) {
         p.push("dns.verify_interval must be at least 60s".to_string());
     }
@@ -610,16 +630,41 @@ mod project_feature_tests {
             .len(),
             1
         );
-        assert_eq!(problems(|c| { acme_on(c); c.acme.challenges.clear() }).len(), 1);
-        assert_eq!(problems(|c| { acme_on(c); c.acme.challenges = vec![AcmeChallenge::Dns01] }).len(), 1);
+        assert_eq!(
+            problems(|c| {
+                acme_on(c);
+                c.acme.challenges.clear()
+            })
+            .len(),
+            1
+        );
+        assert_eq!(
+            problems(|c| {
+                acme_on(c);
+                c.acme.challenges = vec![AcmeChallenge::Dns01]
+            })
+            .len(),
+            1
+        );
         assert!(problems(|c| {
             acme_on(c);
             dns_on(c);
             c.acme.challenges = vec![AcmeChallenge::Dns01];
         })
         .is_empty());
-        assert_eq!(problems(|c| { acme_on(c); c.acme.contact = vec!["ops@example.com".into()] }).len(), 1);
-        assert!(problems(|c| { acme_on(c); c.acme.contact = vec!["mailto:ops@example.com".into()] }).is_empty());
+        assert_eq!(
+            problems(|c| {
+                acme_on(c);
+                c.acme.contact = vec!["ops@example.com".into()]
+            })
+            .len(),
+            1
+        );
+        assert!(problems(|c| {
+            acme_on(c);
+            c.acme.contact = vec!["mailto:ops@example.com".into()]
+        })
+        .is_empty());
     }
 
     #[test]
@@ -630,7 +675,14 @@ mod project_feature_tests {
             c.routing.base_domain = "apps.example.net".into();
         };
         assert_eq!(problems(wild).len(), 1);
-        assert_eq!(problems(|c| { wild(c); dns_on(c) }).len(), 1);
+        assert_eq!(
+            problems(|c| {
+                wild(c);
+                dns_on(c)
+            })
+            .len(),
+            1
+        );
         assert!(problems(|c| {
             wild(c);
             dns_on(c);

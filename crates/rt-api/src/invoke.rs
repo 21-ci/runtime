@@ -546,7 +546,10 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         .or_else(|| parts.uri.authority().map(|a| a.to_string()))
         .unwrap_or_default();
     // A host with `redirect_to` (a redirect-only or `redirect_from` host) answers 308 before routing.
-    let host_name = host.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(host.as_str(), |(h, _)| h);
+    let host_name = host
+        .rsplit_once(':')
+        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host.as_str(), |(h, _)| h);
     let route = s.routes.resolve(listener, &host, parts.uri.path());
     if route.as_ref().is_none_or(|r| r.base_path.is_empty()) && !host_name.is_empty() {
         if let Some(to) = s.assets.host_redirect(&host_name.to_ascii_lowercase()).await {

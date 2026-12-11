@@ -16,8 +16,8 @@ use rt_types::events::{
     valid_topic_name, EventsConfig, Namespace, OnExhausted, StreamConsumer, DEFAULT_RETENTION_HOURS,
 };
 use rt_types::{
-    check_compat_date, parse_compat_flags, EgressRules, LimitsConfig, ScheduleId, Scope, Service, TriggerSwitches, VersionNo,
-    WsServiceConfig,
+    check_compat_date, parse_compat_flags, EgressRules, LimitsConfig, ScheduleId, Scope, Service, TriggerSwitches,
+    VersionNo, WsServiceConfig,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,8 +26,8 @@ use utoipa::IntoParams;
 use crate::auth::Auth;
 use crate::control::{claim_host, host_view_full, load_service};
 use crate::dto::{
-    ApplyBody, ApplyChange, ApplyDomain, ApplyManifest, ApplyResult, HostView, PatchServiceBody, ScheduleBody, SetLiveBody,
-    SetLiveQuery,
+    ApplyBody, ApplyChange, ApplyDomain, ApplyManifest, ApplyResult, HostView, PatchServiceBody, ScheduleBody,
+    SetLiveBody, SetLiveQuery,
 };
 use crate::error::ApiError;
 use crate::extract::{ApiJson, ApiQuery};
@@ -61,7 +61,10 @@ enum Act {
     SchedCreate(String, ScheduleBody),
     SchedPatch(ScheduleId, ScheduleBody),
     SchedDelete(ScheduleId),
-    HostClaim { host: String, redirect_to: Option<String> },
+    HostClaim {
+        host: String,
+        redirect_to: Option<String>,
+    },
     HostDelete(String),
     Activate(u32),
 }
@@ -130,10 +133,11 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     // ---- validation that needs no state ----
     if let Some(d) = &m.compatibility_date {
         check_compat_date(d).map_err(|e| match e {
-            rt_types::CompatError::DateUnsupported { max, .. } => {
-                ApiError::new("compat_date_unsupported", format!("compatibility_date is later than {max}"))
-                    .with_details(json!({"path": "/manifest/compatibility_date", "max": max}))
-            }
+            rt_types::CompatError::DateUnsupported { max, .. } => ApiError::new(
+                "compat_date_unsupported",
+                format!("compatibility_date is later than {max}"),
+            )
+            .with_details(json!({"path": "/manifest/compatibility_date", "max": max})),
             e => bad("/manifest/compatibility_date", e.to_string()),
         })?;
     }
@@ -150,8 +154,10 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
         let have: BTreeSet<String> = s.meta.list_secrets(svc.id).await?.into_iter().map(|x| x.name).collect();
         let missing: Vec<&String> = sr.iter().filter(|n| !have.contains(*n)).collect();
         if !missing.is_empty() {
-            return Err(ApiError::new("secrets_missing", "required secrets are not set on the service")
-                .with_details(json!({"missing": missing})));
+            return Err(
+                ApiError::new("secrets_missing", "required secrets are not set on the service")
+                    .with_details(json!({"missing": missing})),
+            );
         }
     }
     if let Some(e) = &m.egress {
@@ -167,10 +173,11 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
             Vec::new()
         };
         if let Some(port) = e.tcp_ports.iter().find(|p| !allowed.contains(p)) {
-            return Err(
-                ApiError::new("egress_port_not_allowed", format!("TCP port {port} is not allowed for this service"))
-                    .with_details(json!({"port": port, "allowed": allowed})),
-            );
+            return Err(ApiError::new(
+                "egress_port_not_allowed",
+                format!("TCP port {port} is not allowed for this service"),
+            )
+            .with_details(json!({"port": port, "allowed": allowed})));
         }
     }
     let mut seen = BTreeSet::new();
@@ -182,7 +189,10 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
             ));
         }
         if !matches!(sc.kind.as_str(), "cron" | "interval") {
-            return Err(bad(&format!("/manifest/schedules/{i}/kind"), "`kind` is `cron` or `interval`"));
+            return Err(bad(
+                &format!("/manifest/schedules/{i}/kind"),
+                "`kind` is `cron` or `interval`",
+            ));
         }
     }
     for (i, t) in m.topics.iter().flatten().enumerate() {
@@ -193,12 +203,18 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     for (i, d) in m.domains.iter().flatten().enumerate() {
         if let Some(t) = &d.tls {
             if !matches!(t.as_str(), "acme" | "external") {
-                return Err(bad(&format!("/manifest/domains/{i}/tls"), "`tls` is `acme` or `external`"));
+                return Err(bad(
+                    &format!("/manifest/domains/{i}/tls"),
+                    "`tls` is `acme` or `external`",
+                ));
             }
         }
         if let Some(t) = &d.dns {
             if !matches!(t.as_str(), "external" | "hosted") {
-                return Err(bad(&format!("/manifest/domains/{i}/dns"), "`dns` is `external` or `hosted`"));
+                return Err(bad(
+                    &format!("/manifest/domains/{i}/dns"),
+                    "`dns` is `external` or `hosted`",
+                ));
             }
         }
     }
@@ -226,10 +242,18 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     let mut cfg_changes = Vec::new();
     let cur = &svc.config;
     if let Some(p) = &m.profile {
-        let want = p.clone().unwrap_or_else(|| rt_types::Profile::default().as_str().to_string());
+        let want = p
+            .clone()
+            .unwrap_or_else(|| rt_types::Profile::default().as_str().to_string());
         let have = svc.profile.unwrap_or_default().as_str().to_string();
         if want != have {
-            cfg_changes.push(change("profile", "update", "profile", Some(json!(have)), Some(json!(want))));
+            cfg_changes.push(change(
+                "profile",
+                "update",
+                "profile",
+                Some(json!(have)),
+                Some(json!(want)),
+            ));
             patch.profile = Some(want);
         }
     }
@@ -280,7 +304,13 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     }
     if let Some(d) = m.durable {
         if d != cur.durable {
-            cfg_changes.push(change("durable", "update", "durable", Some(json!(cur.durable)), Some(json!(d))));
+            cfg_changes.push(change(
+                "durable",
+                "update",
+                "durable",
+                Some(json!(cur.durable)),
+                Some(json!(d)),
+            ));
             patch.durable = Some(d);
         }
     }
@@ -326,10 +356,22 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
         };
         let mut ch = Vec::new();
         if new.date != old.date {
-            ch.push(change("compat", "update", "compatibility_date", Some(json!(old.date)), Some(json!(new.date))));
+            ch.push(change(
+                "compat",
+                "update",
+                "compatibility_date",
+                Some(json!(old.date)),
+                Some(json!(new.date)),
+            ));
         }
         if new.flags != old.flags {
-            ch.push(change("compat", "update", "compatibility_flags", Some(json!(old.flags)), Some(json!(new.flags))));
+            ch.push(change(
+                "compat",
+                "update",
+                "compatibility_flags",
+                Some(json!(old.flags)),
+                Some(json!(new.flags)),
+            ));
         }
         if !ch.is_empty() {
             steps.push(Step {
@@ -360,7 +402,10 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
         let (mut set, mut clear) = (Vec::new(), Vec::new());
         for (i, c) in want.iter().enumerate() {
             if !topics.contains(&c.topic) && s.streams.get_topic(&ns, &c.topic).await.map_err(store_err)?.is_none() {
-                return Err(bad(&format!("/manifest/consumers/{i}/topic"), format!("topic `{}` does not exist", c.topic)));
+                return Err(bad(
+                    &format!("/manifest/consumers/{i}/topic"),
+                    format!("topic `{}` does not exist", c.topic),
+                ));
             }
             let mut sc = StreamConsumer::new(c.topic.clone());
             sc.group = c.group.clone();
@@ -368,11 +413,16 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
                 sc.batch_size = n;
             }
             if let Some(n) = c.max_retries {
-                sc.max_attempts = u16::try_from(n).map_err(|_| bad(&format!("/manifest/consumers/{i}/max_retries"), "too large"))?;
+                sc.max_attempts =
+                    u16::try_from(n).map_err(|_| bad(&format!("/manifest/consumers/{i}/max_retries"), "too large"))?;
             }
             sc.on_exhausted = if c.dlq { OnExhausted::Dlq } else { OnExhausted::Skip };
             let key = format!("{}/{}", c.topic, c.group);
-            match events.consume.iter().position(|e| e.topic == c.topic && e.group == c.group) {
+            match events
+                .consume
+                .iter()
+                .position(|e| e.topic == c.topic && e.group == c.group)
+            {
                 Some(p) if events.consume[p] == sc => {}
                 Some(p) => {
                     ch.push(change(
@@ -422,7 +472,8 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     if m.schedules.is_some() || b.prune {
         let existing = s.meta.list_schedules(svc.id).await?;
         let managed: BTreeMap<String, ScheduleId> = s
-            .assets.meta
+            .assets
+            .meta
             .schedules_managed_prefixed(svc.id, "apply:")
             .await?
             .into_iter()
@@ -504,7 +555,13 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
                         host: host.clone(),
                         redirect_to: redirect_to.clone(),
                     },
-                    changes: vec![change("domain", "create", host, None, redirect_to.as_ref().map(|r| json!({"redirect_to": r})))],
+                    changes: vec![change(
+                        "domain",
+                        "create",
+                        host,
+                        None,
+                        redirect_to.as_ref().map(|r| json!({"redirect_to": r})),
+                    )],
                 });
             } else if !same_redirect {
                 steps.push(Step {
@@ -512,7 +569,13 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
                         host: host.clone(),
                         redirect_to: redirect_to.clone(),
                     },
-                    changes: vec![change("domain", "update", host, None, Some(json!({"redirect_to": redirect_to})))],
+                    changes: vec![change(
+                        "domain",
+                        "update",
+                        host,
+                        None,
+                        Some(json!({"redirect_to": redirect_to})),
+                    )],
                 });
             }
         }
@@ -531,7 +594,10 @@ async fn plan(s: &ApiState, svc: &Service, b: &ApplyBody) -> Result<Vec<Step>, A
     // ---- activation ----
     if let Some(v) = b.activate_version {
         if s.meta.get_version(svc.id, VersionNo(v)).await?.is_none() {
-            return Err(ApiError::new("version_not_found", format!("version {v} does not exist")));
+            return Err(ApiError::new(
+                "version_not_found",
+                format!("version {v} does not exist"),
+            ));
         }
         if svc.live_version != Some(VersionNo(v)) {
             steps.push(Step {
@@ -588,7 +654,8 @@ async fn run_step(s: &ApiState, a: &Auth, svc: &Service, act: &Act) -> Result<()
         Act::Events { events, set, clear } => {
             let mut body = empty_patch();
             body.events = Some(serde_json::to_value(events).map_err(|e| ApiError::invalid(e.to_string()))?);
-            crate::control::services_patch(State(s.clone()), a.clone(), Path(id), HeaderMap::new(), ApiJson(body)).await?;
+            crate::control::services_patch(State(s.clone()), a.clone(), Path(id), HeaderMap::new(), ApiJson(body))
+                .await?;
             for (t, g) in set {
                 s.assets.meta.managed_consumer_set(svc.id, t, g, MARK).await?;
             }
@@ -613,7 +680,8 @@ async fn run_step(s: &ApiState, a: &Auth, svc: &Service, act: &Act) -> Result<()
                 .into_iter()
                 .find(|x| !before.contains(&x.id))
                 .ok_or_else(|| ApiError::new("internal", "created schedule not found"))?;
-            s.assets.meta
+            s.assets
+                .meta
                 .schedule_set_managed_by(created.id, Some(format!("apply:{key}")))
                 .await?;
         }

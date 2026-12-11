@@ -151,10 +151,18 @@ pub fn parse_redirects(text: &str) -> Result<Vec<RedirectRule>, ApiError> {
         }
         let absolute = to.starts_with("https://") || to.starts_with("http://");
         if !absolute && !to.starts_with('/') {
-            return Err(rules_invalid(FILE, line, "`to` is a path starting with `/` or an http(s) URL"));
+            return Err(rules_invalid(
+                FILE,
+                line,
+                "`to` is a path starting with `/` or an http(s) URL",
+            ));
         }
         if status == 200 && absolute {
-            return Err(rules_invalid(FILE, line, "a rewrite (200) points at an asset path, not a URL"));
+            return Err(rules_invalid(
+                FILE,
+                line,
+                "a rewrite (200) points at an asset path, not a URL",
+            ));
         }
         if from.contains('*') || from.contains(':') {
             dynamics += 1;
@@ -168,7 +176,11 @@ pub fn parse_redirects(text: &str) -> Result<Vec<RedirectRule>, ApiError> {
         } else {
             statics += 1;
             if statics > MAX_STATIC_REDIRECTS {
-                return Err(rules_invalid(FILE, line, format!("at most {MAX_STATIC_REDIRECTS} static rules")));
+                return Err(rules_invalid(
+                    FILE,
+                    line,
+                    format!("at most {MAX_STATIC_REDIRECTS} static rules"),
+                ));
             }
         }
         out.push(RedirectRule {
@@ -212,7 +224,8 @@ impl Pattern {
                 }
                 toks.push(Tok::Star);
                 i += 1;
-            } else if c == ':' && after_slash && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+            } else if c == ':' && after_slash && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_')
+            {
                 if !lit.is_empty() {
                     toks.push(Tok::Lit(std::mem::take(&mut lit)));
                 }
@@ -350,7 +363,11 @@ impl AssetSite {
                 .into_iter()
                 .map(|r| (Pattern::new(&r.pattern), r))
                 .collect(),
-            redirects: rules.redirects.into_iter().map(|r| (Pattern::new(&r.from), r)).collect(),
+            redirects: rules
+                .redirects
+                .into_iter()
+                .map(|r| (Pattern::new(&r.from), r))
+                .collect(),
         }
     }
 }
@@ -440,7 +457,14 @@ fn config_json(c: &AssetConfigBody) -> Result<Value, ApiError> {
         ));
     }
     let html = c.html_handling.as_deref().unwrap_or("auto-trailing-slash");
-    if !["auto-trailing-slash", "force-trailing-slash", "drop-trailing-slash", "none"].contains(&html) {
+    if ![
+        "auto-trailing-slash",
+        "force-trailing-slash",
+        "drop-trailing-slash",
+        "none",
+    ]
+    .contains(&html)
+    {
         return Err(ApiError::invalid("`config.html_handling` is not a known mode"));
     }
     let wf = match &c.run_worker_first {
@@ -461,7 +485,9 @@ fn config_json(c: &AssetConfigBody) -> Result<Value, ApiError> {
             && b.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && b.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !ok {
-            return Err(ApiError::invalid("`config.binding` is an identifier of at most 64 characters"));
+            return Err(ApiError::invalid(
+                "`config.binding` is an identifier of at most 64 characters",
+            ));
         }
     }
     Ok(json!({
@@ -524,14 +550,21 @@ pub(crate) async fn asset_uploads_create(
             )));
         }
         if f.size > limits.max_file_bytes {
-            return Err(ApiError::new("assets_too_large", format!("`{path}` is over the file size limit"))
-                .with_details(json!({"limit": limits.max_file_bytes, "path": path, "size": f.size})));
+            return Err(
+                ApiError::new("assets_too_large", format!("`{path}` is over the file size limit"))
+                    .with_details(json!({"limit": limits.max_file_bytes, "path": path, "size": f.size})),
+            );
         }
         manifest.insert(path.clone(), json!({"sha256": f.sha256, "size": f.size}));
     }
     let config = config_json(&b.config)?;
     let rules = Rules {
-        headers: b.headers_file.as_deref().map(parse_headers).transpose()?.unwrap_or_default(),
+        headers: b
+            .headers_file
+            .as_deref()
+            .map(parse_headers)
+            .transpose()?
+            .unwrap_or_default(),
         redirects: b
             .redirects_file
             .as_deref()
@@ -555,9 +588,11 @@ pub(crate) async fn asset_uploads_create(
     let plan = s.plans.plan_for(svc.tenant_id);
     let used = s.assets.meta.asset_tenant_bytes(svc.tenant_id).await?;
     if used.saturating_add(missing_bytes) > plan.assets_max_bytes {
-        return Err(ApiError::new("quota_exceeded", "the plan's asset storage is full").with_details(
-            json!({"quota": "assets_bytes", "limit": plan.assets_max_bytes, "used": used, "needed": missing_bytes}),
-        ));
+        return Err(
+            ApiError::new("quota_exceeded", "the plan's asset storage is full").with_details(
+                json!({"quota": "assets_bytes", "limit": plan.assets_max_bytes, "used": used, "needed": missing_bytes}),
+            ),
+        );
     }
     let upload_id = format!("aup_{}", ulid::Ulid::new().to_string().to_lowercase());
     let expires_at = s.clock.unix_ms() + limits.upload_ttl.as_millis() as i64;
@@ -724,7 +759,12 @@ pub(crate) async fn attach_upload(
             let mut shas = announced;
             shas.sort_unstable();
             shas.dedup();
-            let missing = s.assets.meta.asset_blobs_missing(svc.tenant_id, shas).await.unwrap_or_default();
+            let missing = s
+                .assets
+                .meta
+                .asset_blobs_missing(svc.tenant_id, shas)
+                .await
+                .unwrap_or_default();
             Err(ApiError::new("assets_incomplete", "some blobs were never uploaded")
                 .with_details(json!({"missing": missing})))
         }

@@ -91,7 +91,11 @@ pub(crate) fn plan_html(mode: HtmlHandling, path: &str) -> Vec<Cand> {
                     cand(format!("{path}index.html"), to),
                 ]
             } else if let Some(t) = html_form(path) {
-                let t = if t == "/" { t } else { t.trim_end_matches('/').to_string() };
+                let t = if t == "/" {
+                    t
+                } else {
+                    t.trim_end_matches('/').to_string()
+                };
                 vec![cand(path, Some(t))]
             } else {
                 vec![
@@ -145,7 +149,10 @@ fn hashed_name(path: &str) -> bool {
         }
     }
     stem.split_once('-').is_some_and(|(_, rest)| {
-        rest.len() >= 8 && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        rest.len() >= 8
+            && rest
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
     })
 }
 
@@ -156,7 +163,12 @@ fn accepts(h: &HeaderMap, coding: &str) -> bool {
             v.split(',').any(|t| {
                 let mut it = t.split(';');
                 let name = it.next().unwrap_or("").trim();
-                let q0 = it.any(|p| matches!(p.trim().replace(' ', "").as_str(), "q=0" | "q=0.0" | "q=0.00" | "q=0.000"));
+                let q0 = it.any(|p| {
+                    matches!(
+                        p.trim().replace(' ', "").as_str(),
+                        "q=0" | "q=0.0" | "q=0.00" | "q=0.000"
+                    )
+                });
                 name.eq_ignore_ascii_case(coding) && !q0
             })
         })
@@ -274,7 +286,10 @@ async fn run(
             if rule.status == 200 {
                 path = to;
             } else {
-                return Ok(Served::Response(redirect(rule.status, &location(base_path, &to, query))));
+                return Ok(Served::Response(redirect(
+                    rule.status,
+                    &location(base_path, &to, query),
+                )));
             }
             break;
         }
@@ -404,12 +419,18 @@ mod tests {
         assert_eq!(v[0], (s("/about"), None));
         assert_eq!(v[1], (s("/about.html"), None));
         assert_eq!(v[2], (s("/about/index.html"), Some(s("/about/"))));
-        assert_eq!(paths(HtmlHandling::Auto, "/about.html"), vec![(s("/about.html"), Some(s("/about")))]);
+        assert_eq!(
+            paths(HtmlHandling::Auto, "/about.html"),
+            vec![(s("/about.html"), Some(s("/about")))]
+        );
         assert_eq!(
             paths(HtmlHandling::Auto, "/a/index.html"),
             vec![(s("/a/index.html"), Some(s("/a/")))]
         );
-        assert_eq!(paths(HtmlHandling::Auto, "/index.html"), vec![(s("/index.html"), Some(s("/")))]);
+        assert_eq!(
+            paths(HtmlHandling::Auto, "/index.html"),
+            vec![(s("/index.html"), Some(s("/")))]
+        );
         assert_eq!(paths(HtmlHandling::Auto, "/")[0], (s("/index.html"), None));
         assert_eq!(paths(HtmlHandling::Auto, "/a/")[1], (s("/a.html"), Some(s("/a"))));
     }
@@ -426,14 +447,20 @@ mod tests {
 
     #[test]
     fn not_found_walks_up_to_the_root() {
-        assert_eq!(not_found_candidates("/a/b/c.txt"), vec!["/a/b/404.html", "/a/404.html", "/404.html"]);
+        assert_eq!(
+            not_found_candidates("/a/b/c.txt"),
+            vec!["/a/b/404.html", "/a/404.html", "/404.html"]
+        );
         assert_eq!(not_found_candidates("/x"), vec!["/404.html"]);
     }
 
     #[test]
     fn cache_control_tiers() {
         let imm = "public, max-age=31536000, immutable";
-        assert_eq!(cache_control("/a.html", "text/html; charset=utf-8"), "public, max-age=0, must-revalidate");
+        assert_eq!(
+            cache_control("/a.html", "text/html; charset=utf-8"),
+            "public, max-age=0, must-revalidate"
+        );
         assert_eq!(cache_control("/_astro/x.js", "text/javascript"), imm);
         assert_eq!(cache_control("/assets/x.png", "image/png"), imm);
         assert_eq!(cache_control("/app.1a2b3c4d5e.js", "text/javascript"), imm);
@@ -474,13 +501,17 @@ mod tests {
             worker_first: WorkerFirst::Never,
             binding: None,
             headers: vec![
-                (Pattern::new("/*"), rule(vec![("cache-control", "no-store"), ("x-a", "1")], vec![])),
+                (
+                    Pattern::new("/*"),
+                    rule(vec![("cache-control", "no-store"), ("x-a", "1")], vec![]),
+                ),
                 (Pattern::new("/p/*"), rule(vec![("x-a", "2")], vec!["x-gone"])),
             ],
             redirects: vec![],
         };
         let mut r = Response::new(Body::empty());
-        r.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
+        r.headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("public"));
         r.headers_mut().insert("x-gone", HeaderValue::from_static("y"));
         apply_headers(&mut r, &site, "/p/z");
         assert_eq!(r.headers()[header::CACHE_CONTROL], "no-store");

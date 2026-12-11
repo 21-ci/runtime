@@ -1224,8 +1224,14 @@ impl Tools {
                 let id = self.service(c, &a).await?;
                 let dry = a.opt_bool("dry_run")?.unwrap_or(false);
                 let path = format!("/v1/services/{id}/apply{}", if dry { "?dry_run=1" } else { "" });
-                self.send_json(c, Method::POST, &path, &[], &a.pick(&["manifest", "activate_version", "prune"]))
-                    .await
+                self.send_json(
+                    c,
+                    Method::POST,
+                    &path,
+                    &[],
+                    &a.pick(&["manifest", "activate_version", "prune"]),
+                )
+                .await
             }
             "delete_service" => {
                 a.only(&["service", "keep_data"])?;

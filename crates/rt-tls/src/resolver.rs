@@ -20,7 +20,9 @@ pub struct CertResolver {
 
 impl fmt::Debug for CertResolver {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CertResolver").field("hosts", &self.certs.load().len()).finish()
+        f.debug_struct("CertResolver")
+            .field("hosts", &self.certs.load().len())
+            .finish()
     }
 }
 
@@ -88,7 +90,10 @@ mod tests {
 
     pub(crate) fn self_signed(host: &str) -> (String, String) {
         let key = rcgen::KeyPair::generate().unwrap();
-        let cert = rcgen::CertificateParams::new(vec![host.to_string()]).unwrap().self_signed(&key).unwrap();
+        let cert = rcgen::CertificateParams::new(vec![host.to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
         (cert.pem(), key.serialize_pem())
     }
 

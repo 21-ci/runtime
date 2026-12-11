@@ -33,7 +33,8 @@ pub fn parse_chain(chain_pem: &str, key_pem: &str) -> Result<ParsedCert, TlsErro
         .ok_or_else(|| TlsError::Cert("no private key".into()))?;
     let signer = any_supported_type(&key_der).map_err(|e| TlsError::Cert(format!("key: {e}")))?;
     let key = CertifiedKey::new(chain, signer);
-    key.keys_match().map_err(|e| TlsError::Cert(format!("key does not match the certificate: {e}")))?;
+    key.keys_match()
+        .map_err(|e| TlsError::Cert(format!("key does not match the certificate: {e}")))?;
     Ok(ParsedCert {
         key: Arc::new(key),
         not_before,

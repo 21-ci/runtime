@@ -49,8 +49,10 @@ pub use delayed::{
 pub use error::{Result, StoreError};
 pub use faults::{Fault, Faults};
 pub use meta::{
-    AssetBlobRow, AssetEntry, AssetUploadRow, DnsRecordRow, DnsZoneRow, HostRelease, MetaStore, ServiceCompat, TlsCertRow, META_TRIGGERS, Page, PageReq, SecretMeta, SecretRef, SecretRefTarget, ServiceFilter, SqliteMetaStore,
-    TelemetryCounts, TelemetryState, TenantPatch, TenantScope, UsageRow, WarmFloorCap, MIGRATIONS as META_MIGRATIONS,
+    AssetBlobRow, AssetEntry, AssetUploadRow, DnsRecordRow, DnsZoneRow, HostRelease, MetaStore, Page, PageReq,
+    SecretMeta, SecretRef, SecretRefTarget, ServiceCompat, ServiceFilter, SqliteMetaStore, TelemetryCounts,
+    TelemetryState, TenantPatch, TenantScope, TlsCertRow, UsageRow, WarmFloorCap, META_TRIGGERS,
+    MIGRATIONS as META_MIGRATIONS,
 };
 pub use queue::{
     DlqEntry, Leased, NewMessage, QueueStats, QueueStore, RetryResult, SqliteQueueStore, MIGRATIONS as QUEUE_MIGRATIONS,

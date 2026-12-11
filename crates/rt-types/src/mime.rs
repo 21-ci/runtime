@@ -19,7 +19,10 @@ const TABLE: &[(&str, &str)] = &[
     ("csv", "text/csv; charset=utf-8"),
     ("cur", "image/x-icon"),
     ("doc", "application/msword"),
-    ("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+    (
+        "docx",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    ),
     ("eot", "application/vnd.ms-fontobject"),
     ("epub", "application/epub+zip"),
     ("flac", "audio/flac"),
@@ -59,7 +62,10 @@ const TABLE: &[(&str, &str)] = &[
     ("pdf", "application/pdf"),
     ("png", "image/png"),
     ("ppt", "application/vnd.ms-powerpoint"),
-    ("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+    (
+        "pptx",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    ),
     ("rss", "application/rss+xml; charset=utf-8"),
     ("rtf", "application/rtf"),
     ("svg", "image/svg+xml"),
@@ -81,7 +87,10 @@ const TABLE: &[(&str, &str)] = &[
     ("woff2", "font/woff2"),
     ("xhtml", "application/xhtml+xml; charset=utf-8"),
     ("xls", "application/vnd.ms-excel"),
-    ("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+    (
+        "xlsx",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ),
     ("xml", "application/xml; charset=utf-8"),
     ("yaml", "application/yaml; charset=utf-8"),
     ("yml", "application/yaml; charset=utf-8"),
@@ -114,14 +123,20 @@ mod tests {
 
     #[test]
     fn table_is_sorted_unique_and_large_enough() {
-        assert!(TABLE.windows(2).all(|w| w[0].0 < w[1].0), "TABLE must be sorted for binary search");
+        assert!(
+            TABLE.windows(2).all(|w| w[0].0 < w[1].0),
+            "TABLE must be sorted for binary search"
+        );
         assert!(TABLE.len() >= 75);
     }
 
     #[test]
     fn content_types_by_last_extension_case_insensitive() {
         assert_eq!(content_type_for("/index.html"), "text/html; charset=utf-8");
-        assert_eq!(content_type_for("/_astro/app.3f9a1c2e.JS"), "text/javascript; charset=utf-8");
+        assert_eq!(
+            content_type_for("/_astro/app.3f9a1c2e.JS"),
+            "text/javascript; charset=utf-8"
+        );
         assert_eq!(content_type_for("/img/a.webp"), "image/webp");
         assert_eq!(content_type_for("/a.tar.gz"), "application/gzip");
         assert_eq!(content_type_for("/LICENSE"), DEFAULT_CONTENT_TYPE);

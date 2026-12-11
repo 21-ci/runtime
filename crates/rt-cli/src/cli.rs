@@ -430,15 +430,21 @@ pub enum DnsCmd {
 #[derive(Subcommand, Debug)]
 pub enum DnsZoneCmd {
     /// Add a zone; prints the nameservers to delegate to
-    Add { zone: String },
+    Add {
+        zone: String,
+    },
     List,
     #[command(alias = "remove")]
-    Rm { zone: String },
+    Rm {
+        zone: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
 pub enum DnsRecordsCmd {
-    List { zone: String },
+    List {
+        zone: String,
+    },
     /// Create a record. VALUE is text; for MX/CAA/SRV pass a JSON object
     Set {
         zone: String,
@@ -452,7 +458,10 @@ pub enum DnsRecordsCmd {
         ttl: Option<u32>,
     },
     #[command(alias = "remove")]
-    Rm { zone: String, id: String },
+    Rm {
+        zone: String,
+        id: String,
+    },
 }
 
 // ---- shared ----------------------------------------------------------------------------------

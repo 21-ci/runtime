@@ -41,7 +41,10 @@ pub enum Template {
 impl Template {
     /// Templates driven by `21ci.toml` and `21ci deploy`.
     pub fn is_project(self) -> bool {
-        !matches!(self, Template::Deno | Template::DenoKv | Template::WasmRust | Template::WasmJs)
+        !matches!(
+            self,
+            Template::Deno | Template::DenoKv | Template::WasmRust | Template::WasmJs
+        )
     }
 
     pub fn as_str(self) -> &'static str {
@@ -379,7 +382,11 @@ mod tests {
             Template::Websocket,
         ] {
             let fs = files(t, "demo");
-            let get = |p: &str| fs.iter().find(|f| f.path == p).unwrap_or_else(|| panic!("{} lacks {p}", t.as_str()));
+            let get = |p: &str| {
+                fs.iter()
+                    .find(|f| f.path == p)
+                    .unwrap_or_else(|| panic!("{} lacks {p}", t.as_str()))
+            };
             let eff = crate::project::parse(&get("21ci.toml").content, None, "21ci.toml").unwrap();
             assert_eq!(eff.slug, "demo");
             assert!(get(".gitignore").content.contains(".dev.vars*\n!.dev.vars.example"));

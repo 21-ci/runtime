@@ -72,7 +72,11 @@ async fn restore_drill_brings_back_every_store() {
     let sha = rt_types::Digest::of(b"<h1>site</h1>").hex();
     let assets = rt_store::AssetStore::open(to.path(), meta.clone()).expect("assets");
     assert_eq!(&assets.get(n.tenant, &sha).await.expect("asset")[..], b"<h1>site</h1>");
-    let row = meta.asset_blob_get(n.tenant, &sha).await.expect("row").expect("registered");
+    let row = meta
+        .asset_blob_get(n.tenant, &sha)
+        .await
+        .expect("row")
+        .expect("registered");
     assert_eq!(row.refs, 1);
     let sealed = meta.get_sealed_secrets(n.service).await.expect("secrets");
     let open = LocalSecrets::new(&n.master)

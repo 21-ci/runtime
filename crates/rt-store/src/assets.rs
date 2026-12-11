@@ -126,7 +126,9 @@ impl AssetStore {
         });
         // The guard spans file and row; GC takes it too.
         let _g = self.ops.lock().await;
-        ok.await.map_err(join_err)??.ok_or(StoreError::Conflict(HASH_MISMATCH))?;
+        ok.await
+            .map_err(join_err)??
+            .ok_or(StoreError::Conflict(HASH_MISMATCH))?;
         self.meta.asset_blob_register(tenant, sha256, len, now_ms()).await
     }
 
@@ -157,7 +159,11 @@ impl AssetStore {
             let mut progressed = false;
             for b in &batch {
                 let _g = self.ops.lock().await;
-                if !self.meta.asset_blob_delete_unreferenced(b.tenant_id, &b.sha256, cutoff).await? {
+                if !self
+                    .meta
+                    .asset_blob_delete_unreferenced(b.tenant_id, &b.sha256, cutoff)
+                    .await?
+                {
                     continue;
                 }
                 progressed = true;
@@ -263,7 +269,10 @@ mod tests {
         let (_d, meta, store, t) = setup().await;
         let body = Bytes::from_static(b"<h1>hi</h1>");
         let h = sha(&body);
-        store.put(t, &h, Some(body.len() as u64), body.clone()).await.expect("put");
+        store
+            .put(t, &h, Some(body.len() as u64), body.clone())
+            .await
+            .expect("put");
         let path = store.blob_path(t, &h).expect("path");
         assert!(path.ends_with(format!("{t}/{}/{h}", &h[..2])));
         assert_eq!(store.get(t, &h).await.expect("get"), body);
@@ -276,9 +285,15 @@ mod tests {
     async fn wrong_hash_or_size_is_refused_and_leaves_nothing() {
         let (_d, meta, store, t) = setup().await;
         let h = sha(b"abc");
-        let e = store.put(t, &h, None, Bytes::from_static(b"abd")).await.expect_err("hash");
+        let e = store
+            .put(t, &h, None, Bytes::from_static(b"abd"))
+            .await
+            .expect_err("hash");
         assert_eq!(e.code(), HASH_MISMATCH);
-        let e = store.put(t, &h, Some(4), Bytes::from_static(b"abc")).await.expect_err("size");
+        let e = store
+            .put(t, &h, Some(4), Bytes::from_static(b"abc"))
+            .await
+            .expect_err("size");
         assert_eq!(e.code(), HASH_MISMATCH);
         assert!(!store.exists(t, &h).await.expect("exists"));
         assert!(meta.asset_blob_get(t, &h).await.expect("row").is_none());

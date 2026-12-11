@@ -223,7 +223,11 @@ pub fn valid_name(s: &str) -> bool {
 /// `--file`, else the nearest `21ci.toml` in `start` or above.
 pub fn find(explicit: Option<&Path>, start: &Path) -> Result<PathBuf> {
     if let Some(p) = explicit {
-        return Ok(if p.is_absolute() { p.to_path_buf() } else { start.join(p) });
+        return Ok(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            start.join(p)
+        });
     }
     let mut dir = Some(start);
     while let Some(d) = dir {
@@ -241,7 +245,8 @@ pub fn find(explicit: Option<&Path>, start: &Path) -> Result<PathBuf> {
 
 /// Find, read and parse the project file against the current directory.
 pub fn load(explicit: Option<&Path>, env: Option<&str>) -> Result<Effective> {
-    let cwd = std::env::current_dir().map_err(|e| CliError::usage(format!("cannot read the current directory: {e}")))?;
+    let cwd =
+        std::env::current_dir().map_err(|e| CliError::usage(format!("cannot read the current directory: {e}")))?;
     let file = find(explicit, &cwd)?;
     let text = std::fs::read_to_string(&file).map_err(|e| CliError::usage(format!("{}: {e}", file.display())))?;
     let mut eff = parse(&text, env, &file.display().to_string())?;
@@ -278,7 +283,10 @@ pub fn parse(text: &str, env: Option<&str>, label: &str) -> Result<Effective> {
             if !ENV_KEYS.contains(&k.as_str()) {
                 return Err(invalid(
                     label,
-                    format!("[env.{name}]: key \"{k}\" cannot be overridden per environment (allowed: {})", ENV_KEYS.join(", ")),
+                    format!(
+                        "[env.{name}]: key \"{k}\" cannot be overridden per environment (allowed: {})",
+                        ENV_KEYS.join(", ")
+                    ),
                 ));
             }
         }
@@ -293,7 +301,14 @@ pub fn parse(text: &str, env: Option<&str>, label: &str) -> Result<Effective> {
                 let known: Vec<&str> = raw.env.keys().map(String::as_str).collect();
                 return Err(invalid(
                     label,
-                    format!("no [env.{e}] table (defined: {})", if known.is_empty() { "none".into() } else { known.join(", ") }),
+                    format!(
+                        "no [env.{e}] table (defined: {})",
+                        if known.is_empty() {
+                            "none".into()
+                        } else {
+                            known.join(", ")
+                        }
+                    ),
                 ));
             };
             let mut base: toml::Table = toml::from_str(text).map_err(|er| invalid(label, er.to_string().trim_end()))?;
@@ -332,14 +347,17 @@ pub fn parse(text: &str, env: Option<&str>, label: &str) -> Result<Effective> {
 
 fn is_ident(s: &str) -> bool {
     let b = s.as_bytes();
-    !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+    !b.is_empty()
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
 }
 
 fn one_of(file: &str, what: &str, v: &Option<String>, allowed: &[&str]) -> Result<()> {
     match v {
-        Some(s) if !allowed.contains(&s.as_str()) => {
-            Err(invalid(file, format!("{what} must be one of {} (got \"{s}\")", allowed.join(", "))))
-        }
+        Some(s) if !allowed.contains(&s.as_str()) => Err(invalid(
+            file,
+            format!("{what} must be one of {} (got \"{s}\")", allowed.join(", ")),
+        )),
         _ => Ok(()),
     }
 }
@@ -353,30 +371,54 @@ pub fn every_seconds(every: &str) -> Option<u64> {
 fn validate(e: &Effective, file: &str) -> Result<()> {
     let p = &e.p;
     if !valid_name(&p.name) {
-        return Err(invalid(file, format!("name \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", p.name)));
+        return Err(invalid(
+            file,
+            format!("name \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", p.name),
+        ));
     }
     if !valid_name(&e.slug) {
-        return Err(invalid(file, format!("service name \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", e.slug)));
+        return Err(invalid(
+            file,
+            format!("service name \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", e.slug),
+        ));
     }
     if !valid_name(&e.project) {
-        return Err(invalid(file, format!("project \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", e.project)));
+        return Err(invalid(
+            file,
+            format!("project \"{}\" must match ^[a-z][a-z0-9-]{{0,62}}$", e.project),
+        ));
     }
     if !crate::cmd::project::valid_environment(&e.environment) {
-        return Err(invalid(file, format!("environment \"{}\" must match ^[a-z][a-z0-9-]{{0,31}}$", e.environment)));
+        return Err(invalid(
+            file,
+            format!("environment \"{}\" must match ^[a-z][a-z0-9-]{{0,31}}$", e.environment),
+        ));
     }
     one_of(file, "runtime", &p.runtime, &["deno", "wasm"])?;
     one_of(file, "access", &p.access, &["public", "key", "private"])?;
     if let Some(d) = &p.compatibility_date {
         let b = d.as_bytes();
         let ok = b.len() == 10
-            && b.iter().enumerate().all(|(i, c)| if i == 4 || i == 7 { *c == b'-' } else { c.is_ascii_digit() });
+            && b.iter().enumerate().all(|(i, c)| {
+                if i == 4 || i == 7 {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            });
         if !ok {
-            return Err(invalid(file, format!("compatibility_date must be YYYY-MM-DD (got \"{d}\")")));
+            return Err(invalid(
+                file,
+                format!("compatibility_date must be YYYY-MM-DD (got \"{d}\")"),
+            ));
         }
     }
     for f in &p.compatibility_flags {
         if f != "nodejs_compat" {
-            return Err(invalid(file, format!("unknown compatibility flag \"{f}\" (known: nodejs_compat)")));
+            return Err(invalid(
+                file,
+                format!("unknown compatibility flag \"{f}\" (known: nodejs_compat)"),
+            ));
         }
     }
     if !p.routes.is_empty() {
@@ -386,12 +428,22 @@ fn validate(e: &Effective, file: &str) -> Result<()> {
         if a.directory.trim().is_empty() {
             return Err(invalid(file, "assets.directory must not be empty"));
         }
-        one_of(file, "assets.not_found_handling", &a.not_found_handling, &["none", "404-page", "single-page-application"])?;
+        one_of(
+            file,
+            "assets.not_found_handling",
+            &a.not_found_handling,
+            &["none", "404-page", "single-page-application"],
+        )?;
         one_of(
             file,
             "assets.html_handling",
             &a.html_handling,
-            &["auto-trailing-slash", "force-trailing-slash", "drop-trailing-slash", "none"],
+            &[
+                "auto-trailing-slash",
+                "force-trailing-slash",
+                "drop-trailing-slash",
+                "none",
+            ],
         )?;
         if let Some(b) = &a.binding {
             if !is_ident(b) {
@@ -401,7 +453,12 @@ fn validate(e: &Effective, file: &str) -> Result<()> {
         match &a.run_worker_first {
             None | Some(Value::Bool(_)) => {}
             Some(Value::Array(xs)) if xs.iter().all(Value::is_string) => {}
-            Some(_) => return Err(invalid(file, "assets.run_worker_first must be a boolean or an array of strings")),
+            Some(_) => {
+                return Err(invalid(
+                    file,
+                    "assets.run_worker_first must be a boolean or an array of strings",
+                ))
+            }
         }
     }
     if let Some(s) = &p.secrets {
@@ -416,9 +473,14 @@ fn validate(e: &Effective, file: &str) -> Result<()> {
         let ok = !s.id.is_empty()
             && s.id.len() <= 64
             && (s.id.as_bytes()[0].is_ascii_lowercase() || s.id.as_bytes()[0].is_ascii_digit())
-            && s.id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-');
+            && s.id
+                .bytes()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'_' || c == b'-');
         if !ok {
-            return Err(invalid(file, format!("schedules: id \"{}\" must match ^[a-z0-9][a-z0-9_-]{{0,63}}$", s.id)));
+            return Err(invalid(
+                file,
+                format!("schedules: id \"{}\" must match ^[a-z0-9][a-z0-9_-]{{0,63}}$", s.id),
+            ));
         }
         if !ids.insert(s.id.clone()) {
             return Err(invalid(file, format!("schedules: id \"{}\" appears twice", s.id)));
@@ -427,10 +489,18 @@ fn validate(e: &Effective, file: &str) -> Result<()> {
             (Some(_), None) => {}
             (None, Some(ev)) => {
                 if every_seconds(ev).is_none() {
-                    return Err(invalid(file, format!("schedules \"{}\": every \"{ev}\" is not a duration like 15m", s.id)));
+                    return Err(invalid(
+                        file,
+                        format!("schedules \"{}\": every \"{ev}\" is not a duration like 15m", s.id),
+                    ));
                 }
             }
-            _ => return Err(invalid(file, format!("schedules \"{}\": set exactly one of cron or every", s.id))),
+            _ => {
+                return Err(invalid(
+                    file,
+                    format!("schedules \"{}\": set exactly one of cron or every", s.id),
+                ))
+            }
         }
     }
     for d in &p.domains {
@@ -483,7 +553,11 @@ impl Effective {
 
     /// The names `secrets.required` lists.
     pub fn required_secrets(&self) -> &[String] {
-        self.p.secrets.as_ref().map(|s| s.required.as_slice()).unwrap_or_default()
+        self.p
+            .secrets
+            .as_ref()
+            .map(|s| s.required.as_slice())
+            .unwrap_or_default()
     }
 
     /// The apply manifest of §5: only keys the file sets.
@@ -608,12 +682,23 @@ pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>> {
         };
         let k = k.trim();
         if !is_ident(k) {
-            return Err(CliError::usage(format!("line {}: \"{k}\" is not a valid secret name", i + 1)));
+            return Err(CliError::usage(format!(
+                "line {}: \"{k}\" is not a valid secret name",
+                i + 1
+            )));
         }
         let v = v.trim();
-        let value = if let Some(inner) = v.strip_prefix('"').and_then(|r| r.strip_suffix('"')).filter(|_| v.len() >= 2) {
+        let value = if let Some(inner) = v
+            .strip_prefix('"')
+            .and_then(|r| r.strip_suffix('"'))
+            .filter(|_| v.len() >= 2)
+        {
             inner.replace("\\n", "\n").replace("\\\"", "\"").replace("\\\\", "\\")
-        } else if let Some(inner) = v.strip_prefix('\'').and_then(|r| r.strip_suffix('\'')).filter(|_| v.len() >= 2) {
+        } else if let Some(inner) = v
+            .strip_prefix('\'')
+            .and_then(|r| r.strip_suffix('\''))
+            .filter(|_| v.len() >= 2)
+        {
             inner.to_string()
         } else {
             match v.find(" #") {
@@ -631,7 +716,11 @@ pub fn parse_dotenv(text: &str) -> Result<Vec<(String, String)>> {
 
 /// `.dev.vars` (or `dev.vars_file`), overridden by `<file>.<env>` when an environment is selected.
 pub fn dev_vars(e: &Effective) -> Result<Vec<(String, String)>> {
-    let base = e.p.dev.as_ref().and_then(|d| d.vars_file.clone()).unwrap_or_else(|| ".dev.vars".into());
+    let base =
+        e.p.dev
+            .as_ref()
+            .and_then(|d| d.vars_file.clone())
+            .unwrap_or_else(|| ".dev.vars".into());
     let mut files = vec![e.root.join(&base)];
     if let Some(env) = &e.env {
         files.push(e.root.join(format!("{base}.{env}")));
@@ -701,7 +790,12 @@ cpu_ms = 10
         assert_eq!(e.exit_code(), 2);
         let t = e.render_text().unwrap();
         assert!(t.contains("config_invalid") && t.contains("bogus"), "{t}");
-        assert!(parse("name = \"a\"\n[vars]\n[assets]\ndirectory = \"x\"\nwat = 1\n", None, "f").is_err());
+        assert!(parse(
+            "name = \"a\"\n[vars]\n[assets]\ndirectory = \"x\"\nwat = 1\n",
+            None,
+            "f"
+        )
+        .is_err());
     }
 
     #[test]
@@ -752,7 +846,11 @@ cpu_ms = 10
         assert_eq!(m["schedules"][1]["kind"], "interval");
         assert_eq!(m["schedules"][1]["every_seconds"], 900);
         assert_eq!(m["domains"][0]["dns"], "external");
-        assert!(parse(BASE, None, "f").unwrap().apply_manifest(false).get("domains").is_none());
+        assert!(parse(BASE, None, "f")
+            .unwrap()
+            .apply_manifest(false)
+            .get("domains")
+            .is_none());
         assert!(m.get("egress").is_none() && m.get("profile").is_none());
     }
 

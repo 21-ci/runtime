@@ -40,7 +40,11 @@ pub enum SpecifierKind {
 pub fn classify_specifier(s: &str) -> SpecifierKind {
     if s.starts_with("./") || s.starts_with("../") || s.starts_with('/') {
         SpecifierKind::Relative
-    } else if s.starts_with("std:") || s.starts_with("rt:") || s.starts_with("cloudflare:") || builtin_alias(s).is_some() {
+    } else if s.starts_with("std:")
+        || s.starts_with("rt:")
+        || s.starts_with("cloudflare:")
+        || builtin_alias(s).is_some()
+    {
         // `rt:*` is classified as built-in too, so that a guest still importing a renamed module
         // gets the rename error rather than "unsupported specifier".
         SpecifierKind::Builtin

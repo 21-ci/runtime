@@ -662,7 +662,9 @@ impl HostHandle {
         let sockets = i.tcp_sockets.get_or_init(|| tcp.task_sockets()).clone();
         let budget =
             EgressBudget::shared(0, i.concurrency.clone(), i.usage.clone(), i.ctx.deadline).for_tenant(i.ctx.tenant);
-        let r = tcp.connect(&i.cfg.egress_policy, &budget, &sockets, host, port, mode).await;
+        let r = tcp
+            .connect(&i.cfg.egress_policy, &budget, &sockets, host, port, mode)
+            .await;
         if let Err(e) = &r {
             if matches!(e, TcpError::Denied | TcpError::PortDenied) {
                 self.log_system(LogLevel::Warn, format!("egress denied: {host}:{port}"));

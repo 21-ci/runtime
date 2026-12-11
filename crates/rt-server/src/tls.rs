@@ -122,11 +122,19 @@ async fn redirect(State(r): State<Redirect>, req: Request, next: Next) -> Respon
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or_else(|| req.uri().authority().map(|a| a.as_str()))
-        .map(|h| h.rsplit_once(':').filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit())).map_or(h, |(n, _)| n));
+        .map(|h| {
+            h.rsplit_once(':')
+                .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+                .map_or(h, |(n, _)| n)
+        });
     if let Some(name) = host {
         if !name.starts_with('[') && r.resolver.has(name) {
             let pq = req.uri().path_and_query().map_or("/", |p| p.as_str());
-            let port = if r.port == 443 { String::new() } else { format!(":{}", r.port) };
+            let port = if r.port == 443 {
+                String::new()
+            } else {
+                format!(":{}", r.port)
+            };
             if let Ok(loc) = HeaderValue::from_str(&format!("https://{name}{port}{pq}")) {
                 let mut resp = StatusCode::PERMANENT_REDIRECT.into_response();
                 resp.headers_mut().insert(header::LOCATION, loc);

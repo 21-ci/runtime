@@ -71,11 +71,18 @@ pub fn ignored(rel: &str, patterns: &[String]) -> bool {
 
 fn walk(dir: &Path, rel: &str, patterns: &[String], out: &mut Vec<(String, PathBuf)>) -> Result<()> {
     let bad = |e: std::io::Error| CliError::usage(format!("{}: {e}", dir.display()));
-    let mut entries: Vec<_> = std::fs::read_dir(dir).map_err(bad)?.collect::<std::io::Result<_>>().map_err(bad)?;
+    let mut entries: Vec<_> = std::fs::read_dir(dir)
+        .map_err(bad)?
+        .collect::<std::io::Result<_>>()
+        .map_err(bad)?;
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
         let name = e.file_name().to_string_lossy().into_owned();
-        let r = if rel.is_empty() { name.clone() } else { format!("{rel}/{name}") };
+        let r = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
         if ignored(&r, patterns) {
             continue;
         }
@@ -136,12 +143,18 @@ pub fn upload_body(s: &Scan, a: &Assets) -> Value {
         .map(|f| (f.path.clone(), json!({"sha256": f.sha256, "size": f.size})))
         .collect();
     let mut config = Map::new();
-    config.insert("not_found_handling".into(), json!(a.not_found_handling.as_deref().unwrap_or("none")));
+    config.insert(
+        "not_found_handling".into(),
+        json!(a.not_found_handling.as_deref().unwrap_or("none")),
+    );
     config.insert(
         "html_handling".into(),
         json!(a.html_handling.as_deref().unwrap_or("auto-trailing-slash")),
     );
-    config.insert("run_worker_first".into(), a.run_worker_first.clone().unwrap_or(json!(false)));
+    config.insert(
+        "run_worker_first".into(),
+        a.run_worker_first.clone().unwrap_or(json!(false)),
+    );
     if let Some(b) = &a.binding {
         config.insert("binding".into(), json!(b));
     }

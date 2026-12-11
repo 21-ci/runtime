@@ -4353,7 +4353,12 @@ impl SqliteMetaStore {
     }
 
     /// Entries ordered by path; `cursor` is the last path of the previous page.
-    pub async fn asset_manifest_page(&self, service: ServiceId, version: VersionNo, req: PageReq) -> Result<Page<AssetEntry>> {
+    pub async fn asset_manifest_page(
+        &self,
+        service: ServiceId,
+        version: VersionNo,
+        req: PageReq,
+    ) -> Result<Page<AssetEntry>> {
         self.db
             .read(move |c| {
                 let limit = page_limit(req.limit);
@@ -4485,7 +4490,8 @@ impl SqliteMetaStore {
         let managed_by = managed_by.to_string();
         self.db
             .read(move |c| {
-                let mut st = c.prepare_cached("SELECT id FROM schedules WHERE service_id = ?1 AND managed_by = ?2 ORDER BY id")?;
+                let mut st =
+                    c.prepare_cached("SELECT id FROM schedules WHERE service_id = ?1 AND managed_by = ?2 ORDER BY id")?;
                 let ids = st
                     .query_map(params![service.to_string(), managed_by], |r| {
                         parse_col::<ScheduleId>(&r.get::<_, String>(0)?, 0)
@@ -4497,8 +4503,15 @@ impl SqliteMetaStore {
     }
 
     /// `(id, managed_by)` of the service's schedules whose marker starts with `prefix`.
-    pub async fn schedules_managed_prefixed(&self, service: ServiceId, prefix: &str) -> Result<Vec<(ScheduleId, String)>> {
-        let like = format!("{}%", prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+    pub async fn schedules_managed_prefixed(
+        &self,
+        service: ServiceId,
+        prefix: &str,
+    ) -> Result<Vec<(ScheduleId, String)>> {
+        let like = format!(
+            "{}%",
+            prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
         self.db
             .read(move |c| {
                 let mut st = c.prepare_cached(
@@ -4554,7 +4567,8 @@ impl SqliteMetaStore {
         let managed_by = managed_by.to_string();
         self.db
             .read(move |c| {
-                let mut st = c.prepare_cached("SELECT host FROM hosts WHERE service_id = ?1 AND managed_by = ?2 ORDER BY host")?;
+                let mut st =
+                    c.prepare_cached("SELECT host FROM hosts WHERE service_id = ?1 AND managed_by = ?2 ORDER BY host")?;
                 let hosts = st
                     .query_map(params![service.to_string(), managed_by], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -4563,7 +4577,13 @@ impl SqliteMetaStore {
             .await
     }
 
-    pub async fn managed_consumer_set(&self, service: ServiceId, topic: &str, group: &str, managed_by: &str) -> Result<()> {
+    pub async fn managed_consumer_set(
+        &self,
+        service: ServiceId,
+        topic: &str,
+        group: &str,
+        managed_by: &str,
+    ) -> Result<()> {
         let (topic, group, managed_by) = (topic.to_string(), group.to_string(), managed_by.to_string());
         self.db
             .write(move |c| {
@@ -4614,8 +4634,12 @@ impl SqliteMetaStore {
         let host = host.to_string();
         self.db
             .read(move |c| {
-                Ok(c.query_row(&format!("SELECT {TLS_COLS} FROM tls_certs WHERE host = ?1"), [host], tls_row)
-                    .optional()?)
+                Ok(c.query_row(
+                    &format!("SELECT {TLS_COLS} FROM tls_certs WHERE host = ?1"),
+                    [host],
+                    tls_row,
+                )
+                .optional()?)
             })
             .await
     }
@@ -4649,7 +4673,13 @@ impl SqliteMetaStore {
     }
 
     /// Change status and error only (the issued chain and key stay).
-    pub async fn tls_cert_set_status(&self, host: &str, status: &str, last_error: Option<String>, now: i64) -> Result<()> {
+    pub async fn tls_cert_set_status(
+        &self,
+        host: &str,
+        status: &str,
+        last_error: Option<String>,
+        now: i64,
+    ) -> Result<()> {
         let (host, status) = (host.to_string(), status.to_string());
         self.db
             .write(move |c| {
@@ -4694,7 +4724,9 @@ impl SqliteMetaStore {
                     "SELECT {TLS_COLS} FROM tls_certs WHERE status IN ('issued', 'renewing') AND not_after <= ?1 \
                      ORDER BY not_after"
                 ))?;
-                let rows = st.query_map([before_ms], tls_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let rows = st
+                    .query_map([before_ms], tls_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .await
@@ -4722,7 +4754,9 @@ impl SqliteMetaStore {
                      WHERE h.status = 'active' ORDER BY h.host",
                 )?;
                 let rows = st
-                    .query_map([], |r| Ok((r.get::<_, String>(0)?, parse_col(&r.get::<_, String>(1)?, 1)?)))?
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, parse_col(&r.get::<_, String>(1)?, 1)?))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
@@ -4732,7 +4766,12 @@ impl SqliteMetaStore {
     pub async fn node_secret_get(&self, name: &str) -> Result<Option<Vec<u8>>> {
         let name = name.to_string();
         self.db
-            .read(move |c| Ok(c.query_row("SELECT sealed FROM node_secrets WHERE name = ?1", [name], |r| r.get(0)).optional()?))
+            .read(move |c| {
+                Ok(
+                    c.query_row("SELECT sealed FROM node_secrets WHERE name = ?1", [name], |r| r.get(0))
+                        .optional()?,
+                )
+            })
             .await
     }
 
@@ -4782,8 +4821,12 @@ impl SqliteMetaStore {
         let zone = zone.to_string();
         self.db
             .read(move |c| {
-                Ok(c.query_row(&format!("SELECT {ZONE_COLS} FROM dns_zones WHERE zone = ?1"), [zone], zone_row)
-                    .optional()?)
+                Ok(c.query_row(
+                    &format!("SELECT {ZONE_COLS} FROM dns_zones WHERE zone = ?1"),
+                    [zone],
+                    zone_row,
+                )
+                .optional()?)
             })
             .await
     }
@@ -4847,7 +4890,9 @@ impl SqliteMetaStore {
                 let mut st = c.prepare_cached(&format!(
                     "SELECT {RECORD_COLS} FROM dns_records WHERE zone = ?1 ORDER BY name, type, id"
                 ))?;
-                let rows = st.query_map([zone], record_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                let rows = st
+                    .query_map([zone], record_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
                 Ok(rows)
             })
             .await
@@ -4903,7 +4948,10 @@ impl SqliteMetaStore {
             .write(move |c| {
                 bump_serial(c, &zone)?;
                 match &only_managed_by {
-                    Some(m) => c.execute("DELETE FROM dns_records WHERE zone = ?1 AND managed_by = ?2", params![zone, m])?,
+                    Some(m) => c.execute(
+                        "DELETE FROM dns_records WHERE zone = ?1 AND managed_by = ?2",
+                        params![zone, m],
+                    )?,
                     None => c.execute("DELETE FROM dns_records WHERE zone = ?1", [&zone])?,
                 };
                 for r in &records {

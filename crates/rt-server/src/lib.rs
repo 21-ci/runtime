@@ -16,8 +16,8 @@ pub mod control_plane;
 pub mod policy;
 pub mod reseal;
 pub mod specs;
-pub mod tls;
 pub mod telemetry;
+pub mod tls;
 mod vault_sync;
 pub mod wiring;
 

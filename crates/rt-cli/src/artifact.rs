@@ -153,7 +153,12 @@ fn collect(dir: &Path, rel: &str, out: &mut Vec<String>) -> std::io::Result<()> 
 /// A project's code as the `{entry, files, imports?}` bundle: every source under `dir`, minus
 /// the `skip` directories (given relative to `dir`, e.g. the assets directory), with `entry`
 /// (relative to `dir`) and the `imports` of `21ci.toml`.
-pub fn bundle(dir: &Path, entry: &str, imports: &std::collections::BTreeMap<String, String>, skip: &[String]) -> Result<Artifact> {
+pub fn bundle(
+    dir: &Path,
+    entry: &str,
+    imports: &std::collections::BTreeMap<String, String>,
+    skip: &[String],
+) -> Result<Artifact> {
     let mut files = Vec::new();
     collect(dir, "", &mut files).map_err(|e| CliError::usage(format!("{}: {e}", dir.display())))?;
     files.retain(|f| {
@@ -164,7 +169,10 @@ pub fn bundle(dir: &Path, entry: &str, imports: &std::collections::BTreeMap<Stri
     });
     files.sort();
     if !files.iter().any(|f| f == entry) {
-        return Err(CliError::usage(format!("main '{entry}' not found among the sources of {}", dir.display())));
+        return Err(CliError::usage(format!(
+            "main '{entry}' not found among the sources of {}",
+            dir.display()
+        )));
     }
     let mut map = Map::new();
     for rel in &files {
@@ -179,7 +187,8 @@ pub fn bundle(dir: &Path, entry: &str, imports: &std::collections::BTreeMap<Stri
     if !imports.is_empty() {
         b.insert("imports".into(), serde_json::to_value(imports).unwrap_or(Value::Null));
     }
-    let bytes = serde_json::to_vec(&Value::Object(b)).map_err(|e| CliError::failed(format!("cannot encode the bundle: {e}")))?;
+    let bytes = serde_json::to_vec(&Value::Object(b))
+        .map_err(|e| CliError::failed(format!("cannot encode the bundle: {e}")))?;
     Ok(Artifact {
         content_type: "application/json",
         runtime: Runtime::Deno,

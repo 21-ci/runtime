@@ -56,12 +56,11 @@ pub fn snapshot(paths: &[PathBuf]) -> (SystemTime, usize) {
 
 fn watch_paths(e: &Effective) -> Vec<PathBuf> {
     let mut v = vec![e.file.clone()];
-    let dirs = e
-        .p
-        .build
-        .as_ref()
-        .and_then(|b| b.watch_dir.clone())
-        .unwrap_or_else(|| vec!["src".into()]);
+    let dirs =
+        e.p.build
+            .as_ref()
+            .and_then(|b| b.watch_dir.clone())
+            .unwrap_or_else(|| vec!["src".into()]);
     v.extend(dirs.iter().map(|d| e.root.join(d)));
     if let Some(m) = e.main_path() {
         v.push(m);
@@ -83,11 +82,23 @@ pub fn node_command(e: &Effective, port: u16, control: u16) -> Command {
             .image
             .unwrap_or_else(|| format!("ghcr.io/21-ci/runtime:{}", env!("CARGO_PKG_VERSION")));
         let mut c = Command::new("docker");
-        c.args(["run", "--rm", "-p", &format!("127.0.0.1:{port}:8080"), "-p", &format!("127.0.0.1:{control}:8081")])
-            .args(["-e", &format!("RT_ROOT_TOKEN={DEV_TOKEN}")])
-            .args(["-e", "RT__LISTENERS__PUBLIC=0.0.0.0:8080", "-e", "RT__LISTENERS__CONTROL=0.0.0.0:8081"])
-            .arg(image)
-            .arg("--dev");
+        c.args([
+            "run",
+            "--rm",
+            "-p",
+            &format!("127.0.0.1:{port}:8080"),
+            "-p",
+            &format!("127.0.0.1:{control}:8081"),
+        ])
+        .args(["-e", &format!("RT_ROOT_TOKEN={DEV_TOKEN}")])
+        .args([
+            "-e",
+            "RT__LISTENERS__PUBLIC=0.0.0.0:8080",
+            "-e",
+            "RT__LISTENERS__CONTROL=0.0.0.0:8081",
+        ])
+        .arg(image)
+        .arg("--dev");
         c
     } else {
         let mut c = Command::new(which);
@@ -108,7 +119,9 @@ fn wait_ready(control: u16) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err(CliError::failed(format!("the dev node did not listen on 127.0.0.1:{control} in 30s")))
+    Err(CliError::failed(format!(
+        "the dev node did not listen on 127.0.0.1:{control} in 30s"
+    )))
 }
 
 fn put_secrets(app: &App, e: &Effective) -> Result<()> {
@@ -119,7 +132,10 @@ fn put_secrets(app: &App, e: &Effective) -> Result<()> {
     let c = app.client()?;
     let id = deploy::ensure_service(app, &c, e, &opts())?.ok_or_else(|| CliError::failed("service was not created"))?;
     for (k, v) in vars {
-        c.put(&format!("/v1/services/{id}/secrets/{}", fmt::enc(&k)), &json!({"value": v}))?;
+        c.put(
+            &format!("/v1/services/{id}/secrets/{}", fmt::enc(&k)),
+            &json!({"value": v}),
+        )?;
     }
     Ok(())
 }
@@ -172,7 +188,11 @@ pub fn run(app: &App, a: &DevArgs) -> Result<()> {
                 .stdout(Stdio::null())
                 .stderr(Stdio::inherit())
                 .spawn()
-                .map_err(|er| CliError::failed(format!("cannot start the dev node ({er}); install `rt` or set dev.rt = \"docker\"")))?;
+                .map_err(|er| {
+                    CliError::failed(format!(
+                        "cannot start the dev node ({er}); install `rt` or set dev.rt = \"docker\""
+                    ))
+                })?;
             let node = Node(child);
             wait_ready(control)?;
             settings.api = format!("http://127.0.0.1:{control}");
@@ -182,7 +202,11 @@ pub fn run(app: &App, a: &DevArgs) -> Result<()> {
             Some(node)
         }
     };
-    let dev_app = App { settings, json: app.json, retry: app.retry };
+    let dev_app = App {
+        settings,
+        json: app.json,
+        retry: app.retry,
+    };
     let file = a.project.file.as_deref();
     let env = a.project.env.as_deref();
     let first = cycle(&dev_app, file, env);
@@ -190,7 +214,9 @@ pub fn run(app: &App, a: &DevArgs) -> Result<()> {
         return first.map(|_| ()).ok_or_else(|| CliError::failed("deploy failed"));
     }
     let slug = eff.slug.clone();
-    fmt::note(&format!("Local: http://127.0.0.1:{port}/s/{slug}/  (watching; Ctrl-C to stop)"));
+    fmt::note(&format!(
+        "Local: http://127.0.0.1:{port}/s/{slug}/  (watching; Ctrl-C to stop)"
+    ));
     let mut cur = first.unwrap_or(eff);
     let mut seen = snapshot(&watch_paths(&cur));
     loop {

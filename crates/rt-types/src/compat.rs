@@ -147,7 +147,9 @@ pub fn valid_compat_date(s: &str) -> bool {
         return false;
     }
     let num = |r: std::ops::Range<usize>| -> Option<u32> {
-        b[r].iter().try_fold(0u32, |acc, c| c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0')))
+        b[r].iter().try_fold(0u32, |acc, c| {
+            c.is_ascii_digit().then(|| acc * 10 + u32::from(c - b'0'))
+        })
     };
     let (Some(y), Some(m), Some(d)) = (num(0..4), num(5..7), num(8..10)) else {
         return false;
@@ -201,7 +203,15 @@ mod tests {
         assert!(check_compat_date("2026-12-01").is_ok());
         assert!(check_compat_date(MAX_COMPAT_DATE).is_ok());
         assert!(check_compat_date("2024-02-29").is_ok());
-        for bad in ["2023-02-29", "2026-13-01", "2026-00-10", "2026-1-01", "20261201", "1999-12-31", "2026-12-1x"] {
+        for bad in [
+            "2023-02-29",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-1-01",
+            "20261201",
+            "1999-12-31",
+            "2026-12-1x",
+        ] {
             assert_eq!(check_compat_date(bad), Err(CompatError::BadDate(bad.into())), "{bad}");
         }
         let e = check_compat_date("2099-01-01").unwrap_err();

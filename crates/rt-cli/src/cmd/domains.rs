@@ -13,7 +13,11 @@ use crate::project;
 
 pub fn domains(app: &App, cmd: &DomainsCmd) -> Result<()> {
     match cmd {
-        DomainsCmd::Add { host, project: pa, no_write } => {
+        DomainsCmd::Add {
+            host,
+            project: pa,
+            no_write,
+        } => {
             let host = normalize_host(host)?;
             let eff = project::load(pa.file.as_deref(), pa.env.as_deref())?;
             let c = app.client()?;
@@ -50,7 +54,10 @@ pub fn domains(app: &App, cmd: &DomainsCmd) -> Result<()> {
             let eff = project::load(pa.file.as_deref(), pa.env.as_deref())?;
             let c = app.client()?;
             let id = service_id(&c, &eff)?;
-            let h = c.post(&format!("/v1/services/{id}/hosts/{}/verify", fmt::enc(&host)), &json!({}))?;
+            let h = c.post(
+                &format!("/v1/services/{id}/hosts/{}/verify", fmt::enc(&host)),
+                &json!({}),
+            )?;
             if app.json {
                 fmt::print_json(&h);
             } else {
@@ -62,7 +69,12 @@ pub fn domains(app: &App, cmd: &DomainsCmd) -> Result<()> {
             let c = app.client()?;
             let id = service_id(&c, &eff)?;
             let page = c.get(&format!("/v1/services/{id}/hosts"), &[])?;
-            let mut items = page.get("items").and_then(Value::as_array).cloned().or_else(|| page.as_array().cloned()).unwrap_or_default();
+            let mut items = page
+                .get("items")
+                .and_then(Value::as_array)
+                .cloned()
+                .or_else(|| page.as_array().cloned())
+                .unwrap_or_default();
             if let Some(h) = host {
                 let h = normalize_host(h)?;
                 items.retain(|x| x.get("host").and_then(Value::as_str) == Some(h.as_str()));
@@ -99,7 +111,12 @@ pub fn dns(app: &App, cmd: &DnsCmd) -> Result<()> {
                 if app.json {
                     fmt::print_json(&z);
                 } else {
-                    fmt::emitln(&format!("Zone {} ({}). Delegate it to: {}", cell(&z, "zone"), cell(&z, "status"), z.get("nameservers").map(fmt::compact).unwrap_or_default()));
+                    fmt::emitln(&format!(
+                        "Zone {} ({}). Delegate it to: {}",
+                        cell(&z, "zone"),
+                        cell(&z, "status"),
+                        z.get("nameservers").map(fmt::compact).unwrap_or_default()
+                    ));
                 }
             }
             DnsZoneCmd::List => {
@@ -110,7 +127,17 @@ pub fn dns(app: &App, cmd: &DnsCmd) -> Result<()> {
                     let rows: Vec<Vec<String>> = z
                         .get("items")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().map(|x| vec![cell(x, "zone"), cell(x, "status"), x.get("nameservers").map(fmt::compact).unwrap_or_default()]).collect())
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| {
+                                    vec![
+                                        cell(x, "zone"),
+                                        cell(x, "status"),
+                                        x.get("nameservers").map(fmt::compact).unwrap_or_default(),
+                                    ]
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     fmt::emit(&fmt::table(&["ZONE", "STATUS", "NAMESERVERS"], &rows));
                 }
@@ -133,15 +160,34 @@ pub fn dns(app: &App, cmd: &DnsCmd) -> Result<()> {
                     let rows: Vec<Vec<String>> = r
                         .get("items")
                         .and_then(Value::as_array)
-                        .map(|a| a.iter().map(|x| vec![cell(x, "id"), cell(x, "name"), cell(x, "type"), cell(x, "ttl"), x.get("value").map(fmt::compact).unwrap_or_default()]).collect())
+                        .map(|a| {
+                            a.iter()
+                                .map(|x| {
+                                    vec![
+                                        cell(x, "id"),
+                                        cell(x, "name"),
+                                        cell(x, "type"),
+                                        cell(x, "ttl"),
+                                        x.get("value").map(fmt::compact).unwrap_or_default(),
+                                    ]
+                                })
+                                .collect()
+                        })
                         .unwrap_or_default();
                     fmt::emit(&fmt::table(&["ID", "NAME", "TYPE", "TTL", "VALUE"], &rows));
                 }
             }
-            DnsRecordsCmd::Set { zone, name, kind, value, ttl } => {
+            DnsRecordsCmd::Set {
+                zone,
+                name,
+                kind,
+                value,
+                ttl,
+            } => {
                 let kind = kind.to_ascii_uppercase();
                 let v = if value.trim_start().starts_with('{') {
-                    serde_json::from_str::<Value>(value).map_err(|e| CliError::usage(format!("VALUE is not valid JSON: {e}")))?
+                    serde_json::from_str::<Value>(value)
+                        .map_err(|e| CliError::usage(format!("VALUE is not valid JSON: {e}")))?
                 } else {
                     json!(value)
                 };
@@ -149,15 +195,29 @@ pub fn dns(app: &App, cmd: &DnsCmd) -> Result<()> {
                 if let Some(t) = ttl {
                     body["ttl"] = json!(t);
                 }
-                let r = c.send_json(c.req(Method::POST, &format!("/v1/dns/zones/{}/records", fmt::enc(zone))).json(&body))?.body;
+                let r = c
+                    .send_json(
+                        c.req(Method::POST, &format!("/v1/dns/zones/{}/records", fmt::enc(zone)))
+                            .json(&body),
+                    )?
+                    .body;
                 if app.json {
                     fmt::print_json(&r);
                 } else {
-                    fmt::emitln(&format!("Record {} {} {} set ({}).", cell(&r, "name"), cell(&r, "type"), r.get("value").map(fmt::compact).unwrap_or_default(), cell(&r, "id")));
+                    fmt::emitln(&format!(
+                        "Record {} {} {} set ({}).",
+                        cell(&r, "name"),
+                        cell(&r, "type"),
+                        r.get("value").map(fmt::compact).unwrap_or_default(),
+                        cell(&r, "id")
+                    ));
                 }
             }
             DnsRecordsCmd::Rm { zone, id } => {
-                c.delete(&format!("/v1/dns/zones/{}/records/{}", fmt::enc(zone), fmt::enc(id)), &[])?;
+                c.delete(
+                    &format!("/v1/dns/zones/{}/records/{}", fmt::enc(zone), fmt::enc(id)),
+                    &[],
+                )?;
                 if app.json {
                     fmt::print_json(&json!({"id": id, "deleted": true}));
                 } else {

@@ -220,7 +220,11 @@ impl TcpEgress {
         if !self.port_allowed(policy, port) {
             return Err(TcpError::PortDenied);
         }
-        let host = host.trim().trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');
+        let host = host
+            .trim()
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.');
         if host.is_empty() {
             return Err(TcpError::Denied);
         }
@@ -238,7 +242,11 @@ impl TcpEgress {
         if budget.usage.quota_left() == Some(0) {
             return Err(TcpError::Quota);
         }
-        let permit = sockets.0.clone().try_acquire_owned().map_err(|_| TcpError::TooManySockets)?;
+        let permit = sockets
+            .0
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TcpError::TooManySockets)?;
         let deadline = tokio::time::Instant::from_std(budget.deadline);
         let connect_by = deadline.min(tokio::time::Instant::now() + self.cfg.connect_timeout);
 
@@ -265,7 +273,8 @@ impl TcpEgress {
         let mut tcp = None;
         for ip in &ips {
             let dial = self.rewrite.as_ref().map_or(*ip, |f| f(*ip));
-            match tokio::time::timeout_at(connect_by, tokio::net::TcpStream::connect(SocketAddr::new(dial, port))).await {
+            match tokio::time::timeout_at(connect_by, tokio::net::TcpStream::connect(SocketAddr::new(dial, port))).await
+            {
                 Ok(Ok(s)) => {
                     tcp = Some((s, *ip));
                     break;

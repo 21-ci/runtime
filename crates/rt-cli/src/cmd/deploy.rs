@@ -48,7 +48,9 @@ pub fn run(app: &App, a: &DeployArgs) -> Result<()> {
 
 fn confirm(question: &str) -> Result<bool> {
     if !std::io::stdin().is_terminal() {
-        return Err(CliError::usage("refusing to continue without --yes (stdin is not a terminal)"));
+        return Err(CliError::usage(
+            "refusing to continue without --yes (stdin is not a terminal)",
+        ));
     }
     eprint!("{question} [y/N] ");
     let _ = std::io::stderr().flush();
@@ -86,7 +88,10 @@ pub fn ensure_service(app: &App, c: &Client, e: &Effective, o: &Opts) -> Result<
         )));
     }
     if o.create_project {
-        match c.post("/v1/projects", &json!({"slug": e.project, "environments": [e.environment]})) {
+        match c.post(
+            "/v1/projects",
+            &json!({"slug": e.project, "environments": [e.environment]}),
+        ) {
             Ok(_) => {}
             Err(CliError::Api { status: Some(409), .. }) => {}
             Err(er) => return Err(er),
@@ -115,7 +120,10 @@ fn run_build(app: &App, e: &Effective) -> Result<()> {
     if !status.success() {
         return Err(CliError::failed(format!(
             "build command failed ({})",
-            status.code().map(|c| format!("exit {c}")).unwrap_or_else(|| "signal".into())
+            status
+                .code()
+                .map(|c| format!("exit {c}"))
+                .unwrap_or_else(|| "signal".into())
         )));
     }
     Ok(())
@@ -128,8 +136,14 @@ fn build_artifact(e: &Effective) -> Result<crate::artifact::Artifact> {
     if e.is_wasm() || main.extension().is_some_and(|x| x == "wasm") {
         return crate::artifact::build(&main);
     }
-    let dir = main.parent().map(std::path::Path::to_path_buf).unwrap_or_else(|| e.root.clone());
-    let entry = main.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let dir = main
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| e.root.clone());
+    let entry = main
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let mut skip = Vec::new();
     if let Some(a) = &e.p.assets {
         if let Ok(rel) = e.root.join(&a.directory).strip_prefix(&dir) {
@@ -143,10 +157,17 @@ fn upload_assets(app: &App, c: &Client, id: &str, e: &Effective, dry: bool) -> R
     let Some(a) = &e.p.assets else { return Ok(None) };
     let scan = crate::assets::scan(&e.root, a)?;
     if dry {
-        step(app, "Assets", &format!("{} files (not uploaded: dry run)", scan.files.len()));
+        step(
+            app,
+            "Assets",
+            &format!("{} files (not uploaded: dry run)", scan.files.len()),
+        );
         return Ok(None);
     }
-    let r = c.post(&format!("/v1/services/{id}/asset-uploads"), &crate::assets::upload_body(&scan, a))?;
+    let r = c.post(
+        &format!("/v1/services/{id}/asset-uploads"),
+        &crate::assets::upload_body(&scan, a),
+    )?;
     let upload_id = str_of(&r, "upload_id").to_string();
     let missing: Vec<String> = r
         .get("missing")
@@ -167,8 +188,12 @@ fn upload_assets(app: &App, c: &Client, id: &str, e: &Effective, dry: bool) -> R
                     .map_err(|er| CliError::usage(format!("{}: {er}", f.abs.display())))
                     .and_then(|bytes| {
                         let path = format!("/v1/services/{id}/asset-uploads/{upload_id}/blobs/{}", f.sha256);
-                        c.send(c.req(Method::PUT, &path).header(CONTENT_TYPE, "application/octet-stream").body(bytes))
-                            .map(drop)
+                        c.send(
+                            c.req(Method::PUT, &path)
+                                .header(CONTENT_TYPE, "application/octet-stream")
+                                .body(bytes),
+                        )
+                        .map(drop)
                     });
                 if let Err(er) = res {
                     *err.lock().unwrap() = Some(er);
@@ -180,7 +205,16 @@ fn upload_assets(app: &App, c: &Client, id: &str, e: &Effective, dry: bool) -> R
     if let Some(er) = err.into_inner().unwrap() {
         return Err(er);
     }
-    step(app, "Assets", &format!("{} files, {} uploaded, {} reused", scan.files.len(), todo.len(), scan.files.len() - todo.len()));
+    step(
+        app,
+        "Assets",
+        &format!(
+            "{} files, {} uploaded, {} reused",
+            scan.files.len(),
+            todo.len(),
+            scan.files.len() - todo.len()
+        ),
+    );
     Ok(Some((upload_id, todo.len(), scan.files.len() - todo.len())))
 }
 
@@ -224,10 +258,27 @@ fn print_changes(changes: &[Value]) {
 
 pub fn print_domains(domains: &[Value]) {
     for d in domains {
-        let tls = d.get("tls").map(|t| str_of(t, "status").to_string()).unwrap_or_else(|| "-".into());
-        fmt::emitln(&format!("Domain:   {} (status: {}, tls: {tls})", str_of(d, "host"), str_of(d, "status")));
-        for r in d.get("dns_records").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default() {
-            fmt::emitln(&format!("  {} {} {}", str_of(r, "name"), str_of(r, "type"), str_of(r, "value")));
+        let tls = d
+            .get("tls")
+            .map(|t| str_of(t, "status").to_string())
+            .unwrap_or_else(|| "-".into());
+        fmt::emitln(&format!(
+            "Domain:   {} (status: {}, tls: {tls})",
+            str_of(d, "host"),
+            str_of(d, "status")
+        ));
+        for r in d
+            .get("dns_records")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            fmt::emitln(&format!(
+                "  {} {} {}",
+                str_of(r, "name"),
+                str_of(r, "type"),
+                str_of(r, "value")
+            ));
         }
     }
 }
@@ -236,7 +287,10 @@ pub fn pipeline(app: &App, c: &Client, e: &Effective, o: &Opts) -> Result<()> {
     step(app, "Config", &format!("{} (service {})", e.file.display(), e.slug));
     let manifest = e.apply_manifest(o.domains);
     let Some(id) = ensure_service(app, c, e, o)? else {
-        fmt::note(&format!("Service {} does not exist yet; --create would create it.", e.slug));
+        fmt::note(&format!(
+            "Service {} does not exist yet; --create would create it.",
+            e.slug
+        ));
         return Ok(());
     };
     if o.build {
@@ -251,7 +305,11 @@ pub fn pipeline(app: &App, c: &Client, e: &Effective, o: &Opts) -> Result<()> {
             .json(&json!({"manifest": manifest, "prune": true})),
     );
     let dry = dry.map_err(|er| secret_hint(er, e))?.body;
-    let changes = dry.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+    let changes = dry
+        .get("changes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if !app.json {
         print_changes(&changes);
     }
@@ -294,12 +352,18 @@ pub fn pipeline(app: &App, c: &Client, e: &Effective, o: &Opts) -> Result<()> {
             let b = super::migrations::read_dir(&e.root.join(&m.dir))?;
             files.extend(b["files"].as_array().cloned().unwrap_or_default());
         }
-        c.post(&format!("/v1/services/{id}/versions/{n}/migrations"), &json!({"files": files}))?;
+        c.post(
+            &format!("/v1/services/{id}/versions/{n}/migrations"),
+            &json!({"files": files}),
+        )?;
     }
     if o.wait && str_of(&version, "build_state") != "ready" {
         let v = wait_for_build(c, &id, n, o.wait_timeout, o.wait_interval)?;
         if str_of(&v, "build_state") == "failed" {
-            return Err(CliError::failed(format!("version {n} failed to build: {}", v.get("failure").map(fmt::compact).unwrap_or_default())));
+            return Err(CliError::failed(format!(
+                "version {n} failed to build: {}",
+                v.get("failure").map(fmt::compact).unwrap_or_default()
+            )));
         }
     }
     let applied = c
@@ -311,11 +375,17 @@ pub fn pipeline(app: &App, c: &Client, e: &Effective, o: &Opts) -> Result<()> {
         .body;
 
     let url = format!("{}/s/{}/", app.settings.invoke, e.slug);
-    let domains = applied.get("domains").and_then(Value::as_array).cloned().unwrap_or_default();
+    let domains = applied
+        .get("domains")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
     if app.json {
         let (up, re) = assets.as_ref().map(|(_, u, r)| (*u, *r)).unwrap_or((0, 0));
-        fmt::print_json(&json!({"service": e.slug, "version": n, "assets": {"uploaded": up, "reused": re},
-            "apply": applied, "urls": [url], "domains": domains}));
+        fmt::print_json(
+            &json!({"service": e.slug, "version": n, "assets": {"uploaded": up, "reused": re},
+            "apply": applied, "urls": [url], "domains": domains}),
+        );
     } else {
         fmt::emitln(&format!("Live:     version {n}"));
         fmt::emitln(&format!("URL:      {url}"));

@@ -32,11 +32,11 @@ use crate::ops_durable::{
 use crate::ops_events::{
     op_rt_pubsub_publish, op_rt_pubsub_request, op_rt_stream_append, op_rt_stream_info, op_rt_stream_read,
 };
-use crate::ops_sqlite::{
-    op_rt_sqlite_exec, op_rt_sqlite_in_tx, op_rt_sqlite_open, op_rt_sqlite_prepare, op_rt_sqlite_run, op_rt_sqlite_tx,
-};
 use crate::ops_net::{
     op_rt_tcp_close, op_rt_tcp_connect, op_rt_tcp_read, op_rt_tcp_shutdown, op_rt_tcp_start_tls, op_rt_tcp_write,
+};
+use crate::ops_sqlite::{
+    op_rt_sqlite_exec, op_rt_sqlite_in_tx, op_rt_sqlite_open, op_rt_sqlite_prepare, op_rt_sqlite_run, op_rt_sqlite_tx,
 };
 use crate::ops_ws::{
     op_rt_task_commit, op_rt_ws_accept, op_rt_ws_attachment, op_rt_ws_auto_response, op_rt_ws_broadcast,

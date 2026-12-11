@@ -221,7 +221,12 @@ impl EgressPolicy {
 
     /// Set the TCP ports to `rules.tcp_ports` ∩ `plan_ports`.
     pub fn with_tcp_ports(mut self, rules: &EgressRules, plan_ports: &[u16]) -> Self {
-        self.tcp_ports = rules.tcp_ports.iter().copied().filter(|p| plan_ports.contains(p)).collect();
+        self.tcp_ports = rules
+            .tcp_ports
+            .iter()
+            .copied()
+            .filter(|p| plan_ports.contains(p))
+            .collect();
         self
     }
 
