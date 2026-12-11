@@ -85,9 +85,15 @@ impl RaftNode {
         }
         .validate()
         .map_err(internal)?;
-        let raft = Raft::new(cfg.node_id.clone(), Arc::new(raft_cfg), NetFactory { transport }, store, sm.clone())
-            .await
-            .map_err(internal)?;
+        let raft = Raft::new(
+            cfg.node_id.clone(),
+            Arc::new(raft_cfg),
+            NetFactory { transport },
+            store,
+            sm.clone(),
+        )
+        .await
+        .map_err(internal)?;
         let (leader_tx, _) = broadcast::channel(64);
         let node = Arc::new(Self {
             id: cfg.node_id,
@@ -135,7 +141,10 @@ impl RaftNode {
     pub async fn add_member(&self, node: NodeView, addr: &str) -> Result<(), ClusterError> {
         let id = node.id.clone();
         let role = node.role;
-        self.raft.add_learner(id.clone(), BasicNode::new(addr), true).await.map_err(write_err)?;
+        self.raft
+            .add_learner(id.clone(), BasicNode::new(addr), true)
+            .await
+            .map_err(write_err)?;
         self.propose(RaftCommand::AddNode { node }).await?;
         if role != NodeRole::Replica {
             self.raft
@@ -210,7 +219,13 @@ impl RaftNode {
                 encode(&wire)
             }
             RpcKind::Vote => encode(&self.raft.vote(decode(body)?).await.map_err(internal)?),
-            RpcKind::Transfer => encode(&self.raft.handle_transfer_leader(decode(body)?).await.map_err(internal)?),
+            RpcKind::Transfer => encode(
+                &self
+                    .raft
+                    .handle_transfer_leader(decode(body)?)
+                    .await
+                    .map_err(internal)?,
+            ),
             RpcKind::Snapshot => {
                 let SnapshotWire { vote, meta, data } = decode(body)?;
                 let resp = self
@@ -225,7 +240,11 @@ impl RaftNode {
 
     /// Planned leadership hand-off (leader only): the target campaigns once it has caught up.
     pub async fn transfer_leader(&self, target: &str) -> Result<(), ClusterError> {
-        self.raft.trigger().transfer_leader(target.to_string()).await.map_err(internal)
+        self.raft
+            .trigger()
+            .transfer_leader(target.to_string())
+            .await
+            .map_err(internal)
     }
 
     /// Allow or forbid this node to start elections (policy: `auto_failover`, witness-less pairs). Replicating
@@ -262,7 +281,10 @@ impl RaftNode {
             let Some(node) = this.upgrade() else { break };
             let m = rx.borrow_watched().clone();
             let leader = m.current_leader.clone();
-            if leader.as_deref() == Some(node.id.as_str()) && m.state.is_leader() && node.bumped_term.load(Ordering::Acquire) != m.current_term.saturating_add(1) {
+            if leader.as_deref() == Some(node.id.as_str())
+                && m.state.is_leader()
+                && node.bumped_term.load(Ordering::Acquire) != m.current_term.saturating_add(1)
+            {
                 if bump.as_ref().is_none_or(JoinHandle::is_finished) {
                     let w = this.clone();
                     let term = m.current_term;
@@ -275,7 +297,11 @@ impl RaftNode {
                     }));
                 }
             }
-            let cur = LeaderChange { leader_id: leader, epoch: node.sm.epoch(), term: m.current_term };
+            let cur = LeaderChange {
+                leader_id: leader,
+                epoch: node.sm.epoch(),
+                term: m.current_term,
+            };
             if last.as_ref() != Some(&cur) {
                 last = Some(cur.clone());
                 let _ = node.leader_tx.send(cur);

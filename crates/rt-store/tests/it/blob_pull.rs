@@ -29,7 +29,11 @@ async fn pull_verifies_digest_and_stores_the_bytes() {
     .expect("verified pull succeeds");
 
     assert_eq!(std::fs::read(&path).expect("stored blob readable"), PAYLOAD);
-    assert_eq!(all_files(dir.path()).len(), 1, "exactly one blob file, no temp leftovers");
+    assert_eq!(
+        all_files(dir.path()).len(),
+        1,
+        "exactly one blob file, no temp leftovers"
+    );
 }
 
 #[tokio::test]
@@ -44,7 +48,10 @@ async fn sha_mismatch_is_rejected_and_no_file_is_left() {
     .expect_err("digest mismatch must fail");
 
     assert!(matches!(err, BlobPullError::ShaMismatch { .. }), "got {err:?}");
-    assert!(all_files(dir.path()).is_empty(), "rejected blob must leave no file behind");
+    assert!(
+        all_files(dir.path()).is_empty(),
+        "rejected blob must leave no file behind"
+    );
 }
 
 #[tokio::test]
@@ -53,9 +60,11 @@ async fn size_over_cap_is_rejected_and_no_file_is_left() {
     let big = vec![7u8; 100];
     let sha = sha_hex(&big);
 
-    let err = pull_blob(dir.path(), &sha, 50, || async { Ok::<_, String>(Bytes::from(big.clone())) })
-        .await
-        .expect_err("oversized blob must fail");
+    let err = pull_blob(dir.path(), &sha, 50, || async {
+        Ok::<_, String>(Bytes::from(big.clone()))
+    })
+    .await
+    .expect_err("oversized blob must fail");
 
     assert!(matches!(err, BlobPullError::TooLarge { .. }), "got {err:?}");
     assert!(all_files(dir.path()).is_empty());
@@ -67,9 +76,11 @@ async fn size_exactly_at_cap_is_accepted() {
     let data = vec![3u8; 50];
     let sha = sha_hex(&data);
 
-    pull_blob(dir.path(), &sha, 50, || async { Ok::<_, String>(Bytes::from(data.clone())) })
-        .await
-        .expect("a blob equal to the cap is within the limit");
+    pull_blob(dir.path(), &sha, 50, || async {
+        Ok::<_, String>(Bytes::from(data.clone()))
+    })
+    .await
+    .expect("a blob equal to the cap is within the limit");
 }
 
 #[tokio::test]
@@ -101,9 +112,11 @@ async fn fetch_failure_mid_transfer_leaves_no_partial_file() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sha = sha_hex(PAYLOAD);
 
-    let err = pull_blob(dir.path(), &sha, 1024, || async { Err::<Bytes, _>("connection reset".to_string()) })
-        .await
-        .expect_err("transport failure must fail the pull");
+    let err = pull_blob(dir.path(), &sha, 1024, || async {
+        Err::<Bytes, _>("connection reset".to_string())
+    })
+    .await
+    .expect_err("transport failure must fail the pull");
 
     assert!(matches!(err, BlobPullError::Fetch(_)), "got {err:?}");
     assert!(all_files(dir.path()).is_empty(), "no partial blob may be visible");

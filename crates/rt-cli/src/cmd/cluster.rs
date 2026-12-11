@@ -29,7 +29,11 @@ pub fn check_address(flag: &str, addr: &str) -> Result<String> {
             None => return Err(bad("unterminated `[`")),
         }
     } else if a.matches(':').count() == 1 {
-        a.split_once(':').map(|(h, p)| (h, p)).filter(|(h, _)| !h.is_empty()).map(|(_, p)| p).or(Some(""))
+        a.split_once(':')
+            .map(|(h, p)| (h, p))
+            .filter(|(h, _)| !h.is_empty())
+            .map(|(_, p)| p)
+            .or(Some(""))
     } else {
         None
     };
@@ -215,10 +219,29 @@ mod tests {
 
     #[test]
     fn addresses() {
-        for ok in ["1.2.3.4", "1.2.3.4:7946", "[::1]:7946", "[::1]", "node.example.com", "node.example.com:7000"] {
+        for ok in [
+            "1.2.3.4",
+            "1.2.3.4:7946",
+            "[::1]:7946",
+            "[::1]",
+            "node.example.com",
+            "node.example.com:7000",
+        ] {
             assert_eq!(check_address("--advertise", ok).unwrap(), ok);
         }
-        for bad in ["", "http://a.b", "a.b/x", "u@a.b", "a.b:0", "a.b:99999", "a.b:x", "[::1", "[::1]x", ":80", "a b"] {
+        for bad in [
+            "",
+            "http://a.b",
+            "a.b/x",
+            "u@a.b",
+            "a.b:0",
+            "a.b:99999",
+            "a.b:x",
+            "[::1",
+            "[::1]x",
+            ":80",
+            "a b",
+        ] {
             assert!(check_address("--advertise", bad).is_err(), "{bad}");
         }
     }

@@ -11,11 +11,11 @@ use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
 use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::Request;
 use axum::http::{Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use axum::extract::DefaultBodyLimit;
 use axum::{Json, Router};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -216,7 +216,10 @@ pub struct ApiError {
 
 impl From<ClusterError> for ApiError {
     fn from(error: ClusterError) -> Self {
-        Self { error, leader_addr: None }
+        Self {
+            error,
+            leader_addr: None,
+        }
     }
 }
 
@@ -315,7 +318,10 @@ impl PeerClient {
             .with_safe_default_protocol_versions()
             .map_err(internal)?
             .dangerous()
-            .with_custom_certificate_verifier(Arc::new(PinnedVerifier { pin: pin.to_string(), provider: p })))
+            .with_custom_certificate_verifier(Arc::new(PinnedVerifier {
+                pin: pin.to_string(),
+                provider: p,
+            })))
     }
 
     /// Server-auth only (join: the joiner has no certificate yet).
@@ -350,7 +356,10 @@ impl PeerClient {
         let status = resp.status();
         match resp.json::<WireError>().await {
             Ok(w) => Err(w.into_error()),
-            Err(_) => Err({ tracing::debug!(%status, "peer answered without an error body"); ClusterError::Internal("peer answered with an error".to_string()) }),
+            Err(_) => Err({
+                tracing::debug!(%status, "peer answered without an error body");
+                ClusterError::Internal("peer answered with an error".to_string())
+            }),
         }
     }
 
@@ -369,7 +378,10 @@ impl PeerClient {
             .timeout(timeout)
             .body(body);
         let resp = self.send(req, addr).await?;
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| unreachable(addr, &e))
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| unreachable(addr, &e))
     }
 
     /// POST a JSON body; decode the JSON response. A `NotLeader` answer is returned as `NotLeader`.
@@ -381,7 +393,10 @@ impl PeerClient {
     ) -> Result<Resp, ClusterError> {
         let bytes = serde_json::to_vec(body).map_err(internal)?;
         let out = self.post_bytes(addr, path, bytes, Duration::from_secs(15)).await?;
-        serde_json::from_slice(&out).map_err(|e| { tracing::debug!(error = %e, "bad peer response"); ClusterError::Internal("bad peer response".to_string()) })
+        serde_json::from_slice(&out).map_err(|e| {
+            tracing::debug!(error = %e, "bad peer response");
+            ClusterError::Internal("bad peer response".to_string())
+        })
     }
 
     /// POST that also reports where a non-leader pointed us (`WireError.leader_addr`), for join redirects.
@@ -416,17 +431,33 @@ impl PeerClient {
                 let leader_addr = w.leader_addr.clone();
                 Err((w.into_error(), leader_addr))
             }
-            Err(_) => Err(({ tracing::debug!(%status, "peer answered without an error body"); ClusterError::Internal("peer answered with an error".to_string()) }, None)),
+            Err(_) => Err((
+                {
+                    tracing::debug!(%status, "peer answered without an error body");
+                    ClusterError::Internal("peer answered with an error".to_string())
+                },
+                None,
+            )),
         }
     }
 
     /// GET a body (blobs); refuses anything above 1 GiB.
     pub async fn get_bytes(&self, addr: &str, path: &str) -> Result<Vec<u8>, ClusterError> {
-        let resp = self.send(self.http.get(Self::url(addr, path)).timeout(Duration::from_secs(300)), addr).await?;
+        let resp = self
+            .send(
+                self.http.get(Self::url(addr, path)).timeout(Duration::from_secs(300)),
+                addr,
+            )
+            .await?;
         if resp.content_length().is_some_and(|n| n > MAX_GET_BYTES) {
-            return Err(ClusterError::Invalid(format!("response larger than {MAX_GET_BYTES} bytes")));
+            return Err(ClusterError::Invalid(format!(
+                "response larger than {MAX_GET_BYTES} bytes"
+            )));
         }
-        resp.bytes().await.map(|b| b.to_vec()).map_err(|e| unreachable(addr, &e))
+        resp.bytes()
+            .await
+            .map(|b| b.to_vec())
+            .map_err(|e| unreachable(addr, &e))
     }
 }
 
@@ -443,7 +474,11 @@ impl HttpTransport {
 
 impl RaftTransport for HttpTransport {
     fn call<'a>(&'a self, _node_id: &'a str, addr: &'a str, kind: RpcKind, body: Vec<u8>) -> TransportFuture<'a> {
-        let timeout = if kind == RpcKind::Snapshot { Duration::from_secs(120) } else { Duration::from_secs(5) };
+        let timeout = if kind == RpcKind::Snapshot {
+            Duration::from_secs(120)
+        } else {
+            Duration::from_secs(5)
+        };
         Box::pin(async move { self.client.post_bytes(addr, kind.path(), body, timeout).await })
     }
 }
@@ -521,7 +556,9 @@ async fn accept_loop(listener: TcpListener, tls: Arc<TlsSlot>, app: Router) {
             }
         };
         let Some(cfg) = tls.load_full() else { continue };
-        let Ok(permit) = permits.clone().try_acquire_owned() else { continue };
+        let Ok(permit) = permits.clone().try_acquire_owned() else {
+            continue;
+        };
         let app = app.clone();
         tokio::spawn(async move {
             let _permit = permit;

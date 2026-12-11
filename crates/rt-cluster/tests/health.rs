@@ -21,7 +21,10 @@ fn detector() -> FailureDetector {
 }
 
 fn load(cpu: f64, mem: f64) -> Load {
-    Load { cpu_pct: cpu, mem_pct: mem }
+    Load {
+        cpu_pct: cpu,
+        mem_pct: mem,
+    }
 }
 
 fn node(id: &str, role: NodeRole, state: NodeState, priority: u8, lag: Option<f64>) -> NodeView {
@@ -176,7 +179,10 @@ fn preferred_leader_picks_highest_priority_up_voter() {
         node("high", NodeRole::Voter, NodeState::Up, 90, Some(0.2)),
         node("mid", NodeRole::Voter, NodeState::Up, 50, Some(0.1)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("high"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("high")
+    );
 }
 
 #[test]
@@ -186,7 +192,10 @@ fn preferred_leader_ties_break_on_lowest_id() {
         node("alpha", NodeRole::Voter, NodeState::Up, 70, Some(0.0)),
         node("mike", NodeRole::Voter, NodeState::Up, 70, Some(0.0)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("alpha"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("alpha")
+    );
 }
 
 #[test]
@@ -196,7 +205,10 @@ fn preferred_leader_never_selects_witness_or_replica() {
         node("replica", NodeRole::Replica, NodeState::Up, 100, Some(0.0)),
         node("voter", NodeRole::Voter, NodeState::Up, 1, Some(0.0)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("voter"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("voter")
+    );
 }
 
 #[test]
@@ -214,13 +226,19 @@ fn preferred_leader_excludes_voter_lagging_more_than_one_second() {
         node("lagging", NodeRole::Voter, NodeState::Up, 100, Some(1.0001)),
         node("caught-up", NodeRole::Voter, NodeState::Up, 10, Some(0.5)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("caught-up"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("caught-up")
+    );
 }
 
 #[test]
 fn preferred_leader_accepts_lag_of_exactly_one_second() {
     let nodes = vec![node("edge", NodeRole::Voter, NodeState::Up, 40, Some(1.0))];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("edge"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("edge")
+    );
 }
 
 #[test]
@@ -229,7 +247,10 @@ fn preferred_leader_excludes_voter_with_unknown_lag() {
         node("unknown-lag", NodeRole::Voter, NodeState::Up, 100, None),
         node("known", NodeRole::Voter, NodeState::Up, 5, Some(0.0)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("known"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("known")
+    );
 }
 
 #[test]
@@ -238,7 +259,10 @@ fn preferred_leader_excludes_voter_with_nan_lag() {
         node("nan-lag", NodeRole::Voter, NodeState::Up, 100, Some(f64::NAN)),
         node("known", NodeRole::Voter, NodeState::Up, 5, Some(0.0)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("known"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("known")
+    );
 }
 
 #[test]
@@ -251,7 +275,10 @@ fn preferred_leader_excludes_nodes_that_are_not_up() {
         node("left", NodeRole::Voter, NodeState::Left, 100, Some(0.0)),
         node("up", NodeRole::Voter, NodeState::Up, 1, Some(0.0)),
     ];
-    assert_eq!(preferred_leader(&nodes, &ClusterSettings::default()).as_deref(), Some("up"));
+    assert_eq!(
+        preferred_leader(&nodes, &ClusterSettings::default()).as_deref(),
+        Some("up")
+    );
 }
 
 #[test]

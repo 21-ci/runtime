@@ -302,7 +302,10 @@ pub(crate) fn problems(cfg: &Config) -> Vec<String> {
         p.push(format!("cluster.peer_listen: {why}"));
     }
     if !rt_types::cluster::valid_priority(cfg.cluster.priority) {
-        p.push(format!("cluster.priority must be <= 100 (got {})", cfg.cluster.priority));
+        p.push(format!(
+            "cluster.priority must be <= 100 (got {})",
+            cfg.cluster.priority
+        ));
     }
     if !rt_types::cluster::valid_timing(cfg.cluster.heartbeat_ms, cfg.cluster.election_timeout_ms) {
         p.push(format!(

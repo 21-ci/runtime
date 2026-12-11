@@ -67,6 +67,7 @@ pub use hosts::{run_host_claims, sweep_host_claims, HickoryTxtResolver, HostSwee
 pub use invoke::{invoke_router, outcome_response, plain_error};
 pub use serve::{bind_tcp_listener, serve_tcp, serve_tcp_with, serve_unix, ConnHold, ListenAddr, ServeLimits};
 pub use state::{
-    ApiState, ArchiveFetchError, ClusterApiError, ClusterControl, SingleNodeCluster, ArchiveFetchFailure, ArchiveFetcher, ArchiveRequest, ControlEvent, FetchedArchive,
-    IdemStore, IngressBuckets, IngressCache, NodeConfigUpdate, NodeInfo, SseLimiter,
+    ApiState, ArchiveFetchError, ArchiveFetchFailure, ArchiveFetcher, ArchiveRequest, ClusterApiError, ClusterControl,
+    ControlEvent, FetchedArchive, IdemStore, IngressBuckets, IngressCache, NodeConfigUpdate, NodeInfo,
+    SingleNodeCluster, SseLimiter,
 };

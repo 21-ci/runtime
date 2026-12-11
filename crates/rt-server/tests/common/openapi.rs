@@ -171,6 +171,7 @@ pub const ERROR_CODES: &[(&str, u16)] = &[
     ("heavy_job_busy", 429),
     ("insufficient_storage", 507),
     ("control_disabled", 503),
+    ("cluster_not_enabled", 409),
 ];
 
 pub fn documented_status_for(code: &str) -> Option<u16> {

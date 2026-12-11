@@ -29,13 +29,31 @@ pub use store::{LogStore, SmHandle};
 /// Command replicated through the raft log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RaftCommand {
-    AddNode { node: NodeView },
-    RemoveNode { node_id: String },
-    PatchNode { node_id: String, patch: NodePatch },
-    PutSettings { patch: ClusterSettingsPatch },
-    AddJoinToken { hash: [u8; 32], role: NodeRole, expires_at: i64 },
-    BurnJoinToken { hash: [u8; 32], now_secs: i64 },
-    BumpEpoch { leader: String },
+    AddNode {
+        node: NodeView,
+    },
+    RemoveNode {
+        node_id: String,
+    },
+    PatchNode {
+        node_id: String,
+        patch: NodePatch,
+    },
+    PutSettings {
+        patch: ClusterSettingsPatch,
+    },
+    AddJoinToken {
+        hash: [u8; 32],
+        role: NodeRole,
+        expires_at: i64,
+    },
+    BurnJoinToken {
+        hash: [u8; 32],
+        now_secs: i64,
+    },
+    BumpEpoch {
+        leader: String,
+    },
 }
 
 impl fmt::Display for RaftCommand {

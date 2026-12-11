@@ -2,9 +2,7 @@
 
 use rt_cluster::ClusterNode;
 use rt_config::ClusterConfig;
-use rt_types::cluster::{
-    ClusterSettingsPatch, CreateClusterRequest, JoinClusterRequest, JoinTokenRequest, NodeRole,
-};
+use rt_types::cluster::{ClusterSettingsPatch, CreateClusterRequest, JoinClusterRequest, JoinTokenRequest, NodeRole};
 use std::time::{Duration, Instant};
 
 /// A free loopback port: raft membership records the advertised address, so it must be the real one.
@@ -49,7 +47,10 @@ async fn leader(dir: &std::path::Path) -> (ClusterNode, std::net::SocketAddr) {
 
 async fn join_voter(leader: &ClusterNode, peer: std::net::SocketAddr, dir: &std::path::Path) -> ClusterNode {
     let token = leader
-        .issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: Some(900) })
+        .issue_token(JoinTokenRequest {
+            role: NodeRole::Voter,
+            ttl_secs: Some(900),
+        })
         .await
         .expect("token")
         .token;
@@ -76,14 +77,20 @@ async fn auto_failover_setting_gates_elections() {
     let (node, _) = leader(dir.path()).await;
     wait_until(|| node.elections_enabled(), "elections enabled by default").await;
 
-    node.put_settings(ClusterSettingsPatch { auto_failover: Some(false), ..Default::default() })
-        .await
-        .expect("disable failover");
+    node.put_settings(ClusterSettingsPatch {
+        auto_failover: Some(false),
+        ..Default::default()
+    })
+    .await
+    .expect("disable failover");
     wait_until(|| !node.elections_enabled(), "elections disabled").await;
 
-    node.put_settings(ClusterSettingsPatch { auto_failover: Some(true), ..Default::default() })
-        .await
-        .expect("enable failover");
+    node.put_settings(ClusterSettingsPatch {
+        auto_failover: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable failover");
     wait_until(|| node.elections_enabled(), "elections re-enabled").await;
 }
 
@@ -93,8 +100,16 @@ async fn two_voters_without_witness_disable_elections_on_both() {
     let (l, peer) = leader(ld.path()).await;
     wait_until(|| l.elections_enabled(), "leader elections on while alone").await;
     let j = join_voter(&l, peer, jd.path()).await;
-    wait_until(|| l.view().warning.is_some() && j.view().warning.is_some(), "warning replicated").await;
-    wait_until(|| !l.elections_enabled() && !j.elections_enabled(), "elections disabled on the pair").await;
+    wait_until(
+        || l.view().warning.is_some() && j.view().warning.is_some(),
+        "warning replicated",
+    )
+    .await;
+    wait_until(
+        || !l.elections_enabled() && !j.elections_enabled(),
+        "elections disabled on the pair",
+    )
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -108,9 +123,12 @@ async fn auto_failback_moves_leadership_to_the_preferred_node() {
     tokio::time::sleep(Duration::from_secs(3)).await;
     assert!(l.is_leader(), "no automatic failback unless enabled");
 
-    l.put_settings(ClusterSettingsPatch { auto_failback: Some(true), ..Default::default() })
-        .await
-        .expect("enable failback");
+    l.put_settings(ClusterSettingsPatch {
+        auto_failback: Some(true),
+        ..Default::default()
+    })
+    .await
+    .expect("enable failback");
     wait_until(|| j.is_leader(), "leadership to the higher-priority node").await;
     assert_eq!(j.view().leader_id.as_deref(), Some(jid.as_str()));
 }

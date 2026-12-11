@@ -18,17 +18,16 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwapOption;
 use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, State};
-use axum::Extension;
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
+use axum::Extension;
 use axum::{Json, Router};
 use rt_config::ClusterConfig;
 use rt_types::cluster::{
     valid_priority, valid_timing, ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsPatch, ClusterView,
-    CreateClusterRequest, Epoch, HeartbeatView, JoinClusterRequest, JoinTokenBody, JoinTokenRequest,
-    JoinTokenResponse, NodePatch, NodeRole, NodeState, NodeView, PromoteRequest, TransferRequest,
-    CLUSTER_PROTOCOL_VERSION, PRIORITY_MAX,
+    CreateClusterRequest, Epoch, HeartbeatView, JoinClusterRequest, JoinTokenBody, JoinTokenRequest, JoinTokenResponse,
+    NodePatch, NodeRole, NodeState, NodeView, PromoteRequest, TransferRequest, CLUSTER_PROTOCOL_VERSION, PRIORITY_MAX,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
@@ -39,8 +38,8 @@ pub use crate::raft::LeaderChange;
 use crate::health::{preferred_leader, FailureDetector, Load};
 use crate::identity::{write_private, ClusterCa, NodeIdentity, NodeKeys};
 use crate::peer::{
-    self, ApiError, HttpTransport, PeerAddr, PeerClient, PeerSan, PeerServer, TlsSlot, HEARTBEAT_PATH, JOIN_PATH, LEAVE_PATH,
-    RAFT_APPEND_PATH, RAFT_SNAPSHOT_PATH, RAFT_TRANSFER_PATH, RAFT_VOTE_PATH,
+    self, ApiError, HttpTransport, PeerAddr, PeerClient, PeerSan, PeerServer, TlsSlot, HEARTBEAT_PATH, JOIN_PATH,
+    LEAVE_PATH, RAFT_APPEND_PATH, RAFT_SNAPSHOT_PATH, RAFT_TRANSFER_PATH, RAFT_VOTE_PATH,
 };
 use crate::raft::{RaftCommand, RaftNode, RaftNodeConfig, RpcKind};
 use crate::token;
@@ -95,7 +94,9 @@ fn bound_hash(secret: &str, role: NodeRole) -> [u8; 32] {
 
 fn clean_opt(s: Option<String>) -> Result<Option<String>, ClusterError> {
     match s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
-        Some(v) if v.len() > MAX_FIELD_LEN => Err(ClusterError::Invalid(format!("value longer than {MAX_FIELD_LEN} bytes"))),
+        Some(v) if v.len() > MAX_FIELD_LEN => Err(ClusterError::Invalid(format!(
+            "value longer than {MAX_FIELD_LEN} bytes"
+        ))),
         other => Ok(other),
     }
 }
@@ -249,7 +250,9 @@ struct Member {
 impl Member {
     /// The raft leader, or (until this node has replicated that far) the leader that admitted it.
     fn known_leader(&self) -> Option<String> {
-        self.raft.leader_id().or_else(|| lock(&self.learned).keys().next().cloned())
+        self.raft
+            .leader_id()
+            .or_else(|| lock(&self.learned).keys().next().cloned())
     }
 
     fn leader_addr(&self) -> Option<String> {
@@ -260,14 +263,20 @@ impl Member {
         if let Some(a) = lock(&self.learned).get(&lid) {
             return Some(a.clone());
         }
-        self.raft.nodes().into_iter().find(|n| n.id == lid).map(|n| n.advertise_addr)
+        self.raft
+            .nodes()
+            .into_iter()
+            .find(|n| n.id == lid)
+            .map(|n| n.advertise_addr)
     }
 
     fn require_leader(&self) -> Result<(), ClusterError> {
         if self.raft.is_leader() {
             Ok(())
         } else {
-            Err(ClusterError::NotLeader { leader: self.known_leader() })
+            Err(ClusterError::NotLeader {
+                leader: self.known_leader(),
+            })
         }
     }
 
@@ -308,7 +317,8 @@ impl Member {
     /// (or two voters have no witness to break ties), and a leader hands over to the preferred node when
     /// `auto_failback` is on.
     async fn apply_policy(&self, settings: &ClusterSettings) {
-        let allowed = self.meta.role != NodeRole::Witness && settings.auto_failover && self.raft.view().warning.is_none();
+        let allowed =
+            self.meta.role != NodeRole::Witness && settings.auto_failover && self.raft.view().warning.is_none();
         {
             let mut st = lock(&self.elect_state);
             if *st != Some(allowed) {
@@ -322,7 +332,9 @@ impl Member {
         if lock(&self.last_failback).is_some_and(|t| t.elapsed() < FAILBACK_COOLDOWN) {
             return;
         }
-        let Some(pref) = preferred_leader(&self.overlay(), settings) else { return };
+        let Some(pref) = preferred_leader(&self.overlay(), settings) else {
+            return;
+        };
         if pref == self.node_id {
             return;
         }
@@ -395,7 +407,11 @@ impl Member {
                     _ => continue,
                 };
                 if prev.is_some_and(|p| p != n.state) {
-                    inner.push_event(kind, Some(n.id.clone()), serde_json::json!({ "from": prev.map(|p| format!("{p:?}")) }));
+                    inner.push_event(
+                        kind,
+                        Some(n.id.clone()),
+                        serde_json::json!({ "from": prev.map(|p| format!("{p:?}")) }),
+                    );
                 }
             }
         } else {
@@ -409,7 +425,9 @@ impl Member {
 async fn monitor(inner: Weak<Inner>, member: Weak<Member>) {
     loop {
         let hb = {
-            let (Some(m), Some(i)) = (member.upgrade(), inner.upgrade()) else { return };
+            let (Some(m), Some(i)) = (member.upgrade(), inner.upgrade()) else {
+                return;
+            };
             m.tick(&i).await
         };
         tokio::time::sleep(Duration::from_millis(u64::from(hb.max(100)))).await;
@@ -497,7 +515,12 @@ impl Inner {
 
     fn push_event(&self, kind: &str, node_id: Option<String>, detail: serde_json::Value) {
         let mut q = lock(&self.events);
-        q.push_back(ClusterEvent { at_ms: now_ms(), kind: kind.to_string(), node_id, detail });
+        q.push_back(ClusterEvent {
+            at_ms: now_ms(),
+            kind: kind.to_string(),
+            node_id,
+            detail,
+        });
         while q.len() > EVENT_CAP {
             q.pop_front();
         }
@@ -537,7 +560,9 @@ impl Inner {
     }
 
     fn view(&self) -> ClusterView {
-        let Some(m) = self.member.load_full() else { return self.single_view() };
+        let Some(m) = self.member.load_full() else {
+            return self.single_view();
+        };
         let mut v = m.raft.view();
         v.mode = ClusterMode::Cluster;
         v.cluster_id = Some(m.meta.cluster_id.clone());
@@ -573,7 +598,10 @@ impl Inner {
             ca_pem: mat.ca_pem,
             raft,
             client,
-            detector: Mutex::new(FailureDetector::new(self.cfg.heartbeat_ms, self.cfg.election_timeout_ms)),
+            detector: Mutex::new(FailureDetector::new(
+                self.cfg.heartbeat_ms,
+                self.cfg.election_timeout_ms,
+            )),
             det_params: Mutex::new((self.cfg.heartbeat_ms, self.cfg.election_timeout_ms)),
             learned: Mutex::new(HashMap::new()),
             last_promote: Mutex::new(None),
@@ -589,7 +617,10 @@ impl Inner {
         let weak_member = Arc::downgrade(&member);
         {
             let mut t = lock(&member.tasks);
-            t.push(tokio::spawn(forward_leader_events(weak_inner.clone(), weak_member.clone())));
+            t.push(tokio::spawn(forward_leader_events(
+                weak_inner.clone(),
+                weak_member.clone(),
+            )));
             t.push(tokio::spawn(monitor(weak_inner, weak_member)));
         }
         self.tls.store(Some(tls_cfg));
@@ -614,7 +645,11 @@ impl Inner {
                     continue;
                 }
                 let p = e.path();
-                let r = if p.is_dir() { std::fs::remove_dir_all(&p) } else { std::fs::remove_file(&p) };
+                let r = if p.is_dir() {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
                 if let Err(err) = r {
                     tracing::warn!(error = %err, path = %p.display(), "could not remove cluster file");
                 }
@@ -649,10 +684,12 @@ impl Inner {
     }
 
     fn listen_addr(&self) -> Result<SocketAddr, ClusterError> {
-        self.cfg
-            .peer_listen
-            .parse()
-            .map_err(|_| ClusterError::Invalid(format!("cluster.peer_listen {:?} is not host:port", self.cfg.peer_listen)))
+        self.cfg.peer_listen.parse().map_err(|_| {
+            ClusterError::Invalid(format!(
+                "cluster.peer_listen {:?} is not host:port",
+                self.cfg.peer_listen
+            ))
+        })
     }
 
     fn node_view(&self, id: &str, req: &NewMember) -> NodeView {
@@ -739,7 +776,11 @@ impl ClusterNode {
     /// Whether this node may currently start elections (false for witnesses, with `auto_failover` off, or
     /// for two voters without a witness; also false until the first policy round after start).
     pub fn elections_enabled(&self) -> bool {
-        self.inner.member.load().as_ref().is_some_and(|m| *lock(&m.elect_state) == Some(true))
+        self.inner
+            .member
+            .load()
+            .as_ref()
+            .is_some_and(|m| *lock(&m.elect_state) == Some(true))
     }
 
     pub fn leader_addr(&self) -> Option<String> {
@@ -785,7 +826,12 @@ impl ClusterNode {
     }
 
     pub async fn events(&self, limit: usize) -> Result<Vec<ClusterEvent>, ClusterError> {
-        Ok(lock(&self.inner.events).iter().rev().take(limit.min(EVENT_CAP)).cloned().collect())
+        Ok(lock(&self.inner.events)
+            .iter()
+            .rev()
+            .take(limit.min(EVENT_CAP))
+            .cloned()
+            .collect())
     }
 
     pub async fn ca_cert_pem(&self) -> Result<String, ClusterError> {
@@ -928,7 +974,9 @@ impl ClusterNode {
             return Err(ClusterError::CaMismatch);
         }
         if (body.role == NodeRole::Voter) != resp.ca_key_pem.is_some() {
-            return Err(ClusterError::Internal("leader answered with an unexpected CA key policy".to_string()));
+            return Err(ClusterError::Internal(
+                "leader answered with an unexpected CA key policy".to_string(),
+            ));
         }
         let mat = Material {
             meta: Meta {
@@ -964,12 +1012,25 @@ impl ClusterNode {
         let _g = inner.op.lock().await;
         let m = inner.member()?;
         if m.raft.is_leader() {
-            if m.raft.nodes().iter().any(|n| n.id != m.node_id && n.state != NodeState::Left) {
+            if m.raft
+                .nodes()
+                .iter()
+                .any(|n| n.id != m.node_id && n.state != NodeState::Left)
+            {
                 return Err(ClusterError::Invalid("transfer leadership before leaving".to_string()));
             }
         } else {
             let addr = m.leader_addr().ok_or(ClusterError::NoQuorum)?;
-            let _: Empty = m.client.post_json(&addr, LEAVE_PATH, &NodeIdReq { node_id: m.node_id.clone() }).await?;
+            let _: Empty = m
+                .client
+                .post_json(
+                    &addr,
+                    LEAVE_PATH,
+                    &NodeIdReq {
+                        node_id: m.node_id.clone(),
+                    },
+                )
+                .await?;
         }
         drop(m);
         inner.teardown().await;
@@ -988,7 +1049,11 @@ impl ClusterNode {
         let expires_at = now_ms() / 1000 + i64::from(ttl);
         let secret = token::new_secret();
         m.raft
-            .propose(RaftCommand::AddJoinToken { hash: bound_hash(&secret, req.role), role: req.role, expires_at })
+            .propose(RaftCommand::AddJoinToken {
+                hash: bound_hash(&secret, req.role),
+                role: req.role,
+                expires_at,
+            })
             .await?;
 
         let mut seeds: Vec<String> = vec![lock(&m.own_addr).clone()];
@@ -1014,7 +1079,10 @@ impl ClusterNode {
             role: req.role,
             expires_at,
         };
-        Ok(JoinTokenResponse { token: token::encode(&body), expires_at })
+        Ok(JoinTokenResponse {
+            token: token::encode(&body),
+            expires_at,
+        })
     }
 
     pub async fn patch_node(&self, id: &str, patch: NodePatch) -> Result<NodeView, ClusterError> {
@@ -1029,22 +1097,36 @@ impl ClusterNode {
         if !m.raft.nodes().iter().any(|n| n.id == id) {
             return Err(ClusterError::UnknownNode(id.to_string()));
         }
-        m.raft.propose(RaftCommand::PatchNode { node_id: id.to_string(), patch }).await?;
-        m.overlay().into_iter().find(|n| n.id == id).ok_or_else(|| ClusterError::UnknownNode(id.to_string()))
+        m.raft
+            .propose(RaftCommand::PatchNode {
+                node_id: id.to_string(),
+                patch,
+            })
+            .await?;
+        m.overlay()
+            .into_iter()
+            .find(|n| n.id == id)
+            .ok_or_else(|| ClusterError::UnknownNode(id.to_string()))
     }
 
     pub async fn remove_node(&self, id: &str) -> Result<(), ClusterError> {
         let m = self.inner.member()?;
         m.require_leader()?;
         if id == m.node_id {
-            return Err(ClusterError::Invalid("a node cannot remove itself; use leave".to_string()));
+            return Err(ClusterError::Invalid(
+                "a node cannot remove itself; use leave".to_string(),
+            ));
         }
         if !m.raft.nodes().iter().any(|n| n.id == id) {
             return Err(ClusterError::UnknownNode(id.to_string()));
         }
         m.raft.remove_member(id).await?;
         lock(&m.detector).forget(id);
-        self.inner.push_event("node.left", Some(id.to_string()), serde_json::json!({ "removed_by": m.node_id }));
+        self.inner.push_event(
+            "node.left",
+            Some(id.to_string()),
+            serde_json::json!({ "removed_by": m.node_id }),
+        );
         Ok(())
     }
 
@@ -1110,10 +1192,23 @@ impl ClusterNode {
                 .get(&target.id)
                 .cloned()
                 .unwrap_or_else(|| target.advertise_addr.clone());
-            let _: Empty = m.client.post_json(&addr, PROMOTE_PATH, &NodeIdReq { node_id: target.id.clone() }).await?;
+            let _: Empty = m
+                .client
+                .post_json(
+                    &addr,
+                    PROMOTE_PATH,
+                    &NodeIdReq {
+                        node_id: target.id.clone(),
+                    },
+                )
+                .await?;
         }
         wait_leader(&m, &target.id, Duration::from_secs(15)).await?;
-        self.inner.push_event("promote.forced", Some(target.id), serde_json::json!({ "by": m.node_id }));
+        self.inner.push_event(
+            "promote.forced",
+            Some(target.id),
+            serde_json::json!({ "by": m.node_id }),
+        );
         Ok(self.inner.view())
     }
 }
@@ -1122,7 +1217,9 @@ async fn wait_leader(m: &Member, id: &str, timeout: Duration) -> Result<(), Clus
     let deadline = Instant::now() + timeout;
     while m.raft.leader_id().as_deref() != Some(id) {
         if Instant::now() >= deadline {
-            return Err(ClusterError::Internal(format!("node {id} did not take leadership in time")));
+            return Err(ClusterError::Internal(format!(
+                "node {id} did not take leadership in time"
+            )));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -1211,7 +1308,11 @@ fn san_node_id(san: &PeerSan) -> Option<&str> {
 /// Peer accept gate: once this node knows the membership, only a current member's certificate may call any
 /// `/peer/v1/*` route other than `join` (a removed or departed node keeps a CA-signed certificate until expiry).
 /// A node whose raft state is still empty (freshly joined, not yet replicated) accepts every CA-signed peer.
-async fn member_gate(State(w): State<Weak<Inner>>, req: axum::extract::Request, next: axum::middleware::Next) -> Response {
+async fn member_gate(
+    State(w): State<Weak<Inner>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
     let is_join = req.method() == axum::http::Method::POST && req.uri().path() == JOIN_PATH;
     if !is_join {
         if let Some(m) = w.upgrade().and_then(|i| i.member.load_full()) {
@@ -1236,7 +1337,9 @@ struct PeerState(Weak<Inner>);
 
 impl PeerState {
     fn inner(&self) -> Result<Arc<Inner>, ApiError> {
-        self.0.upgrade().ok_or_else(|| ClusterError::Unreachable("node is shutting down".to_string()).into())
+        self.0
+            .upgrade()
+            .ok_or_else(|| ClusterError::Unreachable("node is shutting down".to_string()).into())
     }
 
     fn member(&self) -> Result<Arc<Member>, ApiError> {
@@ -1250,10 +1353,22 @@ fn peer_router(inner: Weak<Inner>) -> Router {
         .route(HEARTBEAT_PATH, post(h_heartbeat))
         .route(LEAVE_PATH, post(h_leave))
         .route(PROMOTE_PATH, post(h_promote))
-        .route(RAFT_APPEND_PATH, post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Append, b)))
-        .route(RAFT_VOTE_PATH, post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Vote, b)))
-        .route(RAFT_SNAPSHOT_PATH, post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Snapshot, b)))
-        .route(RAFT_TRANSFER_PATH, post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Transfer, b)))
+        .route(
+            RAFT_APPEND_PATH,
+            post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Append, b)),
+        )
+        .route(
+            RAFT_VOTE_PATH,
+            post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Vote, b)),
+        )
+        .route(
+            RAFT_SNAPSHOT_PATH,
+            post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Snapshot, b)),
+        )
+        .route(
+            RAFT_TRANSFER_PATH,
+            post(|s: State<PeerState>, b: Bytes| h_raft(s, RpcKind::Transfer, b)),
+        )
         .with_state(PeerState(inner))
 }
 
@@ -1277,19 +1392,29 @@ async fn h_heartbeat(
     Json(req): Json<HeartbeatReq>,
 ) -> Result<(StatusCode, Json<HeartbeatResp>), ApiError> {
     let Some(m) = s.inner()?.member.load_full() else {
-        let body = HeartbeatResp { ready: false, is_leader: false, leader_id: None };
+        let body = HeartbeatResp {
+            ready: false,
+            is_leader: false,
+            leader_id: None,
+        };
         return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(body)));
     };
     check_protocol(req.protocol_version)?;
     let expected = format!("node-{}.rt-cluster", req.node_id);
     if san.0.as_deref() != Some(expected.as_str()) {
-        return Err(ClusterError::Invalid("heartbeat node_id does not match the client certificate".to_string()).into());
+        return Err(
+            ClusterError::Invalid("heartbeat node_id does not match the client certificate".to_string()).into(),
+        );
     }
     let lead = m.raft.is_leader();
     if lead && req.node_id != m.node_id && m.raft.nodes().iter().any(|n| n.id == req.node_id) {
         lock(&m.detector).observe(&req.node_id, now_ms(), req.rtt_ms, Load::default());
     }
-    let body = HeartbeatResp { ready: true, is_leader: lead, leader_id: m.raft.leader_id() };
+    let body = HeartbeatResp {
+        ready: true,
+        is_leader: lead,
+        leader_id: m.raft.leader_id(),
+    };
     Ok((StatusCode::OK, Json(body)))
 }
 
@@ -1305,7 +1430,9 @@ async fn h_leave(
     }
     if !m.raft.is_leader() {
         return Err(ApiError {
-            error: ClusterError::NotLeader { leader: m.raft.leader_id() },
+            error: ClusterError::NotLeader {
+                leader: m.raft.leader_id(),
+            },
             leader_addr: m.leader_addr(),
         });
     }
@@ -1340,7 +1467,9 @@ async fn h_promote(
     {
         let mut last = lock(&m.last_promote);
         if last.is_some_and(|t| t.elapsed() < PROMOTE_COOLDOWN) {
-            return Err(ClusterError::Invalid("promotion requests are limited to one per 10 seconds".to_string()).into());
+            return Err(
+                ClusterError::Invalid("promotion requests are limited to one per 10 seconds".to_string()).into(),
+            );
         }
         *last = Some(Instant::now());
     }
@@ -1367,11 +1496,15 @@ async fn h_join(
     let m = inner.member()?;
     if !m.raft.is_leader() {
         return Err(ApiError {
-            error: ClusterError::NotLeader { leader: m.raft.leader_id() },
+            error: ClusterError::NotLeader {
+                leader: m.raft.leader_id(),
+            },
             leader_addr: m.leader_addr(),
         });
     }
-    let ca = m.ca.as_ref().ok_or_else(|| ClusterError::Internal("leader holds no CA key".to_string()))?;
+    let ca =
+        m.ca.as_ref()
+            .ok_or_else(|| ClusterError::Internal("leader holds no CA key".to_string()))?;
     check_protocol(w.protocol_version)?;
     if w.node_id.parse::<ulid::Ulid>().is_err() {
         return Err(ClusterError::Invalid("node_id is not a valid id".to_string()).into());
@@ -1398,13 +1531,23 @@ async fn h_join(
     // Spend the token before signing, so repeated bad-secret requests cost a raft rejection, not a signature.
     // A signing failure after the burn costs the token (the operator issues another).
     m.raft
-        .propose(RaftCommand::BurnJoinToken { hash: bound_hash(&w.secret, w.role), now_secs: now_ms() / 1000 })
+        .propose(RaftCommand::BurnJoinToken {
+            hash: bound_hash(&w.secret, w.role),
+            now_secs: now_ms() / 1000,
+        })
         .await?;
     let cert = ca.sign_node_csr(&w.csr_pem, &w.node_id)?;
 
     let node = inner.node_view(
         &w.node_id,
-        &NewMember { advertise_addr: advertise, region, zone, role: w.role, priority, version: w.version },
+        &NewMember {
+            advertise_addr: advertise,
+            region,
+            zone,
+            role: w.role,
+            priority,
+            version: w.version,
+        },
     );
     tokio::spawn(admit(inner.clone(), m.clone(), node));
 
@@ -1422,14 +1565,20 @@ async fn h_join(
 /// After the join answer: wait for the joiner's listener (it only gets its certificate from that answer), then
 /// make it a raft member.
 async fn admit(inner: Arc<Inner>, m: Arc<Member>, node: NodeView) {
-    let probe = HeartbeatReq { node_id: m.node_id.clone(), rtt_ms: None, protocol_version: CLUSTER_PROTOCOL_VERSION };
+    let probe = HeartbeatReq {
+        node_id: m.node_id.clone(),
+        rtt_ms: None,
+        protocol_version: CLUSTER_PROTOCOL_VERSION,
+    };
     let mut ready = false;
     for _ in 0..240 {
         tokio::time::sleep(Duration::from_millis(250)).await;
         if !m.raft.is_leader() {
             return;
         }
-        let call = m.client.post_json::<_, HeartbeatResp>(&node.advertise_addr, HEARTBEAT_PATH, &probe);
+        let call = m
+            .client
+            .post_json::<_, HeartbeatResp>(&node.advertise_addr, HEARTBEAT_PATH, &probe);
         if let Ok(Ok(r)) = tokio::time::timeout(Duration::from_secs(3), call).await {
             if r.ready {
                 ready = true;
@@ -1444,7 +1593,11 @@ async fn admit(inner: Arc<Inner>, m: Arc<Member>, node: NodeView) {
     for attempt in 0..3 {
         match m.raft.add_member(node.clone(), &node.advertise_addr).await {
             Ok(()) => {
-                inner.push_event("node.joined", Some(node.id.clone()), serde_json::json!({ "role": role_str(node.role) }));
+                inner.push_event(
+                    "node.joined",
+                    Some(node.id.clone()),
+                    serde_json::json!({ "role": role_str(node.role) }),
+                );
                 return;
             }
             Err(e) => {

@@ -6,7 +6,7 @@ use crate::common;
 
 use common::*;
 use rt_store::replicate::{ReplicaApplier, ReplicaError, SegmentKind, WalShipper};
-use rt_store::{SqlValue, ServiceDataStore};
+use rt_store::{ServiceDataStore, SqlValue};
 use rt_types::cluster::Epoch;
 
 const SCHEMA: &str = "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL)";
@@ -118,7 +118,11 @@ async fn gap_in_incremental_stream_is_rejected_and_snapshot_recovers() {
     let before = applier.applied_lsn();
     let err = applier.apply(next).expect_err("frames after a gap must not apply");
     assert!(matches!(err, ReplicaError::Gap { .. }), "got {err:?}");
-    assert_eq!(applier.applied_lsn(), before, "a gap must not move the applied position");
+    assert_eq!(
+        applier.applied_lsn(),
+        before,
+        "a gap must not move the applied position"
+    );
 
     applier
         .apply(shipper.snapshot().expect("fallback snapshot"))
@@ -138,12 +142,16 @@ async fn segment_with_lower_epoch_is_fenced_and_nothing_applies() {
     let mut new_leader = WalShipper::new(leader.clone(), svc(1), Epoch(2));
     let mut applier = ReplicaApplier::new(replica.clone(), svc(1));
 
-    applier.apply(new_leader.snapshot().expect("snapshot e2")).expect("apply e2");
+    applier
+        .apply(new_leader.snapshot().expect("snapshot e2"))
+        .expect("apply e2");
     let before = applier.applied_lsn();
 
     insert(&leader, 2, "stale-write").await;
     let stale = old_leader.incremental().expect("deposed leader frames");
-    let err = applier.apply(stale).expect_err("epoch 1 frames must be fenced after epoch 2");
+    let err = applier
+        .apply(stale)
+        .expect_err("epoch 1 frames must be fenced after epoch 2");
     assert!(matches!(err, ReplicaError::Fence(_)), "got {err:?}");
 
     assert_eq!(applier.applied_lsn(), before);

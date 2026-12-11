@@ -109,7 +109,11 @@ async fn a_disarmed_engine_never_fires_and_arming_starts_it() {
             n.engine.arm(Epoch(1));
             drive(&mut sim, Duration::from_secs(5), Duration::from_millis(50)).await;
             run.abort();
-            assert!(n.factory.count() >= 3, "armed: the 1 s schedule fires, got {}", n.factory.count());
+            assert!(
+                n.factory.count() >= 3,
+                "armed: the 1 s schedule fires, got {}",
+                n.factory.count()
+            );
         })
         .await;
 }
@@ -253,7 +257,10 @@ async fn rearm_after_failover_does_not_double_fire_a_recorded_slot() {
             drive(&mut sim, Duration::from_secs(3), Duration::from_millis(50)).await;
             old.engine.disarm();
             run_old.abort();
-            assert!(!old.factory.scheduled_times().is_empty(), "the old leader fired before failover");
+            assert!(
+                !old.factory.scheduled_times().is_empty(),
+                "the old leader fired before failover"
+            );
 
             // New leader (epoch 2) re-arms from the persisted grid. The old leader already
             // recorded the fire id of the slot it had not yet submitted.

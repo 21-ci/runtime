@@ -574,14 +574,30 @@ pub trait ClusterControl: Send + Sync {
     fn node_id(&self) -> Option<String> {
         None
     }
-    fn create(&self, req: rt_types::cluster::CreateClusterRequest) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
-    fn join(&self, req: rt_types::cluster::JoinClusterRequest) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
+    fn create(
+        &self,
+        req: rt_types::cluster::CreateClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
+    fn join(
+        &self,
+        req: rt_types::cluster::JoinClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
     fn leave(&self) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
     fn nodes(&self) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::NodeView>, ClusterApiError>>;
-    fn patch_node(&self, id: String, patch: rt_types::cluster::NodePatch) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn patch_node(
+        &self,
+        id: String,
+        patch: rt_types::cluster::NodePatch,
+    ) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
     fn remove_node(&self, id: String) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
-    fn issue_token(&self, req: rt_types::cluster::JoinTokenRequest) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>>;
-    fn put_settings(&self, patch: rt_types::cluster::ClusterSettingsPatch) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>>;
+    fn issue_token(
+        &self,
+        req: rt_types::cluster::JoinTokenRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>>;
+    fn put_settings(
+        &self,
+        patch: rt_types::cluster::ClusterSettingsPatch,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>>;
     fn transfer(&self, req: rt_types::cluster::TransferRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
     fn promote(&self, req: rt_types::cluster::PromoteRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
     fn events(&self, limit: u32) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::ClusterEvent>, ClusterApiError>>;
@@ -627,11 +643,25 @@ impl ClusterControl for SingleNodeCluster {
     fn leader_addr(&self) -> Option<String> {
         None
     }
-    fn create(&self, _: rt_types::cluster::CreateClusterRequest) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
-        ready_now(Err(ClusterApiError::new(501, "cluster_unavailable", "clustering is not available on this node")))
+    fn create(
+        &self,
+        _: rt_types::cluster::CreateClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::new(
+            501,
+            "cluster_unavailable",
+            "clustering is not available on this node",
+        )))
     }
-    fn join(&self, _: rt_types::cluster::JoinClusterRequest) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
-        ready_now(Err(ClusterApiError::new(501, "cluster_unavailable", "clustering is not available on this node")))
+    fn join(
+        &self,
+        _: rt_types::cluster::JoinClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::new(
+            501,
+            "cluster_unavailable",
+            "clustering is not available on this node",
+        )))
     }
     fn leave(&self) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
         ready_now(Err(ClusterApiError::not_enabled()))
@@ -645,10 +675,16 @@ impl ClusterControl for SingleNodeCluster {
     fn remove_node(&self, _: String) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
         ready_now(Err(ClusterApiError::not_enabled()))
     }
-    fn issue_token(&self, _: rt_types::cluster::JoinTokenRequest) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>> {
+    fn issue_token(
+        &self,
+        _: rt_types::cluster::JoinTokenRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>> {
         ready_now(Err(ClusterApiError::not_enabled()))
     }
-    fn put_settings(&self, _: rt_types::cluster::ClusterSettingsPatch) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>> {
+    fn put_settings(
+        &self,
+        _: rt_types::cluster::ClusterSettingsPatch,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>> {
         ready_now(Err(ClusterApiError::not_enabled()))
     }
     fn transfer(&self, _: rt_types::cluster::TransferRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>> {

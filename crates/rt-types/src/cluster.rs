@@ -132,7 +132,13 @@ pub struct ClusterSettings {
 
 impl Default for ClusterSettings {
     fn default() -> Self {
-        Self { expose_heartbeat: false, heartbeat_ms: 500, election_timeout_ms: 4000, auto_failover: true, auto_failback: false }
+        Self {
+            expose_heartbeat: false,
+            heartbeat_ms: 500,
+            election_timeout_ms: 4000,
+            auto_failover: true,
+            auto_failback: false,
+        }
     }
 }
 
@@ -234,5 +240,7 @@ pub fn valid_priority(p: u8) -> bool {
 }
 /// `heartbeat_ms` 100–10000; `election_timeout_ms` ≥ 4 × heartbeat and ≤ 60000.
 pub fn valid_timing(heartbeat_ms: u32, election_timeout_ms: u32) -> bool {
-    (100..=10_000).contains(&heartbeat_ms) && election_timeout_ms >= heartbeat_ms.saturating_mul(4) && election_timeout_ms <= 60_000
+    (100..=10_000).contains(&heartbeat_ms)
+        && election_timeout_ms >= heartbeat_ms.saturating_mul(4)
+        && election_timeout_ms <= 60_000
 }

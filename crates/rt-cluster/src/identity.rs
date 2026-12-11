@@ -5,8 +5,8 @@ use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PublicKeyData, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
+    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+    KeyUsagePurpose, PublicKeyData, SignatureAlgorithm, PKCS_ECDSA_P256_SHA256, PKCS_ECDSA_P384_SHA384,
 };
 use sha2::{Digest, Sha256};
 use x509_parser::prelude::{FromDer, X509CertificationRequest};
@@ -111,8 +111,7 @@ impl ClusterCa {
     /// Rebuild a CA persisted as `cert_pem` + `key_pem`.
     pub fn from_pem(cluster_id: &str, cert_pem: &str, key_pem: &str) -> Result<Self, ClusterError> {
         let key = KeyPair::from_pem(key_pem).map_err(internal)?;
-        let (_, pem) =
-            x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(internal)?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(internal)?;
         Ok(Self {
             cluster_id: cluster_id.to_owned(),
             cert_pem: cert_pem.to_owned(),
@@ -138,13 +137,11 @@ impl ClusterCa {
     /// `node-<node_id>.rt-cluster` regardless of what the CSR asked for.
     pub fn sign_node_csr(&self, csr_pem: &str, node_id: &str) -> Result<String, ClusterError> {
         let invalid = |m: &str| ClusterError::Invalid(format!("csr: {m}"));
-        let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes())
-            .map_err(|_| invalid("not PEM"))?;
+        let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes()).map_err(|_| invalid("not PEM"))?;
         if pem.label != "CERTIFICATE REQUEST" {
             return Err(invalid("not a certificate request"));
         }
-        let (rest, csr) = X509CertificationRequest::from_der(&pem.contents)
-            .map_err(|_| invalid("malformed"))?;
+        let (rest, csr) = X509CertificationRequest::from_der(&pem.contents).map_err(|_| invalid("malformed"))?;
         if !rest.is_empty() {
             return Err(invalid("trailing data"));
         }
@@ -175,10 +172,7 @@ impl ClusterCa {
         p.distinguished_name = dn;
         p.is_ca = IsCa::ExplicitNoCa;
         p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        p.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
+        p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth, ExtendedKeyUsagePurpose::ClientAuth];
         let now_days = unix_days_now();
         let (y, m, d) = civil(now_days - 1);
         p.not_before = rcgen::date_time_ymd(y, m, d);

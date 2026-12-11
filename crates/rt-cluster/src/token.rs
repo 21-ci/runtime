@@ -27,14 +27,11 @@ pub fn decode(s: &str) -> Result<JoinTokenBody, ClusterError> {
     if s.len() > MAX_TOKEN_LEN {
         return Err(ClusterError::TokenMalformed);
     }
-    let payload = s
-        .strip_prefix(JOIN_TOKEN_PREFIX)
-        .ok_or(ClusterError::TokenMalformed)?;
+    let payload = s.strip_prefix(JOIN_TOKEN_PREFIX).ok_or(ClusterError::TokenMalformed)?;
     let bytes = URL_SAFE_NO_PAD
         .decode(payload)
         .map_err(|_| ClusterError::TokenMalformed)?;
-    let body: JoinTokenBody =
-        serde_json::from_slice(&bytes).map_err(|_| ClusterError::TokenMalformed)?;
+    let body: JoinTokenBody = serde_json::from_slice(&bytes).map_err(|_| ClusterError::TokenMalformed)?;
     validate(&body)?;
     Ok(body)
 }

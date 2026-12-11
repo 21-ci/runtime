@@ -83,7 +83,11 @@ impl Fake {
         let clustered = self.clustered.load(Ordering::SeqCst);
         let leader = self.leader.load(Ordering::SeqCst);
         ClusterView {
-            mode: if clustered { ClusterMode::Cluster } else { ClusterMode::Single },
+            mode: if clustered {
+                ClusterMode::Cluster
+            } else {
+                ClusterMode::Single
+            },
             cluster_id: clustered.then(|| "cl_test".to_string()),
             name: clustered.then(|| "test".to_string()),
             node_id: NODE.to_string(),
@@ -195,7 +199,10 @@ impl ClusterControl for Fake {
         }))
     }
 
-    fn forward(&self, req: Request<Body>) -> Pin<Box<dyn Future<Output = Result<Response<Body>, ClusterApiError>> + Send + '_>> {
+    fn forward(
+        &self,
+        req: Request<Body>,
+    ) -> Pin<Box<dyn Future<Output = Result<Response<Body>, ClusterApiError>> + Send + '_>> {
         let hop = req
             .headers()
             .get(HOP_HEADER)
@@ -233,7 +240,13 @@ async fn with_cluster(f: Arc<Fake>) -> TestNode {
 }
 
 /// A request without credentials, for the routes that are public.
-async fn anon(n: &TestNode, method: Method, uri: &str, headers: &[(&str, &str)], body: Option<Value>) -> (StatusCode, HeaderMap, Value) {
+async fn anon(
+    n: &TestNode,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Option<Value>,
+) -> (StatusCode, HeaderMap, Value) {
     let mut req = Request::builder().method(method).uri(uri);
     for (k, v) in headers {
         req = req.header(*k, *v);
@@ -246,13 +259,10 @@ async fn anon(n: &TestNode, method: Method, uri: &str, headers: &[(&str, &str)],
         None => Body::empty(),
     };
     let mut req = req.body(body).expect("request");
-    req.extensions_mut()
-        .insert(axum::extract::ConnectInfo("198.51.100.7:4000".parse::<std::net::SocketAddr>().expect("addr")));
-    let resp = n
-        .control()
-        .oneshot(req)
-        .await
-        .expect("router");
+    req.extensions_mut().insert(axum::extract::ConnectInfo(
+        "198.51.100.7:4000".parse::<std::net::SocketAddr>().expect("addr"),
+    ));
+    let resp = n.control().oneshot(req).await.expect("router");
     let status = resp.status();
     let headers = resp.headers().clone();
     let bytes = resp.into_body().collect().await.expect("body").to_bytes();
@@ -280,15 +290,31 @@ async fn non_operator_is_refused_on_every_cluster_route() {
     let routes: Vec<(Method, &str, Option<Value>)> = vec![
         (Method::GET, "/v1/cluster", None),
         (Method::POST, "/v1/cluster", Some(create_body(50))),
-        (Method::POST, "/v1/cluster/join", Some(json!({"token": TOKEN, "advertise_addr": "10.0.0.2:7946"}))),
+        (
+            Method::POST,
+            "/v1/cluster/join",
+            Some(json!({"token": TOKEN, "advertise_addr": "10.0.0.2:7946"})),
+        ),
         (Method::POST, "/v1/cluster/leave", None),
         (Method::GET, "/v1/cluster/nodes", None),
         (Method::PUT, "/v1/cluster/nodes/n-2", Some(json!({"priority": 10}))),
         (Method::DELETE, "/v1/cluster/nodes/n-2", None),
         (Method::POST, "/v1/cluster/join-tokens", Some(json!({"role": "voter"}))),
-        (Method::PUT, "/v1/cluster/settings", Some(json!({"expose_heartbeat": true}))),
-        (Method::POST, "/v1/cluster/leader/transfer", Some(json!({"node_id": "n-2"}))),
-        (Method::POST, "/v1/cluster/promote", Some(json!({"node_id": "n-2", "confirm": "PROMOTE n-2"}))),
+        (
+            Method::PUT,
+            "/v1/cluster/settings",
+            Some(json!({"expose_heartbeat": true})),
+        ),
+        (
+            Method::POST,
+            "/v1/cluster/leader/transfer",
+            Some(json!({"node_id": "n-2"})),
+        ),
+        (
+            Method::POST,
+            "/v1/cluster/promote",
+            Some(json!({"node_id": "n-2", "confirm": "PROMOTE n-2"})),
+        ),
         (Method::GET, "/v1/cluster/events?limit=5", None),
     ];
     for (m, uri, body) in routes {
@@ -296,7 +322,11 @@ async fn non_operator_is_refused_on_every_cluster_route() {
         assert_eq!(s, StatusCode::FORBIDDEN, "{m} {uri}");
         assert_eq!(b["error"]["code"], "insufficient_scope", "{m} {uri}");
     }
-    assert!(f.calls().is_empty(), "a refused request reached the cluster: {:?}", f.calls());
+    assert!(
+        f.calls().is_empty(),
+        "a refused request reached the cluster: {:?}",
+        f.calls()
+    );
 }
 
 // ---- reads and validation ----------------------------------------------------------------------
@@ -321,15 +351,27 @@ async fn create_rejects_priority_above_100_and_empty_advertise_before_the_cluste
     assert_eq!(b["error"]["code"], "validation_failed");
 
     let (s, _, b) = n
-        .call(Method::POST, "/v1/cluster", None, Some(json!({"name": "acme", "advertise_addr": "", "priority": 50})))
+        .call(
+            Method::POST,
+            "/v1/cluster",
+            None,
+            Some(json!({"name": "acme", "advertise_addr": "", "priority": 50})),
+        )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["code"], "validation_failed");
 
-    assert!(f.calls().is_empty(), "invalid create reached the cluster: {:?}", f.calls());
+    assert!(
+        f.calls().is_empty(),
+        "invalid create reached the cluster: {:?}",
+        f.calls()
+    );
 
     let (s, _, _) = n.call(Method::POST, "/v1/cluster", None, Some(create_body(50))).await;
-    assert!(s.is_success(), "a valid create must reach the cluster and succeed, got {s}");
+    assert!(
+        s.is_success(),
+        "a valid create must reach the cluster and succeed, got {s}"
+    );
     assert_eq!(f.calls(), vec!["create"]);
 }
 
@@ -343,11 +385,17 @@ async fn settings_with_bad_timing_are_rejected_before_the_cluster_is_touched() {
         json!({"heartbeat_ms": 50}),
         json!({"heartbeat_ms": 500, "election_timeout_ms": 1000}),
     ] {
-        let (s, _, b) = n.call(Method::PUT, "/v1/cluster/settings", None, Some(body.clone())).await;
+        let (s, _, b) = n
+            .call(Method::PUT, "/v1/cluster/settings", None, Some(body.clone()))
+            .await;
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
         assert_eq!(b["error"]["code"], "validation_failed", "{body}");
     }
-    assert!(f.calls().is_empty(), "invalid settings reached the cluster: {:?}", f.calls());
+    assert!(
+        f.calls().is_empty(),
+        "invalid settings reached the cluster: {:?}",
+        f.calls()
+    );
 }
 
 #[tokio::test]
@@ -361,7 +409,11 @@ async fn events_limit_must_be_between_one_and_five_hundred() {
         assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY, "{uri}");
         assert_eq!(b["error"]["code"], "validation_failed", "{uri}");
     }
-    assert!(f.calls().is_empty(), "out-of-range limit reached the cluster: {:?}", f.calls());
+    assert!(
+        f.calls().is_empty(),
+        "out-of-range limit reached the cluster: {:?}",
+        f.calls()
+    );
 
     let (s, _, _) = n.call(Method::GET, "/v1/cluster/events?limit=500", None, None).await;
     assert_eq!(s, StatusCode::OK);
@@ -376,7 +428,12 @@ async fn join_answers_202_and_rejects_an_empty_advertise_address() {
     let n = with_cluster(f.clone()).await;
 
     let (s, _, b) = n
-        .call(Method::POST, "/v1/cluster/join", None, Some(json!({"token": TOKEN, "advertise_addr": ""})))
+        .call(
+            Method::POST,
+            "/v1/cluster/join",
+            None,
+            Some(json!({"token": TOKEN, "advertise_addr": ""})),
+        )
         .await;
     assert_eq!(s, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(b["error"]["code"], "validation_failed");
@@ -402,18 +459,33 @@ async fn join_token_response_is_no_store_and_its_audit_entry_never_holds_the_tok
     let n = with_cluster(f).await;
 
     let (s, headers, b) = n
-        .call(Method::POST, "/v1/cluster/join-tokens", None, Some(json!({"role": "voter", "ttl_secs": 900})))
+        .call(
+            Method::POST,
+            "/v1/cluster/join-tokens",
+            None,
+            Some(json!({"role": "voter", "ttl_secs": 900})),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["token"], TOKEN, "the caller gets the token once");
-    assert_eq!(headers.get("cache-control").map(|v| v.to_str().unwrap_or("")), Some("no-store"));
+    assert_eq!(
+        headers.get("cache-control").map(|v| v.to_str().unwrap_or("")),
+        Some("no-store")
+    );
 
     let events = n.audit.0.lock();
-    let issued: Vec<String> = events.iter().map(|e| format!("{e:?}")).filter(|s| s.contains("cluster.token.issue")).collect();
+    let issued: Vec<String> = events
+        .iter()
+        .map(|e| format!("{e:?}"))
+        .filter(|s| s.contains("cluster.token.issue"))
+        .collect();
     assert_eq!(issued.len(), 1, "exactly one cluster.token.issue audit entry");
     for ev in events.iter() {
         let dump = format!("{ev:?}");
-        assert!(!dump.contains("c2VjcmV0LW1hcmtlci1kbyBub3QgbG9n"), "token secret leaked into audit: {dump}");
+        assert!(
+            !dump.contains("c2VjcmV0LW1hcmtlci1kbyBub3QgbG9n"),
+            "token secret leaked into audit: {dump}"
+        );
         assert!(!dump.contains(TOKEN), "token leaked into audit: {dump}");
     }
 }
@@ -428,7 +500,12 @@ async fn not_leader_with_a_known_leader_is_503_naming_the_leader_never_a_redirec
     let n = with_cluster(f).await;
 
     let (s, headers, b) = n
-        .call(Method::POST, "/v1/cluster/leader/transfer", None, Some(json!({"node_id": "n-2"})))
+        .call(
+            Method::POST,
+            "/v1/cluster/leader/transfer",
+            None,
+            Some(json!({"node_id": "n-2"})),
+        )
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert!(headers.get("location").is_none(), "never a redirect");
@@ -443,7 +520,12 @@ async fn not_leader_without_a_known_leader_is_503() {
     let n = with_cluster(f).await;
 
     let (s, headers, b) = n
-        .call(Method::POST, "/v1/cluster/leader/transfer", None, Some(json!({"node_id": "n-2"})))
+        .call(
+            Method::POST,
+            "/v1/cluster/leader/transfer",
+            None,
+            Some(json!({"node_id": "n-2"})),
+        )
         .await;
     assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE);
     assert!(headers.get("location").is_none(), "no leader known, so no redirect");
@@ -481,8 +563,14 @@ async fn exposed_heartbeat_needs_no_auth_and_is_no_store() {
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["healthy"], true);
     assert_eq!(b["state"], "up");
-    assert!(b.get("node_id").is_none() && b.get("is_leader").is_none() && b.get("weight").is_none(), "anonymous body is {{healthy, state}} only: {b}");
-    assert_eq!(headers.get("cache-control").map(|v| v.to_str().unwrap_or("")), Some("no-store"));
+    assert!(
+        b.get("node_id").is_none() && b.get("is_leader").is_none() && b.get("weight").is_none(),
+        "anonymous body is {{healthy, state}} only: {b}"
+    );
+    assert_eq!(
+        headers.get("cache-control").map(|v| v.to_str().unwrap_or("")),
+        Some("no-store")
+    );
 }
 
 #[tokio::test]
@@ -519,7 +607,10 @@ async fn heartbeat_without_a_resolvable_client_address_is_refused() {
     let f = fake(true, false, true);
     f.expose_heartbeat.store(true, Ordering::SeqCst);
     let n = with_cluster(f).await;
-    let req = Request::builder().uri("/v1/cluster/heartbeat").body(Body::empty()).expect("request");
+    let req = Request::builder()
+        .uri("/v1/cluster/heartbeat")
+        .body(Body::empty())
+        .expect("request");
     let resp = n.control().oneshot(req).await.expect("router");
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
 }
@@ -532,12 +623,20 @@ async fn follower_proxies_a_mutation_once_with_its_own_hop_header() {
     let n = with_cluster(f.clone()).await;
 
     let (s, _, b) = n
-        .call(Method::POST, "/v1/cluster/join-tokens", None, Some(json!({"role": "voter"})))
+        .call(
+            Method::POST,
+            "/v1/cluster/join-tokens",
+            None,
+            Some(json!({"role": "voter"})),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(b["forwarded"], true, "the leader's answer is returned to the caller");
     assert_eq!(*f.hops.lock(), vec![Some(NODE.to_string())]);
-    assert!(f.calls().iter().all(|c| *c != "issue_token"), "a follower must not mint tokens itself");
+    assert!(
+        f.calls().iter().all(|c| *c != "issue_token"),
+        "a follower must not mint tokens itself"
+    );
 }
 
 #[tokio::test]
@@ -572,8 +671,16 @@ async fn a_client_supplied_hop_header_is_stripped_and_the_request_is_forwarded()
             Some(json!({"role": "voter"})),
         )
         .await;
-    assert_eq!(s, StatusCode::OK, "a forged hop from the public ingress must not block forwarding");
-    assert_eq!(*f.hops.lock(), vec![Some(NODE.to_string())], "the forged hop must be replaced, not kept");
+    assert_eq!(
+        s,
+        StatusCode::OK,
+        "a forged hop from the public ingress must not block forwarding"
+    );
+    assert_eq!(
+        *f.hops.lock(),
+        vec![Some(NODE.to_string())],
+        "the forged hop must be replaced, not kept"
+    );
 }
 
 #[tokio::test]

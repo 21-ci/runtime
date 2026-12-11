@@ -35,7 +35,7 @@ use rt_types::cluster::{
     HeartbeatView, JoinClusterRequest, JoinTokenRequest, JoinTokenResponse, NodePatch, NodeRole, NodeView,
     PromoteRequest, TransferRequest,
 };
-use rt_types::{Digest, Listener, Service, ServiceId};
+use rt_types::{Digest, Service, ServiceId};
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
@@ -96,10 +96,9 @@ impl ClusterAdapter {
 
     /// Start the peer listener with the extra routes (idempotent).
     pub async fn serve_peers(&self) -> Result<(), ClusterError> {
-        let addr: SocketAddr = self
-            .peer_listen
-            .parse()
-            .map_err(|_| ClusterError::Invalid(format!("cluster.peer_listen {:?} is not host:port", self.peer_listen)))?;
+        let addr: SocketAddr = self.peer_listen.parse().map_err(|_| {
+            ClusterError::Invalid(format!("cluster.peer_listen {:?} is not host:port", self.peer_listen))
+        })?;
         let extra = self.extra.get().cloned().unwrap_or_default();
         self.node.serve_peers_with(addr, extra).await.map(|_| ())
     }
@@ -228,12 +227,7 @@ impl ClusterControl for ClusterAdapter {
     }
 
     fn events(&self, limit: u32) -> ClusterFuture<'_, Result<Vec<ClusterEvent>, ClusterApiError>> {
-        Box::pin(async move {
-            self.node
-                .events(limit as usize)
-                .await
-                .map_err(|e| self.api_err(e))
-        })
+        Box::pin(async move { self.node.events(limit as usize).await.map_err(|e| self.api_err(e)) })
     }
 
     fn heartbeat(&self) -> ClusterFuture<'_, Result<HeartbeatView, ClusterApiError>> {
@@ -254,8 +248,13 @@ impl ClusterControl for ClusterAdapter {
                 .post_bytes(&addr, FORWARD_PATH, envelope, FORWARD_TIMEOUT)
                 .await
                 .map_err(|e| self.api_err(e))?;
-            decode_response(&out)
-                .ok_or_else(|| ClusterApiError::new(502, "cluster_unreachable", "the leader answered with a malformed envelope"))
+            decode_response(&out).ok_or_else(|| {
+                ClusterApiError::new(
+                    502,
+                    "cluster_unreachable",
+                    "the leader answered with a malformed envelope",
+                )
+            })
         })
     }
 }
@@ -264,7 +263,10 @@ impl ClusterControl for ClusterAdapter {
 // forward envelope
 
 fn hop_by_hop(name: &str) -> bool {
-    matches!(name, "connection" | "transfer-encoding" | "content-length" | "keep-alive" | "upgrade")
+    matches!(
+        name,
+        "connection" | "transfer-encoding" | "content-length" | "keep-alive" | "upgrade"
+    )
 }
 
 fn header_list(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
@@ -520,9 +522,16 @@ async fn h_wal(State(c): State<Arc<PeerCtx>>, AxPath(db): AxPath<String>, req: A
 // leadership: schedules and the epoch fence
 
 /// What this node may do now: `Some(epoch)` = fire schedules as the owner of `epoch`.
-fn sync_leadership(adapter: &ClusterAdapter, schedules: &ScheduleEngine, fence: &EpochFence, last: &mut Option<Option<Epoch>>) {
+fn sync_leadership(
+    adapter: &ClusterAdapter,
+    schedules: &ScheduleEngine,
+    fence: &EpochFence,
+    last: &mut Option<Option<Epoch>>,
+) {
     let view = adapter.node.view();
-    adapter.clustered.store(view.mode == ClusterMode::Cluster, Ordering::Relaxed);
+    adapter
+        .clustered
+        .store(view.mode == ClusterMode::Cluster, Ordering::Relaxed);
     let want = match view.mode {
         // Not in a cluster: the node owns everything, as before.
         ClusterMode::Single => Some(Epoch(1)),
@@ -603,7 +612,9 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
         let ids: Vec<ServiceId> = services.load().keys().copied().collect();
         for svc in ids {
             let applied = appliers.get(&svc).map_or(Lsn::default(), |a| a.lock().applied_lsn());
-            let body = json!({ "epoch": applied.epoch.0, "counter": applied.counter }).to_string().into_bytes();
+            let body = json!({ "epoch": applied.epoch.0, "counter": applied.counter })
+                .to_string()
+                .into_bytes();
             let path = WAL_PATH.replace("{db}", &svc.to_string());
             let bytes = match client.post_bytes(&addr, &path, body, Duration::from_secs(30)).await {
                 Ok(b) => b,

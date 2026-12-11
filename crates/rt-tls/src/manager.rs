@@ -652,7 +652,7 @@ mod tests {
             .await;
         server
             .mock_async(|when, then| {
-                when.method(HEAD).path("/nonce");
+                when.method(httpmock::Method::HEAD).path("/nonce");
                 then.status(200).header("replay-nonce", nonce);
             })
             .await;

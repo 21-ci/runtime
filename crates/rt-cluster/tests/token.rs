@@ -293,10 +293,7 @@ fn check_fresh_rejects_token_at_and_after_expiry() {
 fn check_fresh_rejects_token_at_exact_expiry_second() {
     let mut body = valid_body();
     body.expires_at = 5;
-    assert!(matches!(
-        check_fresh(&body, 5),
-        Err(ClusterError::TokenExpired)
-    ));
+    assert!(matches!(check_fresh(&body, 5), Err(ClusterError::TokenExpired)));
 }
 
 // ---- secret hashing and generation -----------------------------------------
@@ -404,10 +401,7 @@ fn normalize_rejects_http_scheme() {
 #[test]
 fn normalize_rejects_path() {
     for addr in ["node.example.com/peer", "1.2.3.4:7946/x", "node.example.com:7946/"] {
-        assert!(
-            normalize_address(addr, 7946).is_err(),
-            "path must be rejected: {addr}"
-        );
+        assert!(normalize_address(addr, 7946).is_err(), "path must be rejected: {addr}");
     }
 }
 
@@ -444,18 +438,27 @@ fn normalize_rejects_longer_than_253_chars() {
 #[test]
 fn normalize_accepts_exactly_253_chars_domain() {
     // 63 + 63 + 63 + 61 chars + 3 dots = 253 total.
-    let name = format!("{}.{}.{}.{}", "a".repeat(63), "a".repeat(63), "a".repeat(63), "b".repeat(61));
+    let name = format!(
+        "{}.{}.{}.{}",
+        "a".repeat(63),
+        "a".repeat(63),
+        "a".repeat(63),
+        "b".repeat(61)
+    );
     assert_eq!(name.len(), 253);
     assert!(normalize_address(&name, 7946).is_ok());
 }
 
 #[test]
 fn normalize_rejects_unicode_and_whitespace() {
-    for addr in ["näme.example.com", "node example.com", "node\t.example.com", "例え.jp", " 1.2.3.4"] {
-        assert!(
-            normalize_address(addr, 7946).is_err(),
-            "must be rejected: {addr:?}"
-        );
+    for addr in [
+        "näme.example.com",
+        "node example.com",
+        "node\t.example.com",
+        "例え.jp",
+        " 1.2.3.4",
+    ] {
+        assert!(normalize_address(addr, 7946).is_err(), "must be rejected: {addr:?}");
     }
 }
 

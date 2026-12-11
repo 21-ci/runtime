@@ -5,7 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::error::{NetworkError, RPCError, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::RPCOption;
@@ -13,6 +12,7 @@ use openraft::raft::{
     AppendEntriesRequest, SnapshotResponse, StreamAppendResult, TransferLeaderRequest, TransferLeaderResponse,
     VoteRequest, VoteResponse,
 };
+use openraft::type_config::alias::{SnapshotMetaOf, SnapshotOf, VoteOf};
 use openraft::{impls::BasicNode, RaftNetworkFactory};
 use serde::{Deserialize, Serialize};
 
@@ -68,7 +68,11 @@ impl RaftNetworkFactory<TypeConfig> for NetFactory {
     type Network = NetClient;
 
     async fn new_client(&mut self, target: String, node: &BasicNode) -> NetClient {
-        NetClient { transport: self.transport.clone(), target, addr: node.addr.clone() }
+        NetClient {
+            transport: self.transport.clone(),
+            target,
+            addr: node.addr.clone(),
+        }
     }
 }
 
@@ -115,7 +119,11 @@ impl RaftNetworkV2<TypeConfig> for NetClient {
         _cancel: impl Future<Output = openraft::error::ReplicationClosed> + Send + 'static,
         _option: RPCOption,
     ) -> Result<SnapshotResponse<TypeConfig>, StreamingError<TypeConfig>> {
-        let wire = SnapshotWire { vote, meta: snapshot.meta, data: snapshot.snapshot };
+        let wire = SnapshotWire {
+            vote,
+            meta: snapshot.meta,
+            data: snapshot.snapshot,
+        };
         let res: Result<SnapshotResponse<TypeConfig>, RPCError<TypeConfig>> = self.rpc(RpcKind::Snapshot, &wire).await;
         res.map_err(|e| match e {
             RPCError::Timeout(t) => StreamingError::Timeout(t),

@@ -56,7 +56,10 @@ fn node_identity_is_stable_across_reload() {
     let first = NodeIdentity::load_or_create(dir.path()).expect("create identity");
     assert_eq!(first.node_id.len(), 26, "node id is a ULID (26 chars)");
     assert!(
-        first.node_id.bytes().all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()),
+        first
+            .node_id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase()),
         "ULID is uppercase Crockford base32"
     );
 
@@ -70,7 +73,10 @@ fn node_identity_creates_missing_directories() {
     let data_dir = root.path().join("does").join("not").join("exist");
     let id = NodeIdentity::load_or_create(&data_dir).expect("creates nested data dir");
     assert_eq!(id.node_id.len(), 26);
-    assert!(data_dir.join("cluster").is_dir(), "state lives under <data_dir>/cluster/");
+    assert!(
+        data_dir.join("cluster").is_dir(),
+        "state lives under <data_dir>/cluster/"
+    );
 }
 
 #[test]
@@ -112,7 +118,11 @@ fn cluster_ca_sha256_is_64_lowercase_hex_and_stable() {
 fn cluster_ca_fingerprints_differ_between_cas() {
     let a = ClusterCa::create("cluster-a").unwrap();
     let b = ClusterCa::create("cluster-b").unwrap();
-    assert_ne!(a.sha256_hex(), b.sha256_hex(), "fresh CAs must have distinct keys/fingerprints");
+    assert_ne!(
+        a.sha256_hex(),
+        b.sha256_hex(),
+        "fresh CAs must have distinct keys/fingerprints"
+    );
 }
 
 #[test]
@@ -120,7 +130,10 @@ fn cluster_ca_certificate_is_a_ca() {
     let ca = ClusterCa::create("cluster-under-test").unwrap();
     let der = pem_der(&ca.cert_pem());
     let (_, cert) = X509Certificate::from_der(&der).expect("valid CA certificate");
-    let bc = cert.basic_constraints().unwrap().expect("CA must have basicConstraints");
+    let bc = cert
+        .basic_constraints()
+        .unwrap()
+        .expect("CA must have basicConstraints");
     assert!(bc.value.ca, "cluster CA certificate must have cA=true");
 }
 
@@ -182,8 +195,7 @@ fn signed_node_cert_binds_the_csr_public_key() {
     let cert_der = pem_der(&cert_pem);
     let (_, cert) = X509Certificate::from_der(&cert_der).unwrap();
     assert_eq!(
-        cert.tbs_certificate.subject_pki.raw,
-        csr.certification_request_info.subject_pki.raw,
+        cert.tbs_certificate.subject_pki.raw, csr.certification_request_info.subject_pki.raw,
         "issued cert must certify the node's own key, not a CA-chosen one"
     );
 }

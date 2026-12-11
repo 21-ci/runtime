@@ -107,9 +107,12 @@ fn check_addr(field: &str, v: &str) -> Result<(), Reply> {
     let bad = v.is_empty()
         || v.len() > ADDR_MAX
         || v.contains("://")
-        || v.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#' | '\\'));
+        || v.chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | '?' | '#' | '\\'));
     if bad {
-        return Err(invalid(format!("{field} must be an IP or DNS name with an optional :port")));
+        return Err(invalid(format!(
+            "{field} must be an IP or DNS name with an optional :port"
+        )));
     }
     Ok(())
 }
@@ -191,14 +194,20 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
     }
     // A request that already took its one hop and still lands on a non-leader (A -> B -> A) stops here.
     if hopped {
-        return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
+        return cluster_error(
+            s,
+            ClusterApiError::new(503, "not_leader", "this node is not the leader"),
+        );
     }
     if control {
         crate::auth::seed_peer(&mut parts, s);
         let operator = matches!(s.auth.authenticate(&parts, Listener::Control), Ok(Principal::Operator));
         if !operator {
             if forged {
-                return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
+                return cluster_error(
+                    s,
+                    ClusterApiError::new(503, "not_leader", "this node is not the leader"),
+                );
             }
             // The handler refuses a non-operator itself; only the operator's request is worth a hop.
             return next.run(Request::from_parts(parts, body)).await;
@@ -209,7 +218,10 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
         None => s.cluster.view().await.node_id,
     };
     let Ok(hop) = HeaderValue::from_str(&id) else {
-        return cluster_error(s, ClusterApiError::new(503, "not_leader", "this node is not the leader"));
+        return cluster_error(
+            s,
+            ClusterApiError::new(503, "not_leader", "this node is not the leader"),
+        );
     };
     parts.headers.insert(HOP_HEADER, hop);
     match s.cluster.forward(Request::from_parts(parts, body)).await {
@@ -233,11 +245,7 @@ pub(crate) async fn cluster_get(State(s): State<ApiState>, a: Auth) -> R {
     (status = 409, description = "`cluster_already_member`", body = ErrorEnvelope),
     (status = 422, body = ErrorEnvelope),
     (status = 501, description = "`cluster_unavailable`", body = ErrorEnvelope)))]
-pub(crate) async fn cluster_create(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<CreateClusterRequest>,
-) -> R {
+pub(crate) async fn cluster_create(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<CreateClusterRequest>) -> R {
     a.require_operator()?;
     if b.name.trim().is_empty() || b.name.len() > NAME_MAX {
         return Err(invalid(format!("name must be 1-{NAME_MAX} characters")));
@@ -260,11 +268,7 @@ pub(crate) async fn cluster_create(
     (status = 422, body = ErrorEnvelope),
     (status = 502, description = "`cluster_unreachable`", body = ErrorEnvelope),
     (status = 501, description = "`cluster_unavailable`", body = ErrorEnvelope)))]
-pub(crate) async fn cluster_join(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<JoinClusterRequest>,
-) -> R {
+pub(crate) async fn cluster_join(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<JoinClusterRequest>) -> R {
     a.require_operator()?;
     if b.token.is_empty() || b.token.len() > TOKEN_MAX {
         return Err(invalid("token is required"));
@@ -295,7 +299,8 @@ pub(crate) async fn cluster_leave(State(s): State<ApiState>, a: Auth) -> R {
 }
 
 #[utoipa::path(get, path = "/v1/cluster/nodes", tag = "cluster", responses(
-    (status = 200, description = "`NodeView[]`", body = Object), (status = 403, body = ErrorEnvelope)))]
+    (status = 200, description = "`NodeView[]`", body = Vec<Object>), (status = 403, body = ErrorEnvelope),
+    (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope)))]
 pub(crate) async fn nodes_list(State(s): State<ApiState>, a: Auth) -> R {
     a.require_operator()?;
     let nodes = s.cluster.nodes().await.map_err(|e| Reply(cluster_error(&s, e)))?;
@@ -356,11 +361,7 @@ pub(crate) async fn nodes_delete(
     (status = 403, body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 422, body = ErrorEnvelope), (status = 503, description = "`no_quorum`, `not_leader`", body = ErrorEnvelope)))]
-pub(crate) async fn tokens_issue(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<JoinTokenRequest>,
-) -> R {
+pub(crate) async fn tokens_issue(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<JoinTokenRequest>) -> R {
     a.require_operator()?;
     if b.ttl_secs.is_some_and(|t| t == 0 || t > TTL_MAX) {
         return Err(invalid(format!("ttl_secs must be 1-{TTL_MAX}")));
@@ -387,11 +388,7 @@ pub(crate) async fn tokens_issue(
     (status = 200, description = "`ClusterSettings`", body = Object), (status = 403, body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 422, body = ErrorEnvelope), (status = 503, description = "`no_quorum`, `not_leader`", body = ErrorEnvelope)))]
-pub(crate) async fn settings_put(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<ClusterSettingsPatch>,
-) -> R {
+pub(crate) async fn settings_put(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<ClusterSettingsPatch>) -> R {
     a.require_operator()?;
     if b.heartbeat_ms.is_some() || b.election_timeout_ms.is_some() {
         let cur = s.cluster.view().await.settings;
@@ -422,11 +419,7 @@ pub(crate) async fn settings_put(
     (status = 404, description = "`node_not_found`", body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 422, body = ErrorEnvelope), (status = 503, description = "`no_quorum`, `not_leader`", body = ErrorEnvelope)))]
-pub(crate) async fn leader_transfer(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<TransferRequest>,
-) -> R {
+pub(crate) async fn leader_transfer(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<TransferRequest>) -> R {
     a.require_operator()?;
     check_node_id(&b.node_id)?;
     let id = b.node_id.clone();
@@ -440,11 +433,7 @@ pub(crate) async fn leader_transfer(
     (status = 404, description = "`node_not_found`", body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 422, description = "`validation_failed`, `confirmation_mismatch` (`confirm` must be `PROMOTE <node_id>`)", body = ErrorEnvelope)))]
-pub(crate) async fn cluster_promote(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiJson(b): ApiJson<PromoteRequest>,
-) -> R {
+pub(crate) async fn cluster_promote(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<PromoteRequest>) -> R {
     a.require_operator()?;
     check_node_id(&b.node_id)?;
     if b.confirm != format!("PROMOTE {}", b.node_id) {
@@ -469,23 +458,15 @@ pub(crate) struct EventsQuery {
 }
 
 #[utoipa::path(get, path = "/v1/cluster/events", tag = "cluster", params(EventsQuery), responses(
-    (status = 200, description = "`ClusterEvent[]`, newest first", body = Object),
+    (status = 200, description = "`ClusterEvent[]`, newest first", body = Vec<Object>),
     (status = 403, body = ErrorEnvelope), (status = 422, body = ErrorEnvelope)))]
-pub(crate) async fn events_list(
-    State(s): State<ApiState>,
-    a: Auth,
-    ApiQuery(q): ApiQuery<EventsQuery>,
-) -> R {
+pub(crate) async fn events_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery<EventsQuery>) -> R {
     a.require_operator()?;
     let limit = q.limit.unwrap_or(EVENTS_DEFAULT);
     if !(1..=EVENTS_MAX).contains(&limit) {
         return Err(invalid(format!("limit must be 1-{EVENTS_MAX}")));
     }
-    let events = s
-        .cluster
-        .events(limit)
-        .await
-        .map_err(|e| Reply(cluster_error(&s, e)))?;
+    let events = s.cluster.events(limit).await.map_err(|e| Reply(cluster_error(&s, e)))?;
     Ok(Json(events).into_response())
 }
 

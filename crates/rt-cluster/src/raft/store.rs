@@ -15,8 +15,8 @@ use openraft::entry::RaftEntry;
 use openraft::storage::{EntryResponder, IOFlushed, LogState, RaftLogStorage, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::type_config::alias::{EntryOf, LogIdOf, SnapshotMetaOf, SnapshotOf, StoredMembershipOf, VoteOf};
 use openraft::{EntryPayload, OptionalSend, RaftLogReader};
-use rusqlite::{params, Connection, OptionalExtension};
 use rt_types::cluster::{ClusterView, Epoch, NodeView};
+use rusqlite::{params, Connection, OptionalExtension};
 
 use super::{Reply, StateMachine, TypeConfig};
 use crate::ClusterError;
@@ -54,8 +54,10 @@ impl LogStore {
     pub fn open(dir: &Path) -> Result<Self, ClusterError> {
         std::fs::create_dir_all(dir)?;
         let conn = Connection::open(dir.join("cluster.db")).map_err(|e| ClusterError::Internal(e.to_string()))?;
-        conn.pragma_update(None, "journal_mode", "WAL").map_err(|e| ClusterError::Internal(e.to_string()))?;
-        conn.pragma_update(None, "synchronous", "FULL").map_err(|e| ClusterError::Internal(e.to_string()))?;
+        conn.pragma_update(None, "journal_mode", "WAL")
+            .map_err(|e| ClusterError::Internal(e.to_string()))?;
+        conn.pragma_update(None, "synchronous", "FULL")
+            .map_err(|e| ClusterError::Internal(e.to_string()))?;
         Self::init(conn)
     }
 
@@ -66,8 +68,11 @@ impl LogStore {
     }
 
     fn init(conn: Connection) -> Result<Self, ClusterError> {
-        conn.execute_batch(SCHEMA).map_err(|e| ClusterError::Internal(e.to_string()))?;
-        Ok(Self { conn: Arc::new(Mutex::new(conn)) })
+        conn.execute_batch(SCHEMA)
+            .map_err(|e| ClusterError::Internal(e.to_string()))?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Connection> {
@@ -112,7 +117,9 @@ impl LogStore {
     fn load_snapshot(&self) -> Result<Option<(SnapshotMetaOf<TypeConfig>, Vec<u8>)>, io::Error> {
         let conn = self.lock();
         let row: Option<(Vec<u8>, Vec<u8>)> = conn
-            .query_row("SELECT meta, data FROM snapshot WHERE id = 1", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_row("SELECT meta, data FROM snapshot WHERE id = 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
             .optional()
             .map_err(io_err)?;
         row.map(|(m, d)| Ok((from_json(&m)?, d))).transpose()
@@ -145,8 +152,12 @@ impl RaftLogReader<TypeConfig> for LogStore {
     ) -> Result<Vec<EntryOf<TypeConfig>>, io::Error> {
         let (lo, hi) = bounds_to_i64(&range);
         let conn = self.lock();
-        let mut stmt = conn.prepare_cached("SELECT entry FROM log WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx").map_err(io_err)?;
-        let rows = stmt.query_map(params![lo, hi], |r| r.get::<_, Vec<u8>>(0)).map_err(io_err)?;
+        let mut stmt = conn
+            .prepare_cached("SELECT entry FROM log WHERE idx >= ?1 AND idx <= ?2 ORDER BY idx")
+            .map_err(io_err)?;
+        let rows = stmt
+            .query_map(params![lo, hi], |r| r.get::<_, Vec<u8>>(0))
+            .map_err(io_err)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(from_json(&row.map_err(io_err)?)?);
@@ -174,7 +185,10 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             Some(b) => Some(from_json::<EntryOf<TypeConfig>>(&b)?.log_id()),
             None => last_purged_log_id.clone(),
         };
-        Ok(LogState { last_purged_log_id, last_log_id })
+        Ok(LogState {
+            last_purged_log_id,
+            last_log_id,
+        })
     }
 
     async fn get_log_reader(&mut self) -> Self::LogReader {
@@ -230,13 +244,19 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             Some(id) => i64::try_from(id.index).map_err(io_err)?,
             None => -1,
         };
-        self.lock().execute("DELETE FROM log WHERE idx > ?1", params![keep]).map(|_| ()).map_err(io_err)
+        self.lock()
+            .execute("DELETE FROM log WHERE idx > ?1", params![keep])
+            .map(|_| ())
+            .map_err(io_err)
     }
 
     async fn purge(&mut self, log_id: LogIdOf<TypeConfig>) -> Result<(), io::Error> {
         let upto = i64::try_from(log_id.index).map_err(io_err)?;
         self.put_meta("last_purged", &Some(&log_id))?;
-        self.lock().execute("DELETE FROM log WHERE idx <= ?1", params![upto]).map(|_| ()).map_err(io_err)
+        self.lock()
+            .execute("DELETE FROM log WHERE idx <= ?1", params![upto])
+            .map(|_| ())
+            .map_err(io_err)
     }
 }
 
@@ -273,7 +293,10 @@ impl SmHandle {
             inner.membership = meta.last_membership.clone();
             inner.snapshot = Some((meta, data));
         }
-        Ok(Self { inner: Arc::new(Mutex::new(inner)), store })
+        Ok(Self {
+            inner: Arc::new(Mutex::new(inner)),
+            store,
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, SmInner> {
@@ -312,7 +335,10 @@ impl RaftSnapshotBuilder<TypeConfig> for SmHandle {
     async fn build_snapshot(&mut self) -> Result<SnapshotOf<TypeConfig, Vec<u8>>, io::Error> {
         let (meta, data) = {
             let g = self.lock();
-            let meta = SnapshotMetaOf::<TypeConfig> { last_log_id: g.last_applied.clone(), last_membership: g.membership.clone() };
+            let meta = SnapshotMetaOf::<TypeConfig> {
+                last_log_id: g.last_applied.clone(),
+                last_membership: g.membership.clone(),
+            };
             (meta, g.sm.snapshot())
         };
         self.store.save_snapshot(&meta, &data)?;
@@ -325,13 +351,17 @@ impl RaftStateMachine<TypeConfig> for SmHandle {
     type SnapshotData = Vec<u8>;
     type SnapshotBuilder = Self;
 
-    async fn applied_state(&mut self) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
+    async fn applied_state(
+        &mut self,
+    ) -> Result<(Option<LogIdOf<TypeConfig>>, StoredMembershipOf<TypeConfig>), io::Error> {
         let g = self.lock();
         Ok((g.last_applied.clone(), g.membership.clone()))
     }
 
     async fn apply<Strm>(&mut self, mut entries: Strm) -> Result<(), io::Error>
-    where Strm: futures_util::Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend {
+    where
+        Strm: futures_util::Stream<Item = Result<EntryResponder<TypeConfig>, io::Error>> + Unpin + OptionalSend,
+    {
         while let Some(item) = entries.next().await {
             let (entry, responder) = item?;
             let log_id = entry.log_id();
@@ -359,7 +389,11 @@ impl RaftStateMachine<TypeConfig> for SmHandle {
         self.clone()
     }
 
-    async fn install_snapshot(&mut self, meta: &SnapshotMetaOf<TypeConfig>, snapshot: Vec<u8>) -> Result<(), io::Error> {
+    async fn install_snapshot(
+        &mut self,
+        meta: &SnapshotMetaOf<TypeConfig>,
+        snapshot: Vec<u8>,
+    ) -> Result<(), io::Error> {
         let sm = StateMachine::restore(&snapshot).map_err(io_err)?;
         self.store.save_snapshot(meta, &snapshot)?;
         let mut g = self.lock();
@@ -371,6 +405,10 @@ impl RaftStateMachine<TypeConfig> for SmHandle {
     }
 
     async fn get_current_snapshot(&mut self) -> Result<Option<SnapshotOf<TypeConfig, Vec<u8>>>, io::Error> {
-        Ok(self.lock().snapshot.clone().map(|(meta, snapshot)| openraft::storage::Snapshot { meta, snapshot }))
+        Ok(self
+            .lock()
+            .snapshot
+            .clone()
+            .map(|(meta, snapshot)| openraft::storage::Snapshot { meta, snapshot }))
     }
 }

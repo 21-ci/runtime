@@ -8,9 +8,7 @@ use rt_cluster::peer::{cert_pem_sha256, PeerClient, HEARTBEAT_PATH, JOIN_PATH, L
 use rt_cluster::raft::{RaftCommand, StateMachine};
 use rt_cluster::{ClusterError, ClusterNode};
 use rt_config::ClusterConfig;
-use rt_types::cluster::{
-    CreateClusterRequest, JoinClusterRequest, JoinTokenRequest, NodeRole, NodeState, NodeView,
-};
+use rt_types::cluster::{CreateClusterRequest, JoinClusterRequest, JoinTokenRequest, NodeRole, NodeState, NodeView};
 
 fn view(id: &str) -> NodeView {
     NodeView {
@@ -44,7 +42,9 @@ fn removed_node_id_can_never_be_added_again_even_after_snapshot_restore() {
     let mut restored = StateMachine::restore(&sm.snapshot()).unwrap();
     assert!(restored.is_revoked("a"));
     assert!(restored.apply(RaftCommand::AddNode { node: view("a") }).is_err());
-    restored.apply(RaftCommand::AddNode { node: view("b") }).expect("other ids still join");
+    restored
+        .apply(RaftCommand::AddNode { node: view("b") })
+        .expect("other ids still join");
 }
 
 fn cfg(allow_loopback: bool) -> ClusterConfig {
@@ -66,7 +66,14 @@ struct Pair {
 }
 
 async fn token(leader: &ClusterNode, role: NodeRole) -> String {
-    leader.issue_token(JoinTokenRequest { role, ttl_secs: Some(900) }).await.expect("token").token
+    leader
+        .issue_token(JoinTokenRequest {
+            role,
+            ttl_secs: Some(900),
+        })
+        .await
+        .expect("token")
+        .token
 }
 
 fn join_req(token: String, peer: SocketAddr) -> JoinClusterRequest {
@@ -95,16 +102,32 @@ async fn pair(role: NodeRole) -> Pair {
         .await
         .expect("create");
     let leader_peer = leader.serve_peers("127.0.0.1:0".parse().unwrap()).await.expect("peers");
-    let joiner = ClusterNode::open(joiner_dir.path(), &cfg(true)).await.expect("open joiner");
+    let joiner = ClusterNode::open(joiner_dir.path(), &cfg(true))
+        .await
+        .expect("open joiner");
     let tok = token(&leader, role).await;
     let joined = joiner.join(join_req(tok, leader_peer)).await.expect("join");
     let (leader_id, joiner_id) = (leader.view().node_id, joined.node_id);
     let deadline = Instant::now() + Duration::from_secs(20);
-    while !leader.nodes().await.unwrap().iter().any(|n| n.id == joiner_id && n.state == NodeState::Up) {
+    while !leader
+        .nodes()
+        .await
+        .unwrap()
+        .iter()
+        .any(|n| n.id == joiner_id && n.state == NodeState::Up)
+    {
         assert!(Instant::now() < deadline, "joiner never became Up");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    Pair { leader_dir, joiner_dir, leader, joiner, leader_peer, leader_id, joiner_id }
+    Pair {
+        leader_dir,
+        joiner_dir,
+        leader,
+        joiner,
+        leader_peer,
+        leader_id,
+        joiner_id,
+    }
 }
 
 /// A client presenting the joiner's own member certificate.
@@ -139,11 +162,18 @@ async fn removed_member_certificate_is_refused_and_id_cannot_rejoin() {
     // The same node id with a fresh token is refused too.
     let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("cluster")).unwrap();
-    std::fs::copy(p.joiner_dir.path().join("cluster/node_id"), dir.path().join("cluster/node_id")).unwrap();
+    std::fs::copy(
+        p.joiner_dir.path().join("cluster/node_id"),
+        dir.path().join("cluster/node_id"),
+    )
+    .unwrap();
     let again = ClusterNode::open(dir.path(), &cfg(true)).await.unwrap();
     assert_eq!(again.view().node_id, p.joiner_id);
     let tok = token(&p.leader, NodeRole::Replica).await;
-    let err = again.join(join_req(tok, p.leader_peer)).await.expect_err("rejoin must fail");
+    let err = again
+        .join(join_req(tok, p.leader_peer))
+        .await
+        .expect_err("rejoin must fail");
     assert!(err.to_string().contains("removed"), "{err}");
     let _ = &p.leader_dir;
 }
@@ -154,14 +184,22 @@ async fn member_cannot_evict_another_member_or_force_a_promotion() {
     let client = member_client(&p).await;
     let addr = p.leader_peer.to_string();
 
-    let evict: Result<serde_json::Value, _> =
-        client.post_json(&addr, LEAVE_PATH, &serde_json::json!({ "node_id": p.leader_id })).await;
+    let evict: Result<serde_json::Value, _> = client
+        .post_json(&addr, LEAVE_PATH, &serde_json::json!({ "node_id": p.leader_id }))
+        .await;
     assert!(matches!(evict, Err(ClusterError::Invalid(_))), "got {evict:?}");
 
     let promote: Result<serde_json::Value, _> = client
-        .post_json(&addr, "/peer/v1/promote", &serde_json::json!({ "node_id": p.leader_id }))
+        .post_json(
+            &addr,
+            "/peer/v1/promote",
+            &serde_json::json!({ "node_id": p.leader_id }),
+        )
         .await;
-    assert!(matches!(promote, Err(ClusterError::Invalid(_))), "a replica cannot request a promotion: {promote:?}");
+    assert!(
+        matches!(promote, Err(ClusterError::Invalid(_))),
+        "a replica cannot request a promotion: {promote:?}"
+    );
     assert!(p.leader.is_leader());
     assert!(p.leader.nodes().await.unwrap().iter().any(|n| n.id == p.joiner_id));
     let _ = &p.joiner;
@@ -200,8 +238,14 @@ async fn loopback_join_target_is_refused_with_generic_error() {
     let tok = token(&p.leader, NodeRole::Replica).await;
     let dir = tempfile::tempdir().unwrap();
     let strict = ClusterNode::open(dir.path(), &cfg(false)).await.unwrap();
-    let err = strict.join(join_req(tok, p.leader_peer)).await.expect_err("loopback must be refused");
+    let err = strict
+        .join(join_req(tok, p.leader_peer))
+        .await
+        .expect_err("loopback must be refused");
     assert_eq!(err.code(), "cluster_unreachable");
-    assert!(!err.to_string().contains(&p.leader_peer.port().to_string()), "address leaked: {err}");
+    assert!(
+        !err.to_string().contains(&p.leader_peer.port().to_string()),
+        "address leaked: {err}"
+    );
     let _ = &p.joiner;
 }

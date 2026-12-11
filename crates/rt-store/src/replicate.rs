@@ -164,10 +164,13 @@ fn split_pages(bytes: &[u8]) -> Result<(u32, Vec<Vec<u8>>), ReplicaError> {
     }
     let raw = u16::from_be_bytes([bytes[16], bytes[17]]);
     let page_size = if raw == 1 { 65536 } else { u32::from(raw) };
-    if page_size < 512 || !page_size.is_power_of_two() || bytes.len() % page_size as usize != 0 {
+    if page_size < 512 || !page_size.is_power_of_two() || !bytes.len().is_multiple_of(page_size as usize) {
         return Err(ReplicaError::Invalid("database size is not a whole number of pages"));
     }
-    Ok((page_size, bytes.chunks(page_size as usize).map(<[u8]>::to_vec).collect()))
+    Ok((
+        page_size,
+        bytes.chunks(page_size as usize).map(<[u8]>::to_vec).collect(),
+    ))
 }
 
 /// Follower side: applies segments of one service into its local, read-only `data.db`.

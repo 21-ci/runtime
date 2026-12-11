@@ -25,9 +25,9 @@ use futures_util::stream::{FuturesUnordered, StreamExt};
 use parking_lot::Mutex;
 use rt_sched::{BoxFuture, Clock, Scheduler};
 use rt_sec::PlanSource;
+use rt_types::cluster::Epoch;
 use rt_types::{Schedule, ScheduleId, ScheduleKind, TenantId, TriggerKind, UnixMs};
 use thiserror::Error;
-use rt_types::cluster::Epoch;
 use tokio::sync::Notify;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -564,7 +564,10 @@ impl ScheduleEngine {
     /// recorded, so the slot must not fire again.
     fn claim_fire(&self, schedule: &Schedule, sched_ms: UnixMs) -> bool {
         let Some(ledger) = &self.ledger else { return true };
-        let next = next_fire(&schedule.kind, sched_ms).ok().flatten().unwrap_or(i64::MAX / 2);
+        let next = next_fire(&schedule.kind, sched_ms)
+            .ok()
+            .flatten()
+            .unwrap_or(i64::MAX / 2);
         ledger.claim(&fire_id(schedule.id, sched_ms), next)
     }
 

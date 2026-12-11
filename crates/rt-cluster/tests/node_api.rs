@@ -13,8 +13,8 @@ use rt_cluster::token::{check_fresh, decode, encode, new_secret};
 use rt_cluster::{ClusterError, ClusterNode};
 use rt_config::ClusterConfig;
 use rt_types::cluster::{
-    ClusterMode, ClusterSettings, ClusterSettingsPatch, CreateClusterRequest, JoinClusterRequest,
-    JoinTokenBody, JoinTokenRequest, NodePatch, NodeRole, NodeState, PromoteRequest, JOIN_TOKEN_PREFIX,
+    ClusterMode, ClusterSettings, ClusterSettingsPatch, CreateClusterRequest, JoinClusterRequest, JoinTokenBody,
+    JoinTokenRequest, NodePatch, NodeRole, NodeState, PromoteRequest, JOIN_TOKEN_PREFIX,
 };
 use std::net::SocketAddr;
 use std::path::Path;
@@ -85,8 +85,15 @@ async fn create_makes_single_member_leader() {
     assert_eq!(view.voters, 1);
     assert_eq!(view.leader_id.as_deref(), Some(view.node_id.as_str()));
     assert!(view.has_quorum);
-    assert!(view.epoch.0 >= 1, "epoch must be bumped by the first leadership, got {:?}", view.epoch);
-    assert!(view.warning.is_none(), "single voter must not raise the two-voter warning");
+    assert!(
+        view.epoch.0 >= 1,
+        "epoch must be bumped by the first leadership, got {:?}",
+        view.epoch
+    );
+    assert!(
+        view.warning.is_none(),
+        "single voter must not raise the two-voter warning"
+    );
     assert_eq!(view.settings, ClusterSettings::default());
     assert!(node.is_leader());
     assert_eq!(node.leader_addr().as_deref(), Some("127.0.0.1:7946"));
@@ -116,7 +123,10 @@ async fn issue_token_on_leader_returns_verifiable_rtc1_token() {
     let before = now_secs();
 
     let resp = node
-        .issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: Some(900) })
+        .issue_token(JoinTokenRequest {
+            role: NodeRole::Voter,
+            ttl_secs: Some(900),
+        })
         .await
         .expect("issue token");
     assert!(resp.token.starts_with(JOIN_TOKEN_PREFIX));
@@ -125,22 +135,39 @@ async fn issue_token_on_leader_returns_verifiable_rtc1_token() {
     assert_eq!(body.v, 1);
     assert_eq!(body.role, NodeRole::Voter);
     assert_eq!(Some(body.cluster_id.clone()), view.cluster_id);
-    assert!(body.seeds.iter().any(|s| s == "127.0.0.1:7946"), "seeds {:?}", body.seeds);
-    assert!(is_lower_hex_64(&body.ca_sha256), "ca_sha256 must be lowercase hex sha256, got {:?}", body.ca_sha256);
+    assert!(
+        body.seeds.iter().any(|s| s == "127.0.0.1:7946"),
+        "seeds {:?}",
+        body.seeds
+    );
+    assert!(
+        is_lower_hex_64(&body.ca_sha256),
+        "ca_sha256 must be lowercase hex sha256, got {:?}",
+        body.ca_sha256
+    );
     assert_eq!(resp.expires_at, body.expires_at);
-    assert!(body.expires_at >= before + 900 && body.expires_at <= now_secs() + 900, "ttl 900 honoured");
+    assert!(
+        body.expires_at >= before + 900 && body.expires_at <= now_secs() + 900,
+        "ttl 900 honoured"
+    );
     check_fresh(&body, now_secs()).expect("fresh token passes check_fresh");
 
     // Every issue draws a fresh one-time secret.
     let second = node
-        .issue_token(JoinTokenRequest { role: NodeRole::Witness, ttl_secs: None })
+        .issue_token(JoinTokenRequest {
+            role: NodeRole::Witness,
+            ttl_secs: None,
+        })
         .await
         .expect("second token");
     let body2 = decode(&second.token).unwrap();
     assert_ne!(body.secret, body2.secret);
     assert_eq!(body2.role, NodeRole::Witness);
     let default_ttl = body2.expires_at - now_secs();
-    assert!(default_ttl > 800 && default_ttl <= 900, "default ttl is 900s, got {default_ttl}");
+    assert!(
+        default_ttl > 800 && default_ttl <= 900,
+        "default ttl is 900s, got {default_ttl}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -148,7 +175,11 @@ async fn issue_token_ttl_above_24h_is_invalid() {
     let dir = tempfile::tempdir().unwrap();
     let node = single_leader(dir.path()).await;
     let err = expect_err(
-        node.issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: Some(86_401) }).await,
+        node.issue_token(JoinTokenRequest {
+            role: NodeRole::Voter,
+            ttl_secs: Some(86_401),
+        })
+        .await,
     );
     assert_eq!(err.code(), "validation_failed", "got {err:?}");
 }
@@ -160,7 +191,14 @@ async fn patch_node_priority_above_100_is_invalid() {
     let id = node.view().node_id;
 
     let err = expect_err(
-        node.patch_node(&id, NodePatch { priority: Some(101), ..Default::default() }).await,
+        node.patch_node(
+            &id,
+            NodePatch {
+                priority: Some(101),
+                ..Default::default()
+            },
+        )
+        .await,
     );
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
     assert_eq!(err.code(), "validation_failed");
@@ -175,9 +213,15 @@ async fn patch_node_priority_100_is_applied() {
     let dir = tempfile::tempdir().unwrap();
     let node = single_leader(dir.path()).await;
     let id = node.view().node_id;
-    node.patch_node(&id, NodePatch { priority: Some(100), ..Default::default() })
-        .await
-        .expect("100 is the inclusive maximum");
+    node.patch_node(
+        &id,
+        NodePatch {
+            priority: Some(100),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("100 is the inclusive maximum");
     let me = node.nodes().await.unwrap().into_iter().find(|n| n.id == id).unwrap();
     assert_eq!(me.priority, 100);
 }
@@ -187,8 +231,14 @@ async fn patch_unknown_node_is_node_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let node = single_leader(dir.path()).await;
     let err = expect_err(
-        node.patch_node("01HNOSUCHNODE000000000000000", NodePatch { weight: Some(10), ..Default::default() })
-            .await,
+        node.patch_node(
+            "01HNOSUCHNODE000000000000000",
+            NodePatch {
+                weight: Some(10),
+                ..Default::default()
+            },
+        )
+        .await,
     );
     assert!(matches!(err, ClusterError::UnknownNode(_)), "got {err:?}");
     assert_eq!(err.code(), "node_not_found");
@@ -201,7 +251,11 @@ async fn put_settings_rejects_invalid_timing() {
 
     // heartbeat below 100 ms
     let e1 = expect_err(
-        node.put_settings(ClusterSettingsPatch { heartbeat_ms: Some(50), ..Default::default() }).await,
+        node.put_settings(ClusterSettingsPatch {
+            heartbeat_ms: Some(50),
+            ..Default::default()
+        })
+        .await,
     );
     assert_eq!(e1.code(), "validation_failed", "heartbeat 50: {e1:?}");
 
@@ -214,11 +268,19 @@ async fn put_settings_rejects_invalid_timing() {
         })
         .await,
     );
-    assert_eq!(e2.code(), "validation_failed", "election 200 with heartbeat 100: {e2:?}");
+    assert_eq!(
+        e2.code(),
+        "validation_failed",
+        "election 200 with heartbeat 100: {e2:?}"
+    );
 
     // election timeout above 60 s
     let e3 = expect_err(
-        node.put_settings(ClusterSettingsPatch { election_timeout_ms: Some(60_001), ..Default::default() }).await,
+        node.put_settings(ClusterSettingsPatch {
+            election_timeout_ms: Some(60_001),
+            ..Default::default()
+        })
+        .await,
     );
     assert_eq!(e3.code(), "validation_failed", "election 60001: {e3:?}");
 
@@ -251,9 +313,23 @@ async fn promote_with_wrong_confirm_is_confirmation_mismatch() {
     let node = single_leader(dir.path()).await;
     let id = node.view().node_id;
 
-    for confirm in [String::new(), format!("promote {id}"), format!("PROMOTE {id} "), "PROMOTE".to_string()] {
-        let err = expect_err(node.promote(PromoteRequest { node_id: id.clone(), confirm: confirm.clone() }).await);
-        assert!(matches!(err, ClusterError::ConfirmMismatch), "confirm {confirm:?} got {err:?}");
+    for confirm in [
+        String::new(),
+        format!("promote {id}"),
+        format!("PROMOTE {id} "),
+        "PROMOTE".to_string(),
+    ] {
+        let err = expect_err(
+            node.promote(PromoteRequest {
+                node_id: id.clone(),
+                confirm: confirm.clone(),
+            })
+            .await,
+        );
+        assert!(
+            matches!(err, ClusterError::ConfirmMismatch),
+            "confirm {confirm:?} got {err:?}"
+        );
         assert_eq!(err.code(), "confirmation_mismatch");
     }
 }
@@ -276,13 +352,25 @@ async fn events_limit_is_honoured_and_leader_change_recorded() {
     let dir = tempfile::tempdir().unwrap();
     let node = single_leader(dir.path()).await;
     let id = node.view().node_id;
-    node.patch_node(&id, NodePatch { weight: Some(40), ..Default::default() }).await.unwrap();
+    node.patch_node(
+        &id,
+        NodePatch {
+            weight: Some(40),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
 
     let one = node.events(1).await.expect("events");
     assert_eq!(one.len(), 1, "limit=1 returns exactly one event");
 
     let all = node.events(100).await.unwrap();
-    assert!(all.iter().any(|e| e.kind == "leader.changed"), "kinds: {:?}", all.iter().map(|e| &e.kind).collect::<Vec<_>>());
+    assert!(
+        all.iter().any(|e| e.kind == "leader.changed"),
+        "kinds: {:?}",
+        all.iter().map(|e| &e.kind).collect::<Vec<_>>()
+    );
 }
 
 // ---------- two-node join over loopback ----------
@@ -299,9 +387,18 @@ async fn leader_with_peers() -> Pair {
     let leader_dir = tempfile::tempdir().unwrap();
     let joiner_dir = tempfile::tempdir().unwrap();
     let leader = single_leader(leader_dir.path()).await;
-    let leader_peer = leader.serve_peers("127.0.0.1:0".parse().unwrap()).await.expect("peer listener");
+    let leader_peer = leader
+        .serve_peers("127.0.0.1:0".parse().unwrap())
+        .await
+        .expect("peer listener");
     let joiner = ClusterNode::open(joiner_dir.path(), &cfg()).await.expect("open joiner");
-    Pair { _leader_dir: leader_dir, _joiner_dir: joiner_dir, leader, joiner, leader_peer }
+    Pair {
+        _leader_dir: leader_dir,
+        _joiner_dir: joiner_dir,
+        leader,
+        joiner,
+        leader_peer,
+    }
 }
 
 fn join_req(token: String, leader_peer: SocketAddr) -> JoinClusterRequest {
@@ -317,7 +414,10 @@ fn join_req(token: String, leader_peer: SocketAddr) -> JoinClusterRequest {
 
 async fn voter_token(leader: &ClusterNode) -> String {
     leader
-        .issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: Some(900) })
+        .issue_token(JoinTokenRequest {
+            role: NodeRole::Voter,
+            ttl_secs: Some(900),
+        })
         .await
         .expect("issue token")
         .token
@@ -330,7 +430,10 @@ async fn peer_join_succeeds_and_joiner_follows_leader() {
 
     let joined = p.joiner.join(join_req(token, p.leader_peer)).await.expect("join");
     let leader_view = p.leader.view();
-    assert_eq!(joined.cluster_id, leader_view.cluster_id, "joiner adopts the leader's cluster id");
+    assert_eq!(
+        joined.cluster_id, leader_view.cluster_id,
+        "joiner adopts the leader's cluster id"
+    );
     assert_eq!(joined.node_id, p.joiner.view().node_id);
 
     let joiner_id = joined.node_id.clone();
@@ -353,9 +456,15 @@ async fn peer_join_succeeds_and_joiner_follows_leader() {
     let jv = p.joiner.view();
     assert_eq!(jv.leader_id, leader_view.leader_id, "joiner sees the same leader");
     assert!(!p.joiner.is_leader());
-    assert_eq!(p.joiner.leader_addr().as_deref(), Some(p.leader_peer.to_string().as_str()));
+    assert_eq!(
+        p.joiner.leader_addr().as_deref(),
+        Some(p.leader_peer.to_string().as_str())
+    );
     assert_eq!(jv.voters, 2);
-    assert!(jv.warning.is_some(), "two voters without a witness raise the auto-failover warning");
+    assert!(
+        jv.warning.is_some(),
+        "two voters without a witness raise the auto-failover warning"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -363,17 +472,26 @@ async fn join_token_cannot_be_reused() {
     let p = leader_with_peers().await;
     let token = p
         .leader
-        .issue_token(JoinTokenRequest { role: NodeRole::Replica, ttl_secs: Some(900) })
+        .issue_token(JoinTokenRequest {
+            role: NodeRole::Replica,
+            ttl_secs: Some(900),
+        })
         .await
         .unwrap()
         .token;
 
-    p.joiner.join(join_req(token.clone(), p.leader_peer)).await.expect("first join");
+    p.joiner
+        .join(join_req(token.clone(), p.leader_peer))
+        .await
+        .expect("first join");
 
     let other_dir = tempfile::tempdir().unwrap();
     let third = ClusterNode::open(other_dir.path(), &cfg()).await.unwrap();
     let err = expect_err(third.join(join_req(token, p.leader_peer)).await);
-    assert!(matches!(err, ClusterError::TokenRejected), "reuse must be rejected, got {err:?}");
+    assert!(
+        matches!(err, ClusterError::TokenRejected),
+        "reuse must be rejected, got {err:?}"
+    );
     assert_eq!(err.code(), "join_token_rejected");
 }
 
@@ -388,12 +506,18 @@ async fn join_with_mismatched_ca_pin_is_rejected() {
     let err = expect_err(p.joiner.join(join_req(tampered, p.leader_peer)).await);
     assert!(matches!(err, ClusterError::CaMismatch), "got {err:?}");
     assert_eq!(err.code(), "cluster_ca_mismatch");
-    assert!(p.joiner.view().cluster_id.is_none(), "a rejected join must not adopt any cluster");
+    assert!(
+        p.joiner.view().cluster_id.is_none(),
+        "a rejected join must not adopt any cluster"
+    );
     assert_eq!(p.joiner.view().mode, ClusterMode::Single);
 
     // The CA mismatch happens at TLS pinning, before the token is spent: the genuine token still works.
     let genuine = voter_token(&p.leader).await;
-    p.joiner.join(join_req(genuine, p.leader_peer)).await.expect("genuine token still joins");
+    p.joiner
+        .join(join_req(genuine, p.leader_peer))
+        .await
+        .expect("genuine token still joins");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -434,15 +558,40 @@ async fn follower_rejects_mutations_with_not_leader() {
     let leader_id = p.leader.view().node_id;
     let joiner_id = joined.node_id;
 
-    let err = expect_err(p.joiner.issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: None }).await);
+    let err = expect_err(
+        p.joiner
+            .issue_token(JoinTokenRequest {
+                role: NodeRole::Voter,
+                ttl_secs: None,
+            })
+            .await,
+    );
     match err {
         ClusterError::NotLeader { leader } => assert_eq!(leader.as_deref(), Some(leader_id.as_str())),
         other => panic!("expected NotLeader, got {other:?}"),
     }
-    assert_eq!(err_code_for_test(&p.joiner.issue_token(JoinTokenRequest { role: NodeRole::Voter, ttl_secs: None }).await), "not_leader");
+    assert_eq!(
+        err_code_for_test(
+            &p.joiner
+                .issue_token(JoinTokenRequest {
+                    role: NodeRole::Voter,
+                    ttl_secs: None
+                })
+                .await
+        ),
+        "not_leader"
+    );
 
     let err = expect_err(
-        p.joiner.patch_node(&joiner_id, NodePatch { priority: Some(10), ..Default::default() }).await,
+        p.joiner
+            .patch_node(
+                &joiner_id,
+                NodePatch {
+                    priority: Some(10),
+                    ..Default::default()
+                },
+            )
+            .await,
     );
     assert_eq!(err.code(), "not_leader");
 }

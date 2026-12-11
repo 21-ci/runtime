@@ -48,6 +48,9 @@ fn fence_observe_is_order_independent_under_concurrency() {
         h.join().expect("observer thread");
     }
 
-    assert!(fence.check(Epoch(99)).is_err(), "floor must be the maximum observed epoch");
+    assert!(
+        fence.check(Epoch(99)).is_err(),
+        "floor must be the maximum observed epoch"
+    );
     assert!(fence.check(Epoch(100)).is_ok());
 }

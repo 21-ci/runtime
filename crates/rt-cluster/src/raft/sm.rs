@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use rt_types::cluster::{
-    valid_priority, valid_timing, ClusterMode, ClusterSettings, ClusterView, Epoch, NodePatch, NodeRole,
-    NodeState, NodeView, CLUSTER_PROTOCOL_VERSION,
+    valid_priority, valid_timing, ClusterMode, ClusterSettings, ClusterView, Epoch, NodePatch, NodeRole, NodeState,
+    NodeView, CLUSTER_PROTOCOL_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
@@ -100,7 +100,10 @@ impl StateMachine {
                     return Err(ClusterError::Invalid(format!("node {} already exists", node.id)));
                 }
                 if self.revoked.contains(&node.id) {
-                    return Err(ClusterError::Invalid(format!("node {} was removed from the cluster", node.id)));
+                    return Err(ClusterError::Invalid(format!(
+                        "node {} was removed from the cluster",
+                        node.id
+                    )));
                 }
                 self.nodes.insert(node.id.clone(), node);
                 Ok(())
@@ -143,8 +146,13 @@ impl StateMachine {
                 Ok(())
             }
             RaftCommand::AddJoinToken { hash, role, expires_at } => {
-                self.tokens.retain(|_, t| t.expires_at.saturating_add(TOKEN_RETAIN_SECS) > expires_at);
-                self.tokens.entry(hex(&hash)).or_insert(TokenRecord { role, expires_at, burned: false });
+                self.tokens
+                    .retain(|_, t| t.expires_at.saturating_add(TOKEN_RETAIN_SECS) > expires_at);
+                self.tokens.entry(hex(&hash)).or_insert(TokenRecord {
+                    role,
+                    expires_at,
+                    burned: false,
+                });
                 Ok(())
             }
             RaftCommand::BurnJoinToken { hash, now_secs } => {
@@ -175,7 +183,10 @@ impl StateMachine {
         if let Some(w) = patch.weight {
             check_weight(w)?;
         }
-        let node = self.nodes.get_mut(id).ok_or_else(|| ClusterError::UnknownNode(id.to_string()))?;
+        let node = self
+            .nodes
+            .get_mut(id)
+            .ok_or_else(|| ClusterError::UnknownNode(id.to_string()))?;
         if let Some(p) = patch.priority {
             node.priority = p;
         }
@@ -286,7 +297,10 @@ impl StateMachine {
         let wire: SnapshotWire = serde_json::from_slice(bytes)
             .map_err(|e| ClusterError::Internal(format!("cluster snapshot is corrupt: {e}")))?;
         if wire.v != SNAPSHOT_VERSION {
-            return Err(ClusterError::Internal(format!("cluster snapshot version {} is unsupported", wire.v)));
+            return Err(ClusterError::Internal(format!(
+                "cluster snapshot version {} is unsupported",
+                wire.v
+            )));
         }
         Ok(Self {
             nodes: wire.nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),

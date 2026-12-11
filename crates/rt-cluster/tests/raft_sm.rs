@@ -26,9 +26,7 @@ use rt_cluster::raft::testing::Cluster;
 use rt_cluster::raft::{RaftCommand, StateMachine};
 use rt_cluster::token::{new_secret, secret_hash};
 use rt_cluster::ClusterError;
-use rt_types::cluster::{
-    ClusterSettings, ClusterSettingsPatch, Epoch, NodePatch, NodeRole, NodeState, NodeView,
-};
+use rt_types::cluster::{ClusterSettings, ClusterSettingsPatch, Epoch, NodePatch, NodeRole, NodeState, NodeView};
 
 fn node(id: &str, role: NodeRole, priority: u8) -> NodeView {
     NodeView {
@@ -53,8 +51,10 @@ fn node(id: &str, role: NodeRole, priority: u8) -> NodeView {
 }
 
 fn add(sm: &mut StateMachine, id: &str, role: NodeRole, priority: u8) {
-    sm.apply(RaftCommand::AddNode { node: node(id, role, priority) })
-        .expect("add node must succeed");
+    sm.apply(RaftCommand::AddNode {
+        node: node(id, role, priority),
+    })
+    .expect("add node must succeed");
 }
 
 // ---------- membership ----------
@@ -78,7 +78,9 @@ fn add_duplicate_node_is_rejected_and_keeps_original() {
     let mut sm = StateMachine::default();
     add(&mut sm, "a", NodeRole::Voter, 40);
     let err = sm
-        .apply(RaftCommand::AddNode { node: node("a", NodeRole::Replica, 90) })
+        .apply(RaftCommand::AddNode {
+            node: node("a", NodeRole::Replica, 90),
+        })
         .expect_err("duplicate id must be rejected");
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
     let a = sm.nodes().into_iter().find(|n| n.id == "a").expect("a still present");
@@ -90,7 +92,9 @@ fn add_duplicate_node_is_rejected_and_keeps_original() {
 fn add_node_with_priority_above_100_is_rejected() {
     let mut sm = StateMachine::default();
     let err = sm
-        .apply(RaftCommand::AddNode { node: node("a", NodeRole::Voter, 101) })
+        .apply(RaftCommand::AddNode {
+            node: node("a", NodeRole::Voter, 101),
+        })
         .expect_err("priority 101 must be rejected");
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
     assert!(sm.nodes().is_empty(), "rejected add must not leave a node behind");
@@ -100,9 +104,14 @@ fn add_node_with_priority_above_100_is_rejected() {
 fn remove_unknown_node_is_node_not_found() {
     let mut sm = StateMachine::default();
     let err = sm
-        .apply(RaftCommand::RemoveNode { node_id: "ghost".to_string() })
+        .apply(RaftCommand::RemoveNode {
+            node_id: "ghost".to_string(),
+        })
         .expect_err("removing unknown node must fail");
-    assert!(matches!(&err, ClusterError::UnknownNode(id) if id == "ghost"), "got {err:?}");
+    assert!(
+        matches!(&err, ClusterError::UnknownNode(id) if id == "ghost"),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -110,7 +119,10 @@ fn remove_node_drops_it_from_membership() {
     let mut sm = StateMachine::default();
     add(&mut sm, "a", NodeRole::Voter, 50);
     add(&mut sm, "b", NodeRole::Voter, 50);
-    sm.apply(RaftCommand::RemoveNode { node_id: "b".to_string() }).expect("remove");
+    sm.apply(RaftCommand::RemoveNode {
+        node_id: "b".to_string(),
+    })
+    .expect("remove");
     let ids: Vec<String> = sm.nodes().into_iter().map(|n| n.id).collect();
     assert_eq!(ids, vec!["a".to_string()]);
     assert_eq!(sm.snapshot_view("a").voters, 1);
@@ -122,7 +134,12 @@ fn patch_node_applies_priority_weight_drain_and_role() {
     add(&mut sm, "a", NodeRole::Voter, 50);
     sm.apply(RaftCommand::PatchNode {
         node_id: "a".to_string(),
-        patch: NodePatch { priority: Some(90), weight: Some(0), drain: Some(true), ..Default::default() },
+        patch: NodePatch {
+            priority: Some(90),
+            weight: Some(0),
+            drain: Some(true),
+            ..Default::default()
+        },
     })
     .expect("valid patch");
     let a = sm.nodes().into_iter().find(|n| n.id == "a").expect("a");
@@ -139,7 +156,10 @@ fn patch_node_priority_above_100_is_rejected_and_state_untouched() {
     let err = sm
         .apply(RaftCommand::PatchNode {
             node_id: "a".to_string(),
-            patch: NodePatch { priority: Some(101), ..Default::default() },
+            patch: NodePatch {
+                priority: Some(101),
+                ..Default::default()
+            },
         })
         .expect_err("priority 101 must be rejected");
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
@@ -153,7 +173,10 @@ fn patch_unknown_node_is_node_not_found() {
     let err = sm
         .apply(RaftCommand::PatchNode {
             node_id: "ghost".to_string(),
-            patch: NodePatch { weight: Some(10), ..Default::default() },
+            patch: NodePatch {
+                weight: Some(10),
+                ..Default::default()
+            },
         })
         .expect_err("patching unknown node must fail");
     assert!(matches!(err, ClusterError::UnknownNode(_)), "got {err:?}");
@@ -168,7 +191,11 @@ fn put_settings_with_invalid_timing_is_rejected_and_settings_unchanged() {
     // election timeout below 4 x heartbeat
     let err = sm
         .apply(RaftCommand::PutSettings {
-            patch: ClusterSettingsPatch { heartbeat_ms: Some(1000), election_timeout_ms: Some(2000), ..Default::default() },
+            patch: ClusterSettingsPatch {
+                heartbeat_ms: Some(1000),
+                election_timeout_ms: Some(2000),
+                ..Default::default()
+            },
         })
         .expect_err("invalid timing must be rejected");
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
@@ -180,7 +207,10 @@ fn put_settings_with_heartbeat_out_of_range_is_rejected() {
     let mut sm = StateMachine::default();
     let err = sm
         .apply(RaftCommand::PutSettings {
-            patch: ClusterSettingsPatch { heartbeat_ms: Some(50), ..Default::default() },
+            patch: ClusterSettingsPatch {
+                heartbeat_ms: Some(50),
+                ..Default::default()
+            },
         })
         .expect_err("heartbeat below 100 must be rejected");
     assert!(matches!(err, ClusterError::Invalid(_)), "got {err:?}");
@@ -212,9 +242,14 @@ fn put_settings_valid_patch_applies_only_present_fields() {
 fn join_token_burn_is_single_use() {
     let mut sm = StateMachine::default();
     let hash = secret_hash(&new_secret());
-    sm.apply(RaftCommand::AddJoinToken { hash, role: NodeRole::Voter, expires_at: 10_000 })
-        .expect("add token");
-    sm.apply(RaftCommand::BurnJoinToken { hash, now_secs: 100 }).expect("first burn succeeds");
+    sm.apply(RaftCommand::AddJoinToken {
+        hash,
+        role: NodeRole::Voter,
+        expires_at: 10_000,
+    })
+    .expect("add token");
+    sm.apply(RaftCommand::BurnJoinToken { hash, now_secs: 100 })
+        .expect("first burn succeeds");
     let err = sm
         .apply(RaftCommand::BurnJoinToken { hash, now_secs: 101 })
         .expect_err("second burn must fail");
@@ -235,8 +270,12 @@ fn burn_of_unknown_token_is_rejected() {
 fn expired_token_cannot_burn() {
     let mut sm = StateMachine::default();
     let hash = secret_hash(&new_secret());
-    sm.apply(RaftCommand::AddJoinToken { hash, role: NodeRole::Replica, expires_at: 1_000 })
-        .expect("add token");
+    sm.apply(RaftCommand::AddJoinToken {
+        hash,
+        role: NodeRole::Replica,
+        expires_at: 1_000,
+    })
+    .expect("add token");
     let err = sm
         .apply(RaftCommand::BurnJoinToken { hash, now_secs: 1_000 })
         .expect_err("token at expiry instant must not burn");
@@ -251,9 +290,14 @@ fn expired_token_cannot_burn() {
 fn burned_token_is_not_resurrected_by_snapshot_restore() {
     let mut sm = StateMachine::default();
     let hash = secret_hash(&new_secret());
-    sm.apply(RaftCommand::AddJoinToken { hash, role: NodeRole::Voter, expires_at: 10_000 })
-        .expect("add token");
-    sm.apply(RaftCommand::BurnJoinToken { hash, now_secs: 1 }).expect("burn");
+    sm.apply(RaftCommand::AddJoinToken {
+        hash,
+        role: NodeRole::Voter,
+        expires_at: 10_000,
+    })
+    .expect("add token");
+    sm.apply(RaftCommand::BurnJoinToken { hash, now_secs: 1 })
+        .expect("burn");
     let restored = StateMachine::restore(&sm.snapshot()).expect("restore");
     let mut restored = restored;
     let err = restored
@@ -269,7 +313,10 @@ fn bump_epoch_is_strictly_monotonic() {
     let mut sm = StateMachine::default();
     let mut last = sm.epoch();
     for _ in 0..5 {
-        sm.apply(RaftCommand::BumpEpoch { leader: "a".to_string() }).expect("bump");
+        sm.apply(RaftCommand::BumpEpoch {
+            leader: "a".to_string(),
+        })
+        .expect("bump");
         let now = sm.epoch();
         assert!(now > last, "epoch must strictly increase: {last:?} -> {now:?}");
         last = now;
@@ -280,8 +327,14 @@ fn bump_epoch_is_strictly_monotonic() {
 #[test]
 fn epoch_never_decreases_across_snapshot_restore() {
     let mut sm = StateMachine::default();
-    sm.apply(RaftCommand::BumpEpoch { leader: "a".to_string() }).expect("bump");
-    sm.apply(RaftCommand::BumpEpoch { leader: "b".to_string() }).expect("bump");
+    sm.apply(RaftCommand::BumpEpoch {
+        leader: "a".to_string(),
+    })
+    .expect("bump");
+    sm.apply(RaftCommand::BumpEpoch {
+        leader: "b".to_string(),
+    })
+    .expect("bump");
     let before: Epoch = sm.epoch();
     let restored = StateMachine::restore(&sm.snapshot()).expect("restore");
     assert_eq!(restored.epoch(), before);
@@ -295,10 +348,16 @@ fn snapshot_restore_roundtrip_is_equal() {
     add(&mut sm, "a", NodeRole::Voter, 70);
     add(&mut sm, "w", NodeRole::Witness, 0);
     sm.apply(RaftCommand::PutSettings {
-        patch: ClusterSettingsPatch { auto_failover: Some(false), ..Default::default() },
+        patch: ClusterSettingsPatch {
+            auto_failover: Some(false),
+            ..Default::default()
+        },
     })
     .expect("settings");
-    sm.apply(RaftCommand::BumpEpoch { leader: "a".to_string() }).expect("bump");
+    sm.apply(RaftCommand::BumpEpoch {
+        leader: "a".to_string(),
+    })
+    .expect("bump");
     sm.apply(RaftCommand::AddJoinToken {
         hash: secret_hash("pending"),
         role: NodeRole::Replica,
@@ -314,7 +373,10 @@ fn snapshot_restore_roundtrip_is_equal() {
 #[test]
 fn restore_rejects_garbage_bytes() {
     let err = StateMachine::restore(b"\x00not a snapshot").expect_err("garbage must fail");
-    assert!(matches!(err, ClusterError::Internal(_) | ClusterError::Invalid(_)), "got {err:?}");
+    assert!(
+        matches!(err, ClusterError::Internal(_) | ClusterError::Invalid(_)),
+        "got {err:?}"
+    );
 }
 
 // ---------- witness / warning ----------
@@ -358,7 +420,11 @@ async fn three_voters_elect_one_leader() {
     assert!(cluster.ids().contains(&leader));
     for id in cluster.ids() {
         let view = cluster.view(&id).await;
-        assert_eq!(view.leader_id.as_deref(), Some(leader.as_str()), "node {id} must agree on leader");
+        assert_eq!(
+            view.leader_id.as_deref(),
+            Some(leader.as_str()),
+            "node {id} must agree on leader"
+        );
     }
     cluster.shutdown().await;
 }
@@ -377,7 +443,10 @@ async fn leader_kill_elects_new_leader_and_bumps_epoch() {
     assert!(survivors.contains(&new), "new leader must be a survivor");
 
     let new_epoch = cluster.view(&new).await.epoch;
-    assert!(new_epoch > old_epoch, "epoch must bump on leader change: {old_epoch:?} -> {new_epoch:?}");
+    assert!(
+        new_epoch > old_epoch,
+        "epoch must bump on leader change: {old_epoch:?} -> {new_epoch:?}"
+    );
     cluster.shutdown().await;
 }
 
