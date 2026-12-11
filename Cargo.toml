@@ -17,6 +17,7 @@ members = [
   "crates/rt-triggers",
   "crates/rt-api",
   "crates/rt-tls",
+  "crates/rt-cluster",
   "crates/rt-server",
   "crates/rt-testkit",
   "crates/rt-cli",
@@ -67,6 +68,7 @@ rt-exec-wasm = { path = "crates/rt-exec-wasm" }
 rt-triggers = { path = "crates/rt-triggers" }
 rt-api = { path = "crates/rt-api" }
 rt-tls = { path = "crates/rt-tls" }
+rt-cluster = { path = "crates/rt-cluster" }
 rt-server = { path = "crates/rt-server" }
 rt-testkit = { path = "crates/rt-testkit" }
 
@@ -96,6 +98,7 @@ tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring
 webpki-roots = "1.0.4"
 # ACME (crates/rt-tls): client only, ring provider (the one tokio-rustls uses); CSR through rcgen.
 instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+openraft = { version = "0.10.2", default-features = false, features = ["serde", "tokio-rt"] }
 rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
 rustls = { version = "0.23.40", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2.2.0"
