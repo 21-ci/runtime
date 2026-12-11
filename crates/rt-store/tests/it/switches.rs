@@ -642,7 +642,7 @@ async fn a_populated_v1_database_upgrades_in_place() {
     };
     // Back to the exact schema-1 shape, with the rows in place.
     let c = rusqlite::Connection::open(&path).expect("open");
-    c.execute_batch("DROP TABLE secret_refs; DROP TABLE pending_imports; DROP TABLE version_switches; DROP TABLE IF EXISTS backups; ALTER TABLE versions DROP COLUMN origin; ALTER TABLE versions DROP COLUMN migrations; ALTER TABLE versions DROP COLUMN migrations_sql; ALTER TABLE versions DROP COLUMN meta; ALTER TABLE versions DROP COLUMN activate_after_build; PRAGMA user_version = 1;")
+    c.execute_batch("DROP TABLE dns_records; DROP TABLE dns_zones; DROP TABLE node_secrets; DROP TABLE tls_certs; DROP TABLE asset_configs; DROP TABLE asset_manifests; DROP TABLE asset_uploads; DROP TABLE asset_blobs; DROP TABLE managed_consumers; ALTER TABLE hosts DROP COLUMN redirect_to; ALTER TABLE hosts DROP COLUMN managed_by; ALTER TABLE schedules DROP COLUMN managed_by; ALTER TABLE services DROP COLUMN compatibility_flags; ALTER TABLE services DROP COLUMN compatibility_date;  DROP TABLE secret_refs; DROP TABLE pending_imports; DROP TABLE version_switches; DROP TABLE IF EXISTS backups; ALTER TABLE versions DROP COLUMN origin; ALTER TABLE versions DROP COLUMN migrations; ALTER TABLE versions DROP COLUMN migrations_sql; ALTER TABLE versions DROP COLUMN meta; ALTER TABLE versions DROP COLUMN activate_after_build; PRAGMA user_version = 1;")
         .expect("downgrade");
     drop(c);
 

@@ -1515,6 +1515,7 @@ mod tests {
                 entry: "main.js".into(),
                 handler_form: rt_types::HandlerForm::B,
                 lock_digest: None,
+                compat_flags: Vec::new(),
                 modules: Vec::new(),
             },
             code_cache: None,

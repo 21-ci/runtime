@@ -82,6 +82,10 @@ pub fn pro_plan() -> Plan {
         log_retention_days: 0,
         max_fetches_per_call: 0,
         max_log_lines_per_call: 0,
+        assets_max_bytes: 1 << 30,
+        egress_tcp_ports: Vec::new(),
+        acme_max_certs: 100,
+        dns_max_zones: 0,
     }
 }
 

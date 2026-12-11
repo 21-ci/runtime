@@ -29,7 +29,7 @@ use crate::dto::{
     ApplyBody, ApplyChange, ApplyDomain, ApplyManifest, ApplyResult, HostView, PatchServiceBody, ScheduleBody,
     SetLiveBody, SetLiveQuery,
 };
-use crate::error::ApiError;
+use crate::error::{ApiError, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::{ApiState, ControlEvent};
 
@@ -768,7 +768,11 @@ async fn domain_views(s: &ApiState, svc: &Service, domains: &[ApplyDomain]) -> R
     Ok(out)
 }
 
-async fn apply(
+#[utoipa::path(post, path = "/v1/services/{s}/apply", tag = "services", params(("s" = String, Path, description = "service id or name"), ApplyQuery),
+    request_body = ApplyBody,
+    responses((status = 200, body = ApplyResult), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope),
+        (status = 409, body = ErrorEnvelope), (status = 422, body = ErrorEnvelope)))]
+pub(crate) async fn apply(
     State(s): State<ApiState>,
     a: Auth,
     Path(id): Path<String>,

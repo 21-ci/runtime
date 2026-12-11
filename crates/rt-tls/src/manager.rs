@@ -651,10 +651,10 @@ mod tests {
         let s = m.state("base.test").unwrap();
         assert_eq!(s.status, "failed");
         assert!(!m.resolver().has("base.test"));
-        assert_eq!(dirmock.hits_async().await, 1);
+        assert_eq!(dirmock.calls_async().await, 1);
         // Backoff: the next pass does not contact the CA again.
         m.tick().await;
-        assert_eq!(dirmock.hits_async().await, 1);
+        assert_eq!(dirmock.calls_async().await, 1);
     }
 
     #[tokio::test]

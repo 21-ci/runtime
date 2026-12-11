@@ -4216,7 +4216,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::tokens::tokens_create, crate::tokens::tokens_list, crate::tokens::tokens_delete,
         crate::projects::projects_create, crate::projects::projects_list, crate::projects::projects_get,
         crate::projects::projects_patch, crate::projects::projects_delete, crate::projects::environments_get,
-        services_create, services_list, services_get, services_patch, services_delete,
+        services_create, services_list, services_get, services_patch, services_delete, crate::apply::apply,
         versions_upload, versions_list, versions_get, versions_source, versions_rebuild, versions_build_logs, services_types,
         services_set_live, services_switch, switches_list, switches_get, switches_rollback,
         env_get, env_put, secrets_list, secrets_put, secrets_delete,

@@ -39,14 +39,6 @@ pub enum Template {
 }
 
 impl Template {
-    /// Templates driven by `21ci.toml` and `21ci deploy`.
-    pub fn is_project(self) -> bool {
-        !matches!(
-            self,
-            Template::Deno | Template::DenoKv | Template::WasmRust | Template::WasmJs
-        )
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
             Template::Deno => "deno",
