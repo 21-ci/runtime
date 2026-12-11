@@ -133,7 +133,7 @@ impl<'a, N: Node> Mcp<'a, N> {
     }
 }
 
-const ALL_TOOLS: [&str; 43] = [
+const ALL_TOOLS: [&str; 44] = [
     "whoami",
     "get_limits",
     "list_projects",
@@ -145,6 +145,7 @@ const ALL_TOOLS: [&str; 43] = [
     "get_service",
     "create_service",
     "update_service",
+    "apply_service",
     "delete_service",
     "deploy_from_url",
     "deploy_code",

@@ -511,10 +511,17 @@ mod tests {
 
     #[test]
     fn only_bundle_urls_and_the_embedded_schemes_resolve() {
-        for ok in ["std:kv", "rt:kv", "sdk:acme", "./lib.js", "https://cdn.example/x.js"] {
+        for ok in [
+            "std:kv",
+            "rt:kv",
+            "sdk:acme",
+            "./lib.js",
+            "https://cdn.example/x.js",
+            "node:fs",
+        ] {
             assert!(resolve_specifier(ok, "file:///main.js").is_ok(), "{ok}");
         }
-        for bad in ["node:fs", "npm:zod", "data:text/javascript,1", "ext:core/mod.js"] {
+        for bad in ["npm:zod", "data:text/javascript,1", "ext:core/mod.js"] {
             assert!(resolve_specifier(bad, "file:///main.js").is_err(), "{bad}");
         }
     }
