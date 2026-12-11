@@ -9,6 +9,7 @@ mod common;
 mod app;
 mod backup;
 mod branch;
+mod cluster;
 mod config_cmd;
 mod deploy_domains;
 mod env_secret;
