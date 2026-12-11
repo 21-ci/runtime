@@ -165,7 +165,7 @@ fn strict_auth(ctx: &AuthContext<'_>) -> Authorization {
 }
 
 /// Install what bounds a browse connection: the budget always, the authorizer for guest-written SQL.
-pub(crate) fn guard(c: &Connection, strict: bool, budget: Duration) -> Result<()> {
+pub(crate) fn guard(c: &mut Connection, strict: bool, budget: Duration) -> Result<()> {
     let deadline = Instant::now() + budget;
     c.progress_handler(PROGRESS_OPS, Some(move || Instant::now() >= deadline))?;
     c.pragma_update(None, "query_only", true)?;
@@ -262,7 +262,7 @@ pub(crate) fn query(c: &Connection, st: &SqlStatement, lim: BrowseLimits) -> Res
         return Err(StoreError::SqlNotReadonly);
     }
     let params = rusqlite::params_from_iter(st.args.iter().map(to_value));
-    let columns: Vec<String> = prep.column_names().into_iter().map(str::to_string).collect();
+    let columns: Vec<String> = prep.column_names().map(str::to_string).collect();
     let mut budget = ResultBudget {
         rows: lim.rows,
         bytes_left: lim.bytes,
