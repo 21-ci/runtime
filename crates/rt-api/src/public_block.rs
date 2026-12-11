@@ -520,4 +520,156 @@ mod tests {
         let (_, _, got) = n.call(Method::GET, &format!("/v1/services/{svc}"), Some(t), None).await;
         assert!(got.get("public_block").is_none());
     }
+
+    struct OneKey(rt_types::ApiKey);
+    impl rt_sec::KeyLookup for OneKey {
+        fn find(&self, id: rt_types::KeyId) -> Option<rt_types::ApiKey> {
+            (id == self.0.id).then(|| self.0.clone())
+        }
+    }
+
+    /// Send one control request as the tenant key `secret` (the test node's own authenticator knows only the root token).
+    async fn as_key(
+        n: &TestNode,
+        t: rt_types::TenantId,
+        secret: &str,
+        method: Method,
+        uri: &str,
+        body: Option<serde_json::Value>,
+    ) -> StatusCode {
+        let t = n.state.meta.list_keys(t).await.unwrap();
+        let key = t.into_iter().next().expect("key");
+        let mut state = n.state.clone();
+        state.auth = std::sync::Arc::new(rt_sec::DefaultAuthenticator::new(
+            None,
+            state.hasher.clone(),
+            std::sync::Arc::new(OneKey(key)),
+            std::sync::Arc::new(rt_sec::SystemClock),
+        ));
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {secret}"));
+        let body = match body {
+            Some(v) => {
+                req = req.header("content-type", "application/json");
+                AxBody::from(v.to_string())
+            }
+            None => AxBody::empty(),
+        };
+        crate::control_router(state)
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn a_key_access_service_is_blocked_publicly_but_not_on_the_internal_listener() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let url = format!("/v1/services/{svc}/public-block");
+        let (st, _, v) = n
+            .call(Method::PUT, &url, Some(t), Some(json!({"reason": "r", "level": "low"})))
+            .await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        route(&n, t, svc, Access::Key);
+        let r = hit(&n, Listener::Public).await;
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(r.headers()["x-rt-reason"], "service_blocked");
+        let internal = hit(&n, Listener::Internal).await;
+        assert_ne!(
+            internal.headers().get("x-rt-reason").map(|v| v.as_bytes()),
+            Some(&b"service_blocked"[..])
+        );
+    }
+
+    #[tokio::test]
+    async fn every_level_is_accepted_and_an_unknown_one_is_a_400() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let url = format!("/v1/services/{svc}/public-block");
+        for l in ["low", "medium", "high"] {
+            let (st, _, v) = n
+                .call(Method::PUT, &url, Some(t), Some(json!({"reason": "r", "level": l})))
+                .await;
+            assert_eq!(st, StatusCode::OK, "{v}");
+            assert_eq!(v["public_block"]["level"], l);
+        }
+        let (st, _, v) = n
+            .call(
+                Method::PUT,
+                &url,
+                Some(t),
+                Some(json!({"reason": "r", "level": "critical"})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+        let (_, _, got) = n.call(Method::GET, &format!("/v1/services/{svc}"), Some(t), None).await;
+        assert_eq!(got["public_block"]["level"], "high", "a refused level changes nothing");
+    }
+
+    #[tokio::test]
+    async fn setting_a_block_needs_services_write_and_stays_inside_the_tenant() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let other = tenant(&n, "beta").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let url = format!("/v1/services/{svc}/public-block");
+        let body = json!({"reason": "r", "level": "low"});
+
+        let (st, _, k) = n
+            .call(
+                Method::POST,
+                "/v1/keys",
+                Some(t),
+                Some(json!({"scopes": ["services:read"]})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{k}");
+        let secret = k["secret"].as_str().expect("secret").to_string();
+        assert_eq!(
+            as_key(&n, t, &secret, Method::PUT, &url, Some(body.clone())).await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            as_key(&n, t, &secret, Method::DELETE, &url, None).await,
+            StatusCode::FORBIDDEN
+        );
+
+        let (st, _, v) = n.call(Method::PUT, &url, Some(other), Some(body)).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+        let (st, _, v) = n.call(Method::DELETE, &url, Some(other), None).await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+        let (_, _, got) = n.call(Method::GET, &format!("/v1/services/{svc}"), Some(t), None).await;
+        assert!(got.get("public_block").is_none());
+    }
+
+    #[tokio::test]
+    async fn dependencies_of_another_tenant_or_an_unknown_version_are_404() {
+        let n = node().await;
+        let t = tenant(&n, "acme").await;
+        let other = tenant(&n, "beta").await;
+        let svc = service(&n, t, "app", json!({})).await;
+        let (st, _, v) = n
+            .call(
+                Method::GET,
+                &format!("/v1/services/{svc}/versions/1/dependencies"),
+                Some(other),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+        let (st, _, v) = n
+            .call(
+                Method::GET,
+                &format!("/v1/services/{svc}/versions/999/dependencies"),
+                Some(t),
+                None,
+            )
+            .await;
+        assert_eq!(st, StatusCode::NOT_FOUND, "{v}");
+    }
 }
