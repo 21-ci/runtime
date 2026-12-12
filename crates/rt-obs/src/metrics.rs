@@ -5,7 +5,7 @@
 //! services (OBS-07); the rest aggregate into `service="_other"`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use prometheus::{
@@ -277,6 +277,9 @@ pub struct Metrics {
     opts: MetricsOptions,
     /// Per-service request counts and the services that own a label (first come, up to top-N).
     service_traffic: Mutex<ServiceTraffic>,
+    /// Resolved `task_phase_seconds` children (kind idx x phase), filled on first use so a hot
+    /// task completion skips label hashing without creating series early.
+    phase_hists: [[OnceLock<Histogram>; 4]; TaskKind::COUNT],
     /// Scheduler counters seen at the previous `observe_sched` (per kind: steals, preemptions).
     sched_seen: Mutex<[(u64, u64); 3]>,
 }
@@ -656,6 +659,7 @@ impl Metrics {
             _gauge_vec: None,
             opts,
             service_traffic: Mutex::new(ServiceTraffic::default()),
+            phase_hists: Default::default(),
             sched_seen: Mutex::new([(0, 0); 3]),
         }))
     }
@@ -686,14 +690,13 @@ impl Metrics {
         if let Outcome::Rejected(reason) = outcome {
             self.admission_rejects_total.with_label_values(&[reason.reason()]).inc();
         }
-        for (phase, d) in [
-            ("queue", timings.queue),
-            ("wait_runtime", timings.wait_runtime),
-            ("init", timings.init),
-            ("exec", timings.exec),
-        ] {
-            self.task_phase_seconds
-                .with_label_values(&[k, phase])
+        let hists = &self.phase_hists[kind.idx()];
+        for (i, d) in [timings.queue, timings.wait_runtime, timings.init, timings.exec]
+            .into_iter()
+            .enumerate()
+        {
+            hists[i]
+                .get_or_init(|| self.task_phase_seconds.with_label_values(&[k, PHASES[i]]))
                 .observe(d.as_secs_f64());
         }
         if let (Some(requests), Some(durations)) = (&self.service_requests_total, &self.service_duration_seconds) {
