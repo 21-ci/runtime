@@ -460,6 +460,50 @@ async fn peer_join_succeeds_and_joiner_follows_leader() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn follower_nodes_include_all_members_reported_load() {
+    let p = leader_with_peers().await;
+    p.leader
+        .set_host_metrics(std::sync::Arc::new(|| (Some(12.5), Some(25.0))));
+    p.joiner
+        .set_host_metrics(std::sync::Arc::new(|| (Some(37.5), Some(50.0))));
+    let token = voter_token(&p.leader).await;
+    p.joiner.join(join_req(token, p.leader_peer)).await.unwrap();
+    p.joiner.serve_peers("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let third_dir = tempfile::tempdir().unwrap();
+    let third = ClusterNode::open(third_dir.path(), &cfg()).await.unwrap();
+    third.set_host_metrics(std::sync::Arc::new(|| (Some(62.5), Some(75.0))));
+    let token = voter_token(&p.leader).await;
+    let mut req = join_req(token, p.leader_peer);
+    req.advertise_addr = "127.0.0.1:7948".into();
+    third.join(req).await.unwrap();
+    third.serve_peers("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let expected = [
+        (p.leader.view().node_id, (Some(12.5), Some(25.0))),
+        (p.joiner.view().node_id, (Some(37.5), Some(50.0))),
+        (third.view().node_id, (Some(62.5), Some(75.0))),
+    ];
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let mut complete = true;
+        for member in [&p.leader, &p.joiner, &third] {
+            let nodes = member.nodes().await.unwrap();
+            complete &= expected
+                .iter()
+                .all(|(id, load)| nodes.iter().any(|n| &n.id == id && (n.cpu_pct, n.mem_pct) == *load));
+        }
+        if complete {
+            break;
+        }
+        assert!(Instant::now() < deadline, "followers never received all members' load");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(!p.joiner.is_leader());
+    assert!(!third.is_leader());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn join_token_cannot_be_reused() {
     let p = leader_with_peers().await;
     let token = p

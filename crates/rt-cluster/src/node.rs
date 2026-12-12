@@ -229,6 +229,9 @@ struct HeartbeatResp {
     ready: bool,
     is_leader: bool,
     leader_id: Option<String>,
+    /// Latest load reports, including the leader's own sample. Older peers omit this field.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    reported_load: HashMap<String, ReportedLoad>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -242,7 +245,7 @@ struct Empty {}
 // ---------------------------------------------------------------------------------------------
 // member
 
-/// Supplies `(cpu_pct, mem_pct)` of the host for heartbeats; `None` = unknown.
+/// Supplies `(cpu_pct, mem_pct)` in percent (0–100) for heartbeats; `None` = unknown.
 pub type HostMetrics = Arc<dyn Fn() -> (Option<f64>, Option<f64>) + Send + Sync>;
 
 type MetricsSlot = Mutex<Option<HostMetrics>>;
@@ -275,7 +278,7 @@ struct Member {
     last_failback: Mutex<Option<Instant>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     metrics: Arc<MetricsSlot>,
-    /// Last `(cpu_pct, mem_pct)` each peer reported in its heartbeat (leader only).
+    /// Latest peer load reports: collected directly by the leader and shared in heartbeat responses.
     reported: Mutex<HashMap<String, ReportedLoad>>,
 }
 
@@ -417,7 +420,12 @@ impl Member {
         let t = Instant::now();
         let call = self.client.post_json::<_, HeartbeatResp>(&addr, HEARTBEAT_PATH, &req);
         match tokio::time::timeout(Duration::from_secs(3), call).await {
-            Ok(Ok(_)) => *lock(&self.last_rtt) = Some(t.elapsed().as_secs_f64() * 1000.0),
+            Ok(Ok(resp)) => {
+                *lock(&self.last_rtt) = Some(t.elapsed().as_secs_f64() * 1000.0);
+                if resp.is_leader && !self.raft.is_leader() {
+                    *lock(&self.reported) = resp.reported_load;
+                }
+            }
             Ok(Err(e)) => tracing::debug!(error = %e, "heartbeat to leader failed"),
             Err(_) => tracing::debug!("heartbeat to leader timed out"),
         }
@@ -1572,6 +1580,7 @@ async fn h_heartbeat(
             ready: false,
             is_leader: false,
             leader_id: None,
+            reported_load: HashMap::new(),
         };
         return Ok((StatusCode::SERVICE_UNAVAILABLE, Json(body)));
     };
@@ -1589,10 +1598,18 @@ async fn h_heartbeat(
         drop(det);
         lock(&m.reported).insert(req.node_id.clone(), (req.cpu_pct, req.mem_pct));
     }
+    let reported_load = if lead {
+        let mut reports = lock(&m.reported).clone();
+        reports.insert(m.node_id.clone(), sample_metrics(&m.metrics));
+        reports
+    } else {
+        HashMap::new()
+    };
     let body = HeartbeatResp {
         ready: true,
         is_leader: lead,
         leader_id: m.raft.leader_id(),
+        reported_load,
     };
     Ok((StatusCode::OK, Json(body)))
 }
