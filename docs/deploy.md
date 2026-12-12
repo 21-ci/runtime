@@ -206,13 +206,83 @@ The directory must be empty or absent. A restore refuses a tampered or forged ar
 
 **Console binding.** If a console reaches the node through a binding, list `allowed_paths` one by one: `/v1/node/backups` and `/v1/node/backups/status`, never `/v1/node/*`. `*` spans segments, and would hand a console bug `…/archive` (the whole node's data) and `DELETE`.
 
+## Multi-node cluster
+
+Start with working single nodes, each with its own data directory and private peer address.
+This is **active-passive failover**, not distributed execution: the leader runs services;
+followers forward stateful requests and maintain replicated copies.
+
+### Quick start
+
+Use the root token for each node's control API. The
+[cluster API reference](api.md#cluster-op) lists request fields and response codes.
+OpenAPI currently describes these request bodies as generic objects; the runtime validates their fields.
+Do not expose the control API or peer listener publicly.
+
+1. On the first node, `POST /v1/cluster` with
+   `{"name":"production","advertise_addr":"<FIRST_PEER_HOST>:7946"}`.
+2. On its leader, `POST /v1/cluster/join-tokens` with `{"role":"voter","ttl_secs":600}`.
+   Copy the returned token securely: it is single-use and expires.
+3. On another node, `POST /v1/cluster/join` with
+   `{"token":"<JOIN_TOKEN>","advertise_addr":"<SECOND_PEER_HOST>:7946"}`.
+4. Check `GET /v1/cluster`, `GET /v1/cluster/nodes` and each node's
+   `GET /v1/node/ready` before sending traffic. Join is asynchronous (`202`).
+
+Use three voting members to tolerate one voter failure. Two voters require both for quorum.
+A `voter` holds data and can lead; a `replica` holds data without voting; a `witness` votes
+but holds no tenant data and cannot lead. A witness is not a replacement for a data replica.
+
+### Failover and data safety
+
+Normal election needs quorum. Higher-priority, healthy, caught-up nodes are preferred;
+the default priority is 50. To move leadership deliberately, use
+`POST /v1/cluster/leader/transfer` with `{"node_id":"<NODE_ID>"}`.
+
+Catalog writes wait for one polling data follower's acknowledgement, up to a bounded timeout.
+A timeout logs a warning but still returns success; without a polling data follower there is
+no acknowledgement wait. Invocation-side data writes replicate on a later pull. A successful
+request can therefore still be lost during failover. Keep backups and test recovery with your workload.
+
+`POST /v1/cluster/promote` is forced recovery, not a routine election. It requires
+`{"node_id":"<NODE_ID>","confirm":"PROMOTE <NODE_ID>"}` and may lose data.
+Fence the old leader before forced recovery; do not use promotion to bypass an unexplained partition.
+
+### Peer CA and certificate renewal
+
+Creation generates a cluster CA. Join tokens pin its SHA-256 fingerprint; peer traffic uses
+TLS with node certificates, and peer routes check membership. Keep `<data_dir>/cluster/`
+private and back it up securely: it contains private keys and membership state.
+
+The CA signing key remains on the creator, not every leader. Certificate signing can be
+routed to that holder after leadership moves. Keep the signing-key holder available:
+a new leader alone does not gain the CA key. Never copy node identities between members.
+
+Node leaf certificates renew automatically within 30 days of expiry. Renewal generates a
+new key and CSR, persists an authoritative `node-identity.json` bundle plus the PEM files,
+and reloads client/server TLS without restarting. Watch for `node certificate renewal failed`
+warnings. This is leaf renewal, not automatic CA rotation.
+
+### Streaming and health checks
+
+Forwarding uses one mTLS HTTP hop to the leader. Uploads and responses stream rather than
+waiting for the complete body; SSE streams and downloads are not cut off by the peer
+connection-establishment timeout. WebSocket upgrades are tunneled bidirectionally.
+A leader change can still interrupt an existing stream: reconnect at the application layer.
+
+A trusted `x-rt-hop` prevents forwarding loops; public clients cannot supply a trusted hop.
+`not_leader` and `no_quorum` return `503`, not redirects. Use `/v1/node/ready` for traffic
+readiness, and the optional `/v1/cluster/heartbeat` for external checks. The heartbeat is
+hidden until `expose_heartbeat` is enabled in cluster settings; its public body omits member details.
+
 ## Upgrade
 
 1. `docker compose build` (new image), optionally `POST /v1/node/drain` (`202`): new tasks get `503 draining`, `/readyz` turns `503`. Drain is one-way: restart to resume.
 2. `docker compose up -d` (SIGTERM, 30 s grace for in-flight tasks, then restart on the same volume). Migrations are forward-only and run at startup.
 3. A new engine fingerprint (V8 / wasmtime / flags) misses `cache/`: versions rebuild lazily from `artifacts/` and `rt.lock` on the next request. Force it with `POST /v1/services/{s}/versions/{v}/rebuild`.
 
-Single node only: there is no clustering or canary tooling in v1.
+For clustered nodes, check quorum and replication before upgrading a member. Transfer leadership before
+restarting the leader, and wait for the restarted member to become ready before touching another.
+There is no weighted canary traffic split.
 
 **Schema change (API keys scoped by projects and environments).** The metadata schema is now one consolidated version,
 and the key scope moved from `service_ids` to `project_ids` and `environments`. A `meta.db` from an earlier build is not

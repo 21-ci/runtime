@@ -10,8 +10,9 @@ configuration, the reverse proxy in front of the public listener, health checks 
 upgrades, configuration reloads and master key rotation. For a first local node, start with
 [Install](../getting-started/install.md).
 
-A node is one container running `rt serve` with one data volume. There is no clustering in this release: one node
-serves all its tenants, and you scale it vertically. A machine without Docker runs the same binary under systemd:
+A node is one container running `rt serve` with its own data volume. Run it alone or use
+[active-passive clustering](../deploy.md#multi-node-cluster) for failover. The leader still serves all tenants;
+clustering is not execution scale-out. A machine without Docker runs the same binary under systemd:
 see [Self-hosting](self-hosting.md).
 
 ```mermaid

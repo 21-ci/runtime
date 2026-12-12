@@ -364,6 +364,15 @@ end-user credentials. Failed invocations are kept 7 days, at most 1,000 per serv
 
 ## Cluster (Op)
 
+Start with the [cluster quick start](deploy.md#multi-node-cluster). Clustering is active-passive:
+the leader executes services; followers forward stateful traffic and replicate data.
+Request and response bodies stream across the peer channel, including SSE; WebSocket upgrades
+are tunneled. Failover can interrupt open connections and lose writes not yet replicated.
+
+`scaling.keep_resident` defaults to `false` in all profiles (it is a service setting, not a
+cluster setting). Deno reuse remains off in `balanced` and `max_density`, on in `min_latency`;
+clustering does not change those defaults.
+
 Operator-only unless noted. A node without a cluster reports `mode: "single"`; create/join answer `501 cluster_unavailable` where the build has no cluster support and the other mutations `409 cluster_not_enabled`.
 
 | Method | Path | Body | Success |

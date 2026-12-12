@@ -208,12 +208,14 @@ change needs one (see [applying changes](../config.md#live-updatable-vs-restart-
 
 ## A single node
 
-This release runs on one node. There is no clustering, replication or failover: scale up the machine, and use
-your proxy and backups for availability. A few parts of the design are not in this release:
+A node can run alone or join an active-passive cluster. The leader runs services; followers forward
+stateful requests and replicate data. Quorum protects normal elections, but replication is not a
+zero-data-loss guarantee. Start with [cluster operations](../deploy.md#multi-node-cluster).
+A few parts of the design are not in this release:
 
 | Design item | State |
 |---|---|
-| Multi-node, scale-out, HA | <span class="rt-badge rt-badge--planned">planned</span> Not in v1 |
+| Distributed execution / scale-out | Active-passive failover is available; service execution remains leader-owned |
 | Separate supervisor and executor processes (master key and control plane outside the process that runs tenant code) | <span class="rt-badge rt-badge--planned">planned</span> One process today |
 | V8 sandbox (custom V8 build) | <span class="rt-badge rt-badge--planned">planned</span> Prebuilt V8; `GET /v1/node/status` reports `v8_sandbox: false` |
 | S3 backends for artifacts and blobs | <span class="rt-badge rt-badge--planned">planned</span> Local disk only; `[s3]` is accepted but unused |

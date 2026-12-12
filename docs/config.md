@@ -1,6 +1,7 @@
 # Configuration Guide
 
-This guide explains how to configure the Rust runtime, including available profiles, configuration tools, and common tuning scenarios.
+Start with a profile, change only what you need, then print the resolved config before starting the node.
+Node settings belong in `rt.toml`; service settings belong in the control API.
 
 ## Quick Start
 
@@ -50,6 +51,45 @@ make oldconfig
 # Save only non-default values to .config
 make savedefconfig
 ```
+
+## Cluster settings
+
+A cluster is optional. Create or join it through the [control API](api.md#cluster-op);
+membership is persisted under the node's data directory, not by rewriting `rt.toml`.
+Keep peer port 7946 private and reachable between members.
+
+```toml
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""             # Reachable host:port; supply when creating/joining
+region = ""
+zone = ""
+priority = 50                  # 0–100; higher prefers leadership
+role = "voter"                  # voter, replica, witness
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false         # Development only; permits otherwise blocked peer addresses
+```
+
+Heartbeats must be 100–10000 ms. The election timeout must be at least four heartbeats
+and at most 60000 ms. After cluster creation, change shared timing through
+`PUT /v1/cluster/settings`, not independently on each node.
+See [cluster operations](deploy.md#multi-node-cluster) for quorum, certificates and failover limits.
+
+### Resident code and warm isolates
+
+`scaling.keep_resident` is a **service** setting, not a node section. Its profile default is
+`false` in all three profiles, including `min_latency`. The API accepts it, but service-level
+pinning is not wired into the cache yet. It is not durable application state or an
+always-running handler. It is separate from
+`cache.preload`, `deno.reuse_isolates`, and `wasm.linear_memory_keep_resident`.
+
+`deno.reuse_isolates` defaults to `false` in `max_density` and `balanced`, and `true` in
+`min_latency`. A service override wins over the node default and profile. Reused isolates
+retain module globals between requests of the same version: never store user-specific
+data there. Reuse is a cache, not persistence; errors, idle eviction and memory pressure
+can discard it.
 
 ## Profiles
 

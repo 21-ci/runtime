@@ -399,7 +399,7 @@ These have their own guides. One command each to start:
 | `scaling.min_instances` (`--min-instances`) | Instances kept warm: the service never scales to zero and its concurrency limit never drops below it (default 0) | No cold start after idle, but the warm instances hold memory all the time |
 | `scaling.max_instances` (`--max-instances`) | Most instances running at once (default: the plan's `max_instances`, else the profile ceiling) | Protects a downstream system, but requests beyond it wait in the queue |
 | `scaling.max_queued` | Length of the service's queue; beyond it `503 overloaded` with `Retry-After` | A short queue fails fast; a long one hides overload as latency |
-| `scaling.keep_resident` | Accepted by the API; not active in this release | None yet |
+| `scaling.keep_resident` | Accepted by the API; service-level cache pinning is not wired up yet; defaults to false in every profile | No residency guarantee |
 | `deno.reuse_isolates` (`--reuse-isolates`) | Keep an isolate with the evaluated module for the next request of the same version | Faster; module-level variables now persist between requests, so never keep per-user data there |
 | `wasm.reuse_instances` (`--reuse-instances`) | The same for WASM instances | The same |
 | `profile` (`--profile`) | `max_density`, `balanced` or `min_latency`: a set of defaults for compile mode, reuse and pooling | Density versus latency; unset means the node's profile |
@@ -408,7 +408,8 @@ These have their own guides. One command each to start:
 21ci service update api --reuse-isolates true --min-instances 1 --max-instances 16 --set scaling.max_queued=200
 ```
 
-By default every request runs in a fresh isolate, which is why `reuse_isolates` is a decision about correctness as well as
+In `balanced` and `max_density`, requests use fresh isolates by default; `min_latency` enables reuse.
+That makes `reuse_isolates` a decision about correctness as well as
 speed: code written for isolation can break when state survives. The node adapts the concurrency limit on its own from
 observed load and latency; `min_instances` and `max_instances` only bound it, and both are capped by the plan's
 `max_instances` (a larger value is clamped, and `service get` shows `plan` as its source). See [Scheduler and autoscaling](../concepts/scheduler.md), [Execution model](../concepts/execution.md) and
