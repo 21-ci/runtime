@@ -128,25 +128,30 @@ impl Cluster {
     pub async fn wait_for_leader(&self, timeout: Duration) -> String {
         let deadline = Instant::now() + timeout;
         loop {
-            let finished = {
-                let mut g = self.init.lock().unwrap_or_else(|p| p.into_inner());
-                match g.as_ref() {
-                    Some(h) if h.is_finished() => g.take(),
-                    _ => None,
-                }
-            };
-            if let Some(h) = finished {
-                match h.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(e)) => panic!("cluster formation failed: {e}"),
-                    Err(e) => panic!("cluster formation task failed: {e}"),
-                }
-            }
+            self.reap_init().await;
             if let Some(l) = self.settled() {
                 return l;
             }
             assert!(Instant::now() < deadline, "no leader elected within {timeout:?}");
             tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
+    /// Surface the outcome of the background formation task once it has finished.
+    async fn reap_init(&self) {
+        let finished = {
+            let mut g = self.init.lock().unwrap_or_else(|p| p.into_inner());
+            match g.as_ref() {
+                Some(h) if h.is_finished() => g.take(),
+                _ => None,
+            }
+        };
+        if let Some(h) = finished {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => panic!("cluster formation failed: {e}"),
+                Err(e) => panic!("cluster formation task failed: {e}"),
+            }
         }
     }
 
@@ -166,6 +171,15 @@ impl Cluster {
 
     /// Stop a node and make it unreachable.
     pub async fn kill(&self, id: &str) {
+        // Let formation finish first: shutting a node down mid-join would fail it with "raft stopped".
+        let pending = self.init.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(h) = pending {
+            match h.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => panic!("cluster formation failed: {e}"),
+                Err(e) => panic!("cluster formation task failed: {e}"),
+            }
+        }
         let node = self.hub.live.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
         if let Some(n) = node {
             n.shutdown().await;

@@ -2,7 +2,7 @@
 //! caps concurrent copies of a service and queues the excess (D-A3), `scaling.min_instances` keeps
 //! the service's warm target and admission state through the idle TTL.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -337,7 +337,17 @@ export default function (): Response { n += 1; return new Response("n" + n); }
 
     let fresh = invoke(&node, zero_slug, "/").await;
     assert_eq!((fresh.s(), fresh.text.as_str()), (200, "n1"), "min_run_time 0 starts fresh when idle: {}", fresh.text);
-    let carried = invoke(&node, kept_slug, "/").await;
+    // The keep-alive metric is node-wide, so it can be satisfied before the control's own isolate is
+    // parked (the answer is sent before the isolate is handed back). A request that races that hand-back
+    // starts a new isolate (n1) and parks it; so ask until the control carries on, within a deadline.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let carried = loop {
+        let r = invoke(&node, kept_slug, "/").await;
+        if r.text == "n2" || Instant::now() >= deadline {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     assert_eq!((carried.s(), carried.text.as_str()), (200, "n2"), "without the setting the isolate is kept: {}", carried.text);
     node.shutdown().await;
 }
