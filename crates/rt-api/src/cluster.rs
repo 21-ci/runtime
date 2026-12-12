@@ -7,7 +7,7 @@
 //! over the mTLS peer channel, the only ones whose `x-rt-hop` header is believed.
 
 use std::net::IpAddr;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
@@ -170,7 +170,7 @@ pub(crate) async fn control_gate(State(s): State<ApiState>, req: Request<Body>, 
 
 /// Gate of the invoke ingress: a follower proxies stateful traffic to the leader once; the leader
 /// stamps `x-rt-served-by`. A forged `x-rt-hop` from the public ingress is replaced.
-pub(crate) async fn invoke_gate(State(s): State<ApiState>, req: Request<Body>, next: Next) -> Response {
+pub(crate) async fn invoke_gate(State(s): State<Arc<ApiState>>, req: Request<Body>, next: Next) -> Response {
     gate(&s, req, next, false).await
 }
 

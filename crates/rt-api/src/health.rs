@@ -46,7 +46,7 @@ async fn readyz(State(s): State<ApiState>) -> impl IntoResponse {
 
 /// `GET /v1/node/ready`: public readiness for load balancers. Not ready while the node is starting
 /// or draining and, in a cluster, without quorum or while this node is not `up`.
-#[utoipa::path(get, path = "/v1/node/ready", tag = "node", responses(
+#[utoipa::path(get, path = "/v1/node/ready", tag = "node", security(()), responses(
     (status = 200, description = "ready"), (status = 503, description = "not ready")))]
 pub(crate) async fn node_ready(State(s): State<ApiState>) -> impl IntoResponse {
     if !s.node.ready() || s.node.draining() {

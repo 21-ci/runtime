@@ -2141,7 +2141,10 @@
           "503": {
             "description": "not ready"
           }
-        }
+        },
+        "security": [
+          {}
+        ]
       }
     },
     "/v1/node/scheduler": {
