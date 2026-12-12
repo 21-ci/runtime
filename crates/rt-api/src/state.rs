@@ -2,6 +2,8 @@
 //! or `rt-host` (layer rules): everything it needs from them arrives through the traits
 //! below or through `rt-types` seams (`UploadValidator`).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -94,6 +96,10 @@ pub trait NodeInfo: Send + Sync {
 
     /// `/readyz`: migrations applied, base snapshot loaded, not draining.
     fn ready(&self) -> bool;
+    /// A drain was requested (`POST /v1/node/drain`): `/v1/node/ready` turns 503 at once.
+    fn draining(&self) -> bool {
+        false
+    }
 
     /// Apply `PUT /v1/node/config` live-updatable keys; returns the restart-only keys the caller
     /// asked to change (`pending_restart`, CFG-05).
@@ -520,6 +526,187 @@ impl DnsControl for NoDns {
     fn reload(&self) {}
 }
 
+/// Boxed future of a [`ClusterControl`] call.
+pub type ClusterFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Failure of a cluster call: the HTTP status and stable error code the handlers answer with
+/// (`validation_failed` 422, `cluster_not_enabled` 409, `not_leader` 503/307, `no_quorum` 503, ...).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClusterApiError {
+    pub status: u16,
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl ClusterApiError {
+    pub fn new(status: u16, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+
+    fn not_enabled() -> Self {
+        Self::new(409, "cluster_not_enabled", "this node is not part of a cluster")
+    }
+}
+
+/// The node's cluster facade as the control API sees it; `rt-server` implements it over
+/// `rt_cluster::ClusterNode`. Mutations on a follower answer `not_leader`.
+pub trait ClusterControl: Send + Sync {
+    fn view(&self) -> ClusterFuture<'_, rt_types::cluster::ClusterView>;
+    /// True when this node owns the services (always true outside a cluster).
+    fn is_leader(&self) -> bool;
+    /// True when this node is the leader and its epoch is the fenced (bumped) one, i.e. the Raft
+    /// leader is itself. The gates serve locally only then; defaults to [`Self::is_leader`].
+    fn is_fenced_leader(&self) -> bool {
+        self.is_leader()
+    }
+    /// Control address (`host:port`) of the current leader, when known.
+    fn leader_addr(&self) -> Option<String>;
+    /// Node id of the current leader, when known: `details.leader_id` of a `not_leader` answer.
+    fn leader_id(&self) -> Option<String> {
+        None
+    }
+    /// This node's id when it is in a cluster (hop header, `x-rt-served-by`); the gates fall back
+    /// to `view()` when `None`.
+    fn node_id(&self) -> Option<String> {
+        None
+    }
+    fn create(
+        &self,
+        req: rt_types::cluster::CreateClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
+    fn join(
+        &self,
+        req: rt_types::cluster::JoinClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>>;
+    fn leave(&self) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn nodes(&self) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::NodeView>, ClusterApiError>>;
+    fn patch_node(
+        &self,
+        id: String,
+        patch: rt_types::cluster::NodePatch,
+    ) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn remove_node(&self, id: String) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn issue_token(
+        &self,
+        req: rt_types::cluster::JoinTokenRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>>;
+    fn put_settings(
+        &self,
+        update: rt_types::cluster::ClusterSettingsUpdate,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>>;
+    fn transfer(&self, req: rt_types::cluster::TransferRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn promote(&self, req: rt_types::cluster::PromoteRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
+    fn events(&self, limit: u32) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::ClusterEvent>, ClusterApiError>>;
+    fn heartbeat(&self) -> ClusterFuture<'_, Result<rt_types::cluster::HeartbeatView, ClusterApiError>>;
+    /// Proxy `req` (already carrying this node's `x-rt-hop`) to the leader and return its answer.
+    fn forward(
+        &self,
+        req: axum::http::Request<axum::body::Body>,
+    ) -> ClusterFuture<'_, Result<axum::http::Response<axum::body::Body>, ClusterApiError>>;
+}
+
+/// [`ClusterControl`] of a node that is not in a cluster (and of API unit tests): mode `single`,
+/// always its own leader; create/join are `501 cluster_unavailable` because only `rt-server`
+/// can build the real thing.
+#[derive(Default)]
+pub struct SingleNodeCluster;
+
+fn ready_now<'a, T: Send + 'a>(v: T) -> ClusterFuture<'a, T> {
+    Box::pin(std::future::ready(v))
+}
+
+impl ClusterControl for SingleNodeCluster {
+    fn view(&self) -> ClusterFuture<'_, rt_types::cluster::ClusterView> {
+        use rt_types::cluster::{ClusterMode, ClusterSettings, ClusterView, Epoch, CLUSTER_PROTOCOL_VERSION};
+        ready_now(ClusterView {
+            mode: ClusterMode::Single,
+            cluster_id: None,
+            name: None,
+            node_id: String::new(),
+            leader_id: None,
+            term: 0,
+            epoch: Epoch(0),
+            has_quorum: true,
+            voters: 1,
+            warning: None,
+            protocol_version: CLUSTER_PROTOCOL_VERSION,
+            settings: ClusterSettings::default(),
+        })
+    }
+    fn is_leader(&self) -> bool {
+        true
+    }
+    fn leader_addr(&self) -> Option<String> {
+        None
+    }
+    fn create(
+        &self,
+        _: rt_types::cluster::CreateClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::new(
+            501,
+            "cluster_unavailable",
+            "clustering is not available on this node",
+        )))
+    }
+    fn join(
+        &self,
+        _: rt_types::cluster::JoinClusterRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterView, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::new(
+            501,
+            "cluster_unavailable",
+            "clustering is not available on this node",
+        )))
+    }
+    fn leave(&self) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn nodes(&self) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::NodeView>, ClusterApiError>> {
+        ready_now(Ok(Vec::new()))
+    }
+    fn patch_node(&self, _: String, _: rt_types::cluster::NodePatch) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn remove_node(&self, _: String) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn issue_token(
+        &self,
+        _: rt_types::cluster::JoinTokenRequest,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn put_settings(
+        &self,
+        _: rt_types::cluster::ClusterSettingsUpdate,
+    ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn transfer(&self, _: rt_types::cluster::TransferRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn promote(&self, _: rt_types::cluster::PromoteRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn events(&self, _: u32) -> ClusterFuture<'_, Result<Vec<rt_types::cluster::ClusterEvent>, ClusterApiError>> {
+        ready_now(Ok(Vec::new()))
+    }
+    fn heartbeat(&self) -> ClusterFuture<'_, Result<rt_types::cluster::HeartbeatView, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::not_enabled()))
+    }
+    fn forward(
+        &self,
+        _: axum::http::Request<axum::body::Body>,
+    ) -> ClusterFuture<'_, Result<axum::http::Response<axum::body::Body>, ClusterApiError>> {
+        ready_now(Err(ClusterApiError::new(503, "not_leader", "no leader to forward to")))
+    }
+}
+
 /// Everything the handlers need. Cheap to clone.
 #[derive(Clone)]
 pub struct ApiState {
@@ -581,6 +768,8 @@ pub struct ApiState {
     pub tls: Arc<dyn TlsStatus>,
     /// Built-in DNS server control.
     pub dns: Arc<dyn DnsControl>,
+    /// Multi-node cluster control (`cluster.rs`); [`SingleNodeCluster`] until `rt-server` wires one.
+    pub cluster: Arc<dyn ClusterControl>,
 }
 
 #[cfg(test)]

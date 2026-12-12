@@ -31,6 +31,7 @@ rt-obs.workspace = true
 rt-sec.workspace = true
 rt-sched.workspace = true
 rt-store.workspace = true
+rt-cluster.workspace = true
 rt-cache.workspace = true
 rt-host.workspace = true
 rt-build.workspace = true
@@ -70,6 +71,7 @@ hyper-util = { workspace = true, features = ["server-graceful"] }
 tokio-rustls.workspace = true
 rustls.workspace = true
 libc.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 rt-testkit.workspace = true

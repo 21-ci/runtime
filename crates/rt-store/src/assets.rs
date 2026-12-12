@@ -16,6 +16,7 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use rt_types::{Digest, TenantId};
 
+use crate::blob_s3::{S3Client, S3Config};
 use crate::error::{Result, StoreError};
 use crate::meta::SqliteMetaStore;
 use crate::sqlutil::{now_ms, unique_name};
@@ -82,6 +83,9 @@ pub struct AssetStore {
     /// Serializes `put` (file then row) against GC (row then file), so a put never loses its
     /// bytes to a delete that judged them unreferenced a moment before.
     ops: tokio::sync::Mutex<()>,
+    /// Shared S3 backend (cluster `blob_store`): blobs are written through to it and fetched from it on a local
+    /// miss, under the key `<tenant>/<sha256>`. `None` keeps blobs node-local.
+    remote: std::sync::RwLock<Option<S3Client>>,
 }
 
 impl AssetStore {
@@ -93,7 +97,26 @@ impl AssetStore {
             root,
             meta,
             ops: tokio::sync::Mutex::new(()),
+            remote: std::sync::RwLock::new(None),
         }))
+    }
+
+    /// Switch the shared backend on (`Some`) or off (`None`); takes effect for the next put / get.
+    pub fn set_remote(&self, cfg: Option<S3Config>) -> Result<()> {
+        let client = cfg
+            .map(S3Client::new)
+            .transpose()
+            .map_err(|e| StoreError::Internal(format!("blob store: {e}")))?;
+        *self.remote.write().unwrap_or_else(|p| p.into_inner()) = client;
+        Ok(())
+    }
+
+    fn remote(&self) -> Option<S3Client> {
+        self.remote.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    fn remote_key(tenant: TenantId, sha: &str) -> String {
+        format!("{tenant}/{sha}")
     }
 
     /// Where the blob lives. `sha` must satisfy [`sha_ok`] (callers validate request input).
@@ -114,6 +137,7 @@ impl AssetStore {
         }
         let len = bytes.len() as u64;
         let expect = sha256.to_string();
+        let upload = bytes.clone();
         let ok = tokio::task::spawn_blocking(move || {
             let d = Digest::of(&bytes);
             if d.hex() != expect {
@@ -129,6 +153,11 @@ impl AssetStore {
         ok.await
             .map_err(join_err)??
             .ok_or(StoreError::Conflict(HASH_MISMATCH))?;
+        if let Some(r) = self.remote() {
+            r.put_object(&Self::remote_key(tenant, sha256), upload)
+                .await
+                .map_err(|e| StoreError::Internal(format!("blob store upload: {e}")))?;
+        }
         self.meta.asset_blob_register(tenant, sha256, len, now_ms()).await
     }
 
@@ -136,9 +165,38 @@ impl AssetStore {
         let path = self.blob_path(tenant, sha256)?;
         match tokio::fs::read(path).await {
             Ok(b) => Ok(Bytes::from(b)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(StoreError::NotFound),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => self.fetch_remote(tenant, sha256).await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Local miss: pull the blob from the shared backend, verify its digest, cache it locally.
+    async fn fetch_remote(&self, tenant: TenantId, sha256: &str) -> Result<Bytes> {
+        let Some(r) = self.remote() else {
+            return Err(StoreError::NotFound);
+        };
+        let bytes = r
+            .get_object(&Self::remote_key(tenant, sha256))
+            .await
+            .map_err(|e| StoreError::Internal(format!("blob store fetch: {e}")))?
+            .ok_or(StoreError::NotFound)?;
+        if Digest::of(&bytes).hex() != sha256 {
+            return Err(StoreError::Internal(
+                "blob store returned bytes that do not match their hash".into(),
+            ));
+        }
+        let path = self.blob_path(tenant, sha256)?;
+        let data = bytes.clone();
+        tokio::task::spawn_blocking(move || {
+            if path.exists() {
+                Ok(())
+            } else {
+                write_atomic(&path, &data)
+            }
+        })
+        .await
+        .map_err(join_err)??;
+        Ok(bytes)
     }
 
     pub async fn exists(&self, tenant: TenantId, sha256: &str) -> Result<bool> {

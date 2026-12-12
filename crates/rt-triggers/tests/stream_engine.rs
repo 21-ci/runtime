@@ -397,7 +397,10 @@ async fn ac_stm_eng_02_one_inflight_batch_per_cursor() {
     assert_eq!(r.sched.count(), 1, "second batch must wait for the first settle");
     r.sched.open_gate();
     r.until_committed(1, 0, 5).await;
-    assert_eq!(r.sched.offsets(), vec![vec![0, 1, 2], vec![3, 4]]);
+    // Where the first batch ends depends on how much of the append it saw; the rest must follow it unbroken.
+    let batches = r.sched.offsets();
+    assert_eq!(batches.len(), 2, "{batches:?}");
+    assert_eq!(batches.concat(), vec![0, 1, 2, 3, 4], "{batches:?}");
     run.abort();
 }
 
@@ -731,7 +734,8 @@ async fn ac_stm_eng_15_trim_runs_on_its_interval() {
     for _ in 0..40 {
         r.step(1, 1_000).await;
         first = r.store.heads(t.id).await.unwrap()[0].first;
-        if first > 0 {
+        // The store trims before the metric is bumped; wait for both.
+        if first > 0 && r.metrics.stream_trimmed_total.get() > 0 {
             break;
         }
     }

@@ -108,7 +108,33 @@ pub fn build_engine(cfg: &WasmEngineConfig) -> wasmtime::Result<Engine> {
     pool.total_stacks(cfg.pool.total_stacks());
     c.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
-    Engine::new(&c)
+    let engine = Engine::new(&c)?;
+    let mut entries = admissions().lock();
+    entries.retain(|(weak, _)| weak.upgrade().is_some());
+    entries.push((
+        engine.weak(),
+        Arc::new(tokio::sync::Semaphore::new(cfg.pool.slots as usize)),
+    ));
+    Ok(engine)
+}
+
+type Admission = (wasmtime::EngineWeak, Arc<tokio::sync::Semaphore>);
+
+fn admissions() -> &'static parking_lot::Mutex<Vec<Admission>> {
+    static ADMISSIONS: std::sync::LazyLock<parking_lot::Mutex<Vec<Admission>>> =
+        std::sync::LazyLock::new(Default::default);
+    &ADMISSIONS
+}
+
+/// Shared by every executor using this engine, not by individual Machines.
+pub(crate) fn admission(engine: &Engine) -> Option<Arc<tokio::sync::Semaphore>> {
+    let mut entries = admissions().lock();
+    entries.retain(|(weak, _)| weak.upgrade().is_some());
+    entries.iter().find_map(|(weak, semaphore)| {
+        weak.upgrade()
+            .filter(|registered| Engine::same(registered, engine))
+            .map(|_| semaphore.clone())
+    })
 }
 
 /// FNV-1a as a `Hasher` (stable across runs and Rust versions, unlike `DefaultHasher`).

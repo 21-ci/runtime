@@ -270,3 +270,15 @@ per_service_top_n = 100
 [otel]
 endpoint = ""
 sample_ratio = 0.01
+
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""
+region = ""
+zone = ""
+priority = 50
+role = "voter"
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false

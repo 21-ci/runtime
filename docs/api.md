@@ -362,6 +362,29 @@ end-user credentials. Failed invocations are kept 7 days, at most 1,000 per serv
 | GET | `/v1/services/{s}/stats` | `logs:read` | `?window=5m\|1h\|24h` (default `5m`): counts, error rate, p50/p95/p99, plus `admission` (the service's queueing / autoscaler state, as in the service object). `&step=1m\|5m\|1h` adds `series: [{ts, count, errors, queue_p95, init_p95, exec_p95, total_p95}]` (steps with traffic, oldest first; `422 validation_failed` above 300 points, so `1m` only up to `1h`). The ring keeps 1-minute buckets for an hour, 5-minute ones to 6 h and 1-hour ones to 24 h, so older points are sparser than `step` and a `24h` figure can include up to 59 more minutes of its oldest bucket |
 | GET | `/v1/services/{s}/events` | `services:read` | `limit, cursor` → `{items: [{id, ts, kind, data}], next_cursor}` (`deploy`, `rollback`, `key.created`, …) |
 
+## Cluster (Op)
+
+Operator-only unless noted. A node without a cluster reports `mode: "single"`; create/join answer `501 cluster_unavailable` where the build has no cluster support and the other mutations `409 cluster_not_enabled`.
+
+| Method | Path | Body | Success |
+|---|---|---|---|
+| GET | `/v1/cluster` | | `200` `ClusterView` |
+| POST | `/v1/cluster` | `name`, `advertise_addr`, `priority?`, `region?`, `zone?` | `201` `ClusterView` |
+| POST | `/v1/cluster/join` | `token`, `advertise_addr`, `address?`, `priority?` | `202` `ClusterView` |
+| POST | `/v1/cluster/leave` | | `204` |
+| GET | `/v1/cluster/nodes` | | `200` `NodeView[]` |
+| PUT | `/v1/cluster/nodes/{id}` | `priority?`, `weight?`, `role?`, `drain?` | `204` |
+| DELETE | `/v1/cluster/nodes/{id}` | | `204` |
+| POST | `/v1/cluster/join-tokens` | `role?`, `ttl_secs?` (1-86400) | `200` `{token, expires_at}`, `Cache-Control: no-store`; the token is shown once and never audited |
+| PUT | `/v1/cluster/settings` | partial `ClusterSettings` | `200` |
+| POST | `/v1/cluster/leader/transfer` | `node_id` | `204` |
+| POST | `/v1/cluster/promote` | `node_id`, `confirm` = `PROMOTE <node_id>` | `204` (forced, may lose data; mismatch is `422 confirmation_mismatch`) |
+| GET | `/v1/cluster/events?limit=` | | `200` (limit 1-500, default 100) |
+| GET | `/v1/cluster/heartbeat` | | public, rate limited per IP, `no-store`; `404` until `expose_heartbeat`; `200` healthy, `503` otherwise, same body |
+| GET | `/v1/node/ready` | | public; `503` while starting, draining, or (cluster) without quorum / not `up` |
+
+Forwarding: on a follower, leader-only mutations (`join-tokens`, `nodes/{id}`, `settings`, `leader/transfer`) and invoke traffic are proxied once to the leader with `x-rt-hop: <node id>`; a hop header from outside the peer channel is discarded, and a request that already carries a trusted hop and reaches a non-leader is refused with `503 not_leader` (no loops). Leader responses carry `x-rt-served-by`. `not_leader` is always `503` (never a redirect); `error.details.leader_id` names the leader when known. The unauthenticated heartbeat body is `{healthy, state}` only (operators also get `node_id`, `is_leader`, `weight`); clients with no resolvable address are refused `429`. `no_quorum` is `503`.
+
 ## Control error codes
 
 Each code is explained in [Error reasons](reference/errors.md#control-api-codes): what it means and what to do about it.

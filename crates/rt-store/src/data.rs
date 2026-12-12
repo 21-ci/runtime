@@ -972,6 +972,8 @@ pub(crate) struct OpenOpts {
     max_result_bytes: usize,
     /// Commit flags of the data-change pump (R14).
     pub(crate) dirty: Arc<crate::data_events::DirtyFlags>,
+    /// Services whose `data.db` is a follower copy: their writer connections open `query_only`.
+    pub(crate) replicas: Arc<Mutex<HashSet<ServiceId>>>,
 }
 
 fn service_dir(root: &Path, s: ServiceId) -> PathBuf {
@@ -1126,6 +1128,9 @@ pub(crate) fn open_rw(o: &OpenOpts, s: ServiceId, limit: DbLimit, role: ConnRole
         // From here on a Machine thread never waits long for a lock held by the pool's writer.
         c.busy_timeout(o.sync_busy)?;
         c.set_prepared_statement_cache_capacity(o.sync_stmt_cache);
+    }
+    if o.replicas.lock().contains(&s) {
+        c.pragma_update(None, "query_only", true)?;
     }
     Conn::guarded(c, o, role)
 }
@@ -2052,6 +2057,7 @@ impl LocalServiceData {
             readers_per_db: cfg.readers_per_db,
             max_result_rows: cfg.max_result_rows.max(1),
             max_result_bytes: cfg.max_result_bytes.max(1),
+            replicas: Default::default(),
         };
         let exports = ExportCache::new(
             opts.root.join("exports"),
@@ -2084,6 +2090,41 @@ impl LocalServiceData {
     /// (STO-14: never above `max_open_dbs`). Test/diagnostics hook.
     pub fn open_connections(&self) -> usize {
         self.shared.state.lock().conns
+    }
+
+    /// Path of the service's `data.db` (it may not exist yet).
+    pub fn db_path(&self, s: ServiceId) -> PathBuf {
+        service_dir(&self.shared.opts.root, s).join("data.db")
+    }
+
+    /// Mark `s` as a follower copy (or not): connections opened from now on reject writes. Takes
+    /// effect once [`Self::release`] closed the open ones.
+    pub fn set_replica(&self, s: ServiceId, replica: bool) {
+        let mut set = self.shared.opts.replicas.lock();
+        if replica {
+            set.insert(s);
+        } else {
+            set.remove(&s);
+        }
+    }
+
+    /// Close every connection of `s` (checkpointing and removing its WAL) and make sure its
+    /// directory exists, leaving the files in place so the caller can replace `data.db`.
+    pub fn release(&self, s: ServiceId) -> Result<PathBuf> {
+        let entry = {
+            let mut st = self.shared.state.lock();
+            if let Some(o) = st.open.remove(&s) {
+                st.conns -= o.total();
+            }
+            st.entries.get(&s).cloned()
+        };
+        if let Some(e) = entry {
+            close_connections(&e);
+        }
+        self.shared.freed.notify_waiters();
+        let dir = service_dir(&self.shared.opts.root, s);
+        private_dirs(&dir)?;
+        Ok(dir.join("data.db"))
     }
 
     /// Re-apply every open database's size ceiling from the directory (the tenants' remaining
@@ -3423,7 +3464,7 @@ impl BlobBackend for BlobHandle {
             let Some((meta, file)) = row else { return Ok(None) };
             match tokio::fs::File::open(object_path(&self.dir.join("objects"), &file)?).await {
                 Ok(f) => break (meta, f),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 8 => attempts += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 1000 => attempts += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
@@ -3646,6 +3687,7 @@ mod tests {
             readers_per_db: 0,
             max_result_rows: MAX_RESULT_ROWS,
             max_result_bytes: MAX_RESULT_BYTES,
+            replicas: Default::default(),
         }
     }
 

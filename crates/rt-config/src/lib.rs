@@ -66,6 +66,7 @@ pub struct Config {
     pub logs: LogsConfig,
     pub metrics: MetricsConfig,
     pub otel: OtelConfig,
+    pub cluster: ClusterConfig,
     pub plans: Plans,
     pub binding: Vec<BindingConfig>,
 }
@@ -110,6 +111,7 @@ impl Default for Config {
             logs: LogsConfig::default(),
             metrics: MetricsConfig::default(),
             otel: OtelConfig::default(),
+            cluster: ClusterConfig::default(),
             plans,
             binding: Vec::new(),
         }

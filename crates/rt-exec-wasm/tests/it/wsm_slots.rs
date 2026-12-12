@@ -82,6 +82,88 @@ async fn ac_wsm_19_other_instantiation_failures_evict_nothing() {
     );
 }
 
+#[tokio::test]
+async fn concurrent_invocations_queue_instead_of_exhausting_the_pool() {
+    let (engine, _ticker) = small_engine(2);
+    let guest = prepared_on(&engine, "clock");
+    let mut other = Rig::on_engine(engine.clone(), 512, Duration::from_millis(10));
+    let mut rig = Rig::on_engine(engine, 512, Duration::from_millis(10));
+    for _ in 0..3 {
+        let tasks: Vec<_> = (0..25)
+            .map(|_| {
+                (
+                    guest.clone(),
+                    Req::get("/?iters=0&fetch=example.test&path=/x").memory_mb(16),
+                )
+            })
+            .collect();
+        let (first, second) = futures_util::future::join(rig.run_all(tasks.clone()), other.run_all(tasks)).await;
+        for (done, _) in first.into_iter().chain(second) {
+            assert_eq!(done.reply().kv("fetch_status"), "200");
+        }
+        assert_eq!(
+            rig.run(&guest, Req::get("/").memory_mb(0)).await.killed(),
+            KillReason::Oom
+        );
+        assert_eq!(
+            rig.run(
+                &guest,
+                Req::get("/?iters=0&fetch=example.test&path=/x")
+                    .memory_mb(16)
+                    .wall_ms(1)
+            )
+            .await
+            .killed(),
+            KillReason::WallTimeout
+        );
+    }
+    // Every physical slot is available again, including after repeated pressure rounds.
+    let component = wasmtime::component::Component::new(rig.exec.engine(), "(component)").unwrap();
+    let linker = wasmtime::component::Linker::<()>::new(rig.exec.engine());
+    let module = wasmtime::Module::new(rig.exec.engine(), "(module (memory 1))").unwrap();
+    let mut stores = Vec::new();
+    for _ in 0..2 {
+        let mut store = wasmtime::Store::new(rig.exec.engine(), ());
+        linker.instantiate(&mut store, &component).unwrap();
+        wasmtime::Instance::new(&mut store, &module, &[]).unwrap();
+        stores.push(store);
+    }
+    // Unmanaged users of the same Engine can still exhaust its physical allocator.
+    // That capacity failure is retryable, never a guest fault.
+    let done = rig.run(&guest, Req::get("/").memory_mb(16)).await;
+    assert!(
+        matches!(done.res, common::Res::Rejected(rt_types::RejectReason::Overloaded)),
+        "{done:?}"
+    );
+    drop(stores);
+    let mut overloaded = 0;
+    let tasks = (0..50)
+        .map(|_| {
+            (
+                guest.clone(),
+                Req::get("/?iters=0&fetch=example.test&path=/x")
+                    .memory_mb(16)
+                    .wall_ms(1),
+            )
+        })
+        .collect();
+    for (done, _) in rig.run_all(tasks).await {
+        match done.res {
+            common::Res::Rejected(rt_types::RejectReason::Overloaded) => overloaded += 1,
+            common::Res::Killed(KillReason::WallTimeout) => {}
+            other => panic!("unexpected deadline outcome: {other:?}"),
+        }
+    }
+    assert!(overloaded > 0, "queued requests must respect their deadline");
+    assert_eq!(
+        rig.run(&guest, Req::get("/?iters=0&fetch=example.test&path=/x").memory_mb(16))
+            .await
+            .reply()
+            .kv("fetch_status"),
+        "200"
+    );
+}
+
 #[test]
 fn ac_wsm_19_the_node_budget_is_half_the_pool() {
     let sizing = rt_exec_wasm::PoolSizing::from_budget(32 * 128 * 1024 * 1024, 128 * 1024 * 1024, 0);

@@ -1180,5 +1180,40 @@ pub fn telemetry_url(cfg: &TelemetryConfig) -> Option<String> {
     telemetry_url_with(cfg, &|k| std::env::var(k).ok(), option_env!("RT_TELEMETRY_URL"))
 }
 
+section! {
+    /// `[cluster]` (multi-node, see docs/design/multi-node.md). `enabled` is flipped by create/join
+    /// and persisted in `<data_dir>/cluster/state.json`, not by rewriting `rt.toml`.
+    pub struct ClusterConfig {
+        pub enabled: bool,
+        pub peer_listen: String,
+        /// `host:port` peers use to reach this node (IP or DNS name).
+        pub advertise_addr: String,
+        pub region: String,
+        pub zone: String,
+        pub priority: u8,
+        pub role: rt_types::cluster::NodeRole,
+        pub heartbeat_ms: u32,
+        pub election_timeout_ms: u32,
+        /// Dial loopback, link-local and cloud-metadata peer addresses (development and tests only).
+        pub allow_loopback: bool,
+    }
+}
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_listen: "0.0.0.0:7946".into(),
+            advertise_addr: String::new(),
+            region: String::new(),
+            zone: String::new(),
+            priority: rt_types::cluster::PRIORITY_DEFAULT,
+            role: rt_types::cluster::NodeRole::Voter,
+            heartbeat_ms: 500,
+            election_timeout_ms: 4000,
+            allow_loopback: false,
+        }
+    }
+}
+
 /// Plans by name (`[plans.<name>]`). A `free` plan always exists.
 pub type Plans = BTreeMap<String, Plan>;

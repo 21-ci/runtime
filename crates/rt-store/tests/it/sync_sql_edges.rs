@@ -320,7 +320,11 @@ async fn a_retired_service_has_no_synchronous_connection() {
 #[test]
 fn a_purge_under_an_open_local_transaction_takes_the_transaction_with_it() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let store = local(dir.path());
+    let mut cfg = DataConfig::new(dir.path());
+    // The first statement waits for the open on the blocking pool; a loaded CI box must not
+    // exhaust the default 100 ms budget before the connection exists.
+    cfg.sql_sync_budget = std::time::Duration::from_secs(30);
+    let store = LocalServiceData::open(cfg).expect("service data store opens");
     let db = source(&store).open(svc(14)).expect("open");
     db.run("CREATE TABLE t (a INTEGER)", &[], &mut |_| Ok(true))
         .expect("table");

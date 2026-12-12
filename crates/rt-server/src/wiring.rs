@@ -763,6 +763,10 @@ impl NodeInfo for NodeImpl {
         !self.draining.load(Ordering::Relaxed)
     }
 
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
     fn apply_live_config(&self, update: &NodeConfigUpdate) -> Result<Vec<String>, String> {
         if let Some(p) = &update.default_profile {
             let profile: Profile = p.parse()?;
@@ -989,6 +993,7 @@ struct Inner {
     shutdown_tx: watch::Sender<bool>,
     servers: Mutex<Vec<JoinHandle<std::io::Result<()>>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
+    cluster_node: rt_cluster::ClusterNode,
     /// The passes of the periodic jobs in `background`, for [`RunningServer::run_periodic_for_test`].
     periodic: Vec<PeriodicPass>,
     api: ApiState,
@@ -1121,6 +1126,7 @@ impl RunningServer {
         for b in inner.background.lock().drain(..) {
             b.abort();
         }
+        inner.cluster_node.shutdown().await;
         inner.control.flush_usage().await;
         save_cache_freq(&*inner.api.meta, &inner.node.deno_cache, &inner.node.wasm_cache).await;
         if let Err(e) = inner.logs.flush() {
@@ -1901,12 +1907,23 @@ pub async fn start_with(
             });
         })
     };
+    let fence = Arc::new(rt_store::EpochFence::new());
+    let cluster_node = rt_cluster::ClusterNode::open(&data_dir, &cfg.cluster)
+        .await
+        .map_err(startup("cluster"))?;
+    let cluster = Arc::new(crate::cluster::ClusterAdapter::new(
+        cluster_node.clone(),
+        &data_dir,
+        &cfg.cluster.peer_listen,
+    ));
     let schedule_engine = Arc::new(
         ScheduleEngine::new(clock.clone(), scheduler.clone(), specs.clone())
             .with_metrics(metrics.clone())
             .with_persist(persist_next_due)
             // `plan.allowed_triggers` at fire time too (in-memory plan cache, never meta.db).
-            .with_plans(plans.clone()),
+            .with_plans(plans.clone())
+            // Disarmed until `cluster::arm_initial` / the leadership task decide (single mode arms at once).
+            .with_fence(fence.clone()),
     );
     let queue_engine = Arc::new(
         QueueEngine::new(
@@ -2099,6 +2116,17 @@ pub async fn start_with(
 
     // The first sample at startup: the node series and the status deltas have a base right away.
     node.host.sample(now_ms(), governor.stats().committed_bytes);
+    {
+        // Heartbeats carry the host sample: cpu from the sampler, memory as committed / budget.
+        let (host, gov) = (node.host.clone(), governor.clone());
+        cluster_node.set_host_metrics(Arc::new(move || {
+            let cpu = host.live(now_ms()).cpu_pct;
+            let budget = gov.budget_bytes();
+            let mem =
+                (budget > 0).then(|| (gov.stats().committed_bytes as f64 / budget as f64 * 100.0).clamp(0.0, 100.0));
+            (cpu, mem)
+        }));
+    }
 
     // 10. API state and routers
     let buckets = Arc::new(IngressBuckets::default());
@@ -2180,8 +2208,23 @@ pub async fn start_with(
         archives,
         tls: tls_status,
         dns: Arc::new(rt_api::state::NoDns),
+        cluster: cluster.clone(),
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
+    {
+        let peer_routes = crate::cluster::peer_routes(
+            cluster_node.clone(),
+            local_data.clone(),
+            artifacts.clone(),
+            invoke_router(state.clone(), Listener::Public),
+            control_router(state.clone()),
+        );
+        cluster.set_peer_routes(peer_routes);
+        crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
+        if cluster.is_member() {
+            cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;
+        }
+    }
     rt_api::refresh_routes(&state)
         .await
         .map_err(|e| ServerError::Startup(e.message))?;
@@ -2346,6 +2389,24 @@ pub async fn start_with(
         periodic.push(pass);
     }
     {
+        // The cluster's shared S3 blob backend: switched on/off on every node as the replicated settings change.
+        let assets = asset_store.clone();
+        let mut rx = cluster_node.blob_store_watch();
+        background.push(tokio::spawn(async move {
+            loop {
+                let cfg = rx.borrow_and_update().clone();
+                let on = cfg.is_some();
+                match assets.set_remote(cfg) {
+                    Ok(()) => tracing::info!(shared = on, "blob store backend updated"),
+                    Err(e) => tracing::warn!(error = %e, "blob store backend rejected"),
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    {
         // Unreferenced asset blobs and expired upload sessions.
         let assets = asset_store.clone();
         let (task, pass) = spawn_periodic(ASSET_GC_INTERVAL, true, move |_| {
@@ -2376,6 +2437,17 @@ pub async fn start_with(
     {
         let e = schedule_engine.clone();
         background.push(tokio::spawn(async move { e.run().await }));
+        // Cluster: leader-driven arming of schedules (+ epoch fence) and WAL replication on followers.
+        background.push(tokio::spawn(crate::cluster::run_leadership(
+            cluster.clone(),
+            schedule_engine.clone(),
+            fence.clone(),
+        )));
+        background.push(tokio::spawn(crate::cluster::run_replication(
+            cluster.clone(),
+            local_data.clone(),
+            service_table.clone(),
+        )));
         let q = queue_engine.clone();
         background.push(tokio::spawn(async move { q.run().await }));
         let d = delayed_engine.clone();
@@ -2703,6 +2775,12 @@ pub async fn start_with(
     }
 
     if cfg.backup.enabled {
+        {
+            let cluster = cluster.clone();
+            backups.set_leader_gate(Arc::new(move || {
+                rt_api::state::ClusterControl::is_fenced_leader(&*cluster)
+            }));
+        }
         let (backups, mem) = (backups.clone(), mem.clone());
         let (task, pass) = spawn_periodic(BACKUP_TICK, true, move |_| {
             let (backups, mem) = (backups.clone(), mem.clone());
@@ -2723,6 +2801,7 @@ pub async fn start_with(
         logs: log_store,
         shutdown_tx,
         servers: Mutex::new(servers),
+        cluster_node,
         background: Mutex::new(background),
         periodic,
         api: state,

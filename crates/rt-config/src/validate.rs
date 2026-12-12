@@ -297,6 +297,26 @@ pub(crate) fn problems(cfg: &Config) -> Vec<String> {
     );
     fraction(&mut p, "otel.sample_ratio", cfg.otel.sample_ratio);
 
+    // --- cluster
+    if let Some(why) = listener_problem(&cfg.cluster.peer_listen) {
+        p.push(format!("cluster.peer_listen: {why}"));
+    }
+    if !rt_types::cluster::valid_priority(cfg.cluster.priority) {
+        p.push(format!(
+            "cluster.priority must be <= 100 (got {})",
+            cfg.cluster.priority
+        ));
+    }
+    if !rt_types::cluster::valid_timing(cfg.cluster.heartbeat_ms, cfg.cluster.election_timeout_ms) {
+        p.push(format!(
+            "cluster.heartbeat_ms must be 100..=10000 and cluster.election_timeout_ms >= 4 x heartbeat and <= 60000 (got {} / {})",
+            cfg.cluster.heartbeat_ms, cfg.cluster.election_timeout_ms
+        ));
+    }
+    if cfg.cluster.enabled && cfg.cluster.advertise_addr.is_empty() {
+        p.push("cluster.advertise_addr is required when cluster.enabled".to_string());
+    }
+
     // --- plans
     for (name, plan) in &cfg.plans {
         fraction(&mut p, &format!("plans.{name}.blocking_share"), plan.blocking_share);

@@ -125,6 +125,13 @@ pub enum Command {
         #[command(subcommand)]
         cmd: TokenCmd,
     },
+    /// Multi-node cluster: create, join, inspect and leave (operator)
+    Cluster {
+        #[command(subcommand)]
+        cmd: ClusterCmd,
+    },
+    /// Join this node to a cluster as a witness (quorum-only, no data): same as `cluster join` with a witness token
+    Witness(WitnessArgs),
     /// Projects: groups of services, each with its own environments
     Project {
         #[command(subcommand)]
@@ -626,6 +633,73 @@ pub enum TokenCmd {
         /// key_… id
         key: String,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ClusterCmd {
+    /// Turn this node into the first node of a new cluster
+    Create {
+        #[arg(long)]
+        name: String,
+        /// host:port (IP or DNS name) other nodes reach this node at
+        #[arg(long, value_name = "HOST[:PORT]")]
+        advertise: String,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        zone: Option<String>,
+        /// 0..=100, higher wins leader election
+        #[arg(long)]
+        priority: Option<u8>,
+    },
+    /// Issue a join token (leader only); shown once
+    Token {
+        /// voter | replica | witness
+        #[arg(long, default_value = "voter", value_parser = ["voter", "replica", "witness"])]
+        role: String,
+        /// Token lifetime in seconds
+        #[arg(long, default_value_t = 900, value_name = "SECONDS")]
+        ttl: u32,
+    },
+    /// Join this node to an existing cluster with a token
+    Join {
+        token: String,
+        /// Seed to contact instead of those in the token: IP or domain, optional port
+        #[arg(long, value_name = "HOST[:PORT]")]
+        address: Option<String>,
+        /// host:port (IP or DNS name) other nodes reach this node at
+        #[arg(long, value_name = "HOST[:PORT]")]
+        advertise: String,
+        #[arg(long)]
+        region: Option<String>,
+        #[arg(long)]
+        zone: Option<String>,
+        #[arg(long)]
+        priority: Option<u8>,
+    },
+    /// Cluster status: leader, term, quorum, warnings
+    Status,
+    /// Nodes of the cluster
+    Nodes,
+    /// Remove this node from the cluster
+    Leave,
+}
+
+#[derive(clap::Args, Debug)]
+pub struct WitnessArgs {
+    /// Join token (issue with `cluster token --role witness`)
+    #[arg(long, value_name = "TOKEN")]
+    pub join: String,
+    /// Seed to contact instead of those in the token
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub address: Option<String>,
+    /// host:port (IP or DNS name) other nodes reach this node at
+    #[arg(long, value_name = "HOST[:PORT]")]
+    pub advertise: String,
+    #[arg(long)]
+    pub region: Option<String>,
+    #[arg(long)]
+    pub zone: Option<String>,
 }
 
 #[derive(Subcommand, Debug)]

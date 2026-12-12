@@ -6,6 +6,7 @@
 
 pub mod body;
 pub mod challenge;
+pub mod cluster;
 pub mod codes;
 pub mod compat;
 pub mod control;

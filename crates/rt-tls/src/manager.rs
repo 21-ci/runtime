@@ -652,7 +652,7 @@ mod tests {
             .await;
         server
             .mock_async(|when, then| {
-                when.method(HEAD).path("/nonce");
+                when.method(httpmock::Method::HEAD).path("/nonce");
                 then.status(200).header("replay-nonce", nonce);
             })
             .await;
@@ -1052,6 +1052,8 @@ mod tests {
 
     #[tokio::test]
     async fn https_directory_builds_a_client_and_unreachable_ca_is_an_error() {
+        // Workspace-wide feature unification can enable both rustls providers; pick one explicitly.
+        let _ = rustls::crypto::ring::default_provider().install_default();
         let dir = tempfile::tempdir().unwrap();
         let (m, _) = manager(dir.path(), "https://127.0.0.1:1/dir", "", 20);
         let _builder = m.builder();
