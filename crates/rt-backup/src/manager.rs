@@ -92,7 +92,13 @@ pub struct BackupManager {
     cancel: Arc<AtomicBool>,
     next_at: Mutex<Option<i64>>,
     runs: AtomicUsize,
+    /// Cluster mode: scheduled backups run only while this says the node is the fenced leader.
+    /// Unset (single node): always.
+    leader: std::sync::OnceLock<LeaderGate>,
 }
+
+/// `true` while this node may take scheduled backups.
+pub type LeaderGate = Arc<dyn Fn() -> bool + Send + Sync>;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -191,7 +197,13 @@ impl BackupManager {
             cancel: Arc::new(AtomicBool::new(false)),
             next_at: Mutex::new(None),
             runs: AtomicUsize::new(0),
+            leader: std::sync::OnceLock::new(),
         }))
+    }
+
+    /// Gate scheduled backups on leadership; set once at startup. Manual (API) backups are not gated.
+    pub fn set_leader_gate(&self, gate: LeaderGate) {
+        let _ = self.leader.set(gate);
     }
 
     pub fn dir(&self) -> &Path {
@@ -515,6 +527,9 @@ impl BackupManager {
     /// (no disk) leaves a failed row; a pressured node retries in [`PRESSURE_RETRY_MS`].
     pub async fn tick(self: &Arc<Self>, now: i64, pressure: bool) -> Option<BackupRow> {
         let schedule = self.schedule.as_ref()?;
+        if self.leader.get().is_some_and(|is_leader| !is_leader()) {
+            return None;
+        }
         let due = {
             let mut next = self.next_at.lock();
             let at = *next.get_or_insert_with(|| next_after(schedule, now));
