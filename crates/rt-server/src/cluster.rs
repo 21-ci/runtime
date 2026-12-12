@@ -4,17 +4,28 @@
 //! The leader owns every service (whole-node ownership). A follower proxies stateful traffic to the leader
 //! through a streaming HTTP hop over the mTLS peer channel, pulls each
 //! service's `data.db` from the leader's [`WalShipper`] and turns it into a read-only copy.
+//!
+//! Catalog durability across failover (semi-synchronous, deliberately simple): a data follower keeps one
+//! long-poll open on the leader's [`SYNC_PATH`]. A control-plane write on the leader that moved the
+//! catalog change counter bumps a generation, which answers the poll at once; the follower pulls the
+//! catalog, its artifacts and every `data.db`, then acknowledges that generation with its next poll.
+//! The write's response ([`replication_barrier`]) waits for one acknowledgement, at most
+//! [`ACK_TIMEOUT`]; on timeout it still succeeds and logs a warning. With no data follower polling (single
+//! node, witness-only cluster) the barrier adds nothing. Invoke traffic is not covered: `data.db`
+//! changes replicate on the next pull, so a write acknowledged in that window can be lost on failover.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Request as AxRequest, State};
-use axum::http::{HeaderName, HeaderValue, Response, StatusCode, Uri};
+use axum::http::{HeaderName, HeaderValue, Method, Response, StatusCode, Uri};
+use axum::middleware::Next;
 use axum::response::IntoResponse;
 use axum::routing::{any, get, post};
 use axum::Router;
@@ -22,10 +33,11 @@ use dashmap::DashMap;
 use parking_lot::Mutex;
 use rt_api::cluster::PeerChannel;
 use rt_api::state::{ClusterApiError, ClusterControl, ClusterFuture};
+use rt_cluster::peer::PeerClient;
 use rt_cluster::peer::{PeerSan, BLOB_PATH, FORWARD_PATH, WAL_PATH};
-use rt_cluster::{ClusterError, ClusterNode};
+use rt_cluster::{ClusterError, ClusterNode, LeaderChange};
 use rt_store::replicate::{Lsn, ReplicaApplier, ReplicaError, Segment, SegmentKind, WalShipper};
-use rt_store::{ArtifactStore, EpochFence, LocalServiceData};
+use rt_store::{ArtifactStore, EpochFence, LocalServiceData, SqliteMetaStore};
 use rt_triggers::ScheduleEngine;
 use rt_types::cluster::{
     ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsUpdate, ClusterView, CreateClusterRequest, Epoch,
@@ -34,15 +46,36 @@ use rt_types::cluster::{
 };
 use rt_types::{Digest, Service, ServiceId};
 use serde_json::{json, Value};
+use tokio::sync::{broadcast, watch};
 use tower::ServiceExt as _;
 
 const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a follower asks the leader for new WAL segments.
 const REPLICATION_INTERVAL: Duration = Duration::from_secs(2);
+/// Bound of one catalog pull: a stuck answer must not stall the replication loop past a few ticks.
+const CATALOG_PULL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Safety net next to the `LeaderChange` events: leadership, epoch and membership are re-read this often.
 const LEADERSHIP_RESYNC: Duration = Duration::from_secs(1);
+/// How long the leader holds a follower's sync poll open when nothing changed: also the `data.db`
+/// pull cadence.
+const SYNC_HOLD: Duration = REPLICATION_INTERVAL;
+/// How long a catalog write waits for one follower to acknowledge it before answering anyway.
+pub const ACK_TIMEOUT: Duration = Duration::from_secs(2);
+/// A data follower counts as live while it polled [`SYNC_PATH`] this recently.
+const FOLLOWER_LIVE: Duration = Duration::from_secs(10);
+
+/// Peer route a data follower long-polls: acknowledges what it pulled, returns on the next catalog change.
+pub const SYNC_PATH: &str = "/peer/v1/sync";
 
 type Services = Arc<ArcSwap<HashMap<ServiceId, Arc<Service>>>>;
+
+/// Peer route serving the leader's control catalog (`meta.db`) to followers.
+pub const CATALOG_PATH: &str = "/peer/v1/catalog";
+/// Bytes before the database in a catalog answer: the leader's nonce and change counter (big endian).
+const CATALOG_HEADER: usize = 16;
+
+/// Run on a follower after a new catalog was applied: reload the in-memory tables built from it.
+pub type CatalogHook = Arc<dyn Fn() -> std::pin::Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 // ---------------------------------------------------------------------------------------------
 // ClusterControl adapter
@@ -416,22 +449,124 @@ fn decode_segment(raw: &[u8]) -> Option<Segment> {
 // ---------------------------------------------------------------------------------------------
 // peer routes (leader side)
 
+/// Leader side of the catalog acknowledgement (see the module docs).
+pub struct ReplicationSync {
+    leader: Box<dyn Fn() -> bool + Send + Sync>,
+    meta: Arc<SqliteMetaStore>,
+    /// Identifies this process's counters: a restarted leader starts counting from zero again.
+    nonce: u64,
+    /// Bumped after each control write that moved the catalog.
+    generation: watch::Sender<u64>,
+    /// Highest generation a follower acknowledged having pulled.
+    acked: watch::Sender<u64>,
+    /// When a data follower last polled.
+    last_poll: Mutex<Option<Instant>>,
+}
+
+impl ReplicationSync {
+    pub fn new(adapter: Arc<ClusterAdapter>, meta: Arc<SqliteMetaStore>) -> Self {
+        Self::with_leader(Box::new(move || adapter.is_member() && adapter.node.is_leader()), meta)
+    }
+
+    fn with_leader(leader: Box<dyn Fn() -> bool + Send + Sync>, meta: Arc<SqliteMetaStore>) -> Self {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as u64)
+            ^ (u64::from(std::process::id()) << 32);
+        Self {
+            leader,
+            meta,
+            nonce,
+            generation: watch::channel(0).0,
+            acked: watch::channel(0).0,
+            last_poll: Mutex::new(None),
+        }
+    }
+
+    fn follower_live(&self) -> bool {
+        self.last_poll.lock().is_some_and(|t| t.elapsed() < FOLLOWER_LIVE)
+    }
+
+    /// Body `{"nonce", "seen", "acked"}`: records `acked`, then holds until the generation passes `seen`
+    /// (at most [`SYNC_HOLD`]); a poll for another nonce returns at once. Answer: nonce and generation.
+    async fn poll(&self, body: &Value) -> Vec<u8> {
+        *self.last_poll.lock() = Some(Instant::now());
+        if body.get("nonce").and_then(Value::as_u64) == Some(self.nonce) {
+            if let Some(a) = body.get("acked").and_then(Value::as_u64) {
+                self.acked.send_if_modified(|v| {
+                    let newer = a > *v && a <= *self.generation.borrow();
+                    if newer {
+                        *v = a;
+                    }
+                    newer
+                });
+            }
+            let seen = body.get("seen").and_then(Value::as_u64).unwrap_or(0);
+            let mut rx = self.generation.subscribe();
+            let _ = tokio::time::timeout(SYNC_HOLD, rx.wait_for(|g| *g > seen)).await;
+        }
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&self.nonce.to_be_bytes());
+        out.extend_from_slice(&self.generation.borrow().to_be_bytes());
+        out
+    }
+}
+
+/// Control-plane middleware: a successful POST/PUT/PATCH/DELETE under `/v1/` that moved the catalog, on a
+/// leader with a live data follower, wakes the followers and waits (≤ [`ACK_TIMEOUT`]) for one to
+/// acknowledge it pulled the change. Every other request passes straight through.
+pub async fn replication_barrier(
+    State(s): State<Arc<ReplicationSync>>,
+    req: AxRequest,
+    next: Next,
+) -> axum::response::Response {
+    let mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    ) && req.uri().path().starts_with("/v1/");
+    if !mutating || !s.follower_live() || !(s.leader)() {
+        return next.run(req).await;
+    }
+    let before = s.meta.catalog_changes().await.ok();
+    let resp = next.run(req).await;
+    if !resp.status().is_success() || s.meta.catalog_changes().await.ok() == before {
+        return resp;
+    }
+    let mut generation = 0;
+    s.generation.send_modify(|g| {
+        *g += 1;
+        generation = *g;
+    });
+    let mut acked = s.acked.subscribe();
+    if !matches!(
+        tokio::time::timeout(ACK_TIMEOUT, acked.wait_for(|a| *a >= generation)).await,
+        Ok(Ok(_))
+    ) {
+        tracing::warn!(generation, "catalog change not acknowledged by a follower in time");
+    }
+    resp
+}
+
 struct PeerCtx {
     node: ClusterNode,
     data: Arc<LocalServiceData>,
     artifacts: Arc<dyn ArtifactStore>,
+    meta: Arc<SqliteMetaStore>,
+    sync: Arc<ReplicationSync>,
     /// One shipper per (service, follower): each follower has its own position.
     shippers: DashMap<(ServiceId, String), Arc<Mutex<WalShipper>>>,
     public: Router,
     control: Router,
 }
 
-/// The routes mounted next to the cluster's own on the peer listener: `/peer/v1/wal/{db}`, `/blob/{sha256}`
-/// and `/forward`.
+/// The routes mounted next to the cluster's own on the peer listener: `/peer/v1/wal/{db}`, `/blob/{sha256}`,
+/// `/catalog`, `/sync` and `/forward`. `control` should carry the [`replication_barrier`].
 pub fn peer_routes(
     node: ClusterNode,
     data: Arc<LocalServiceData>,
     artifacts: Arc<dyn ArtifactStore>,
+    meta: Arc<SqliteMetaStore>,
+    sync: Arc<ReplicationSync>,
     public: Router,
     control: Router,
 ) -> Router {
@@ -439,6 +574,8 @@ pub fn peer_routes(
         node,
         data,
         artifacts,
+        meta,
+        sync,
         shippers: DashMap::new(),
         public,
         control,
@@ -446,6 +583,8 @@ pub fn peer_routes(
     Router::new()
         .route(WAL_PATH, post(h_wal))
         .route(BLOB_PATH, get(h_blob))
+        .route(CATALOG_PATH, post(h_catalog))
+        .route(SYNC_PATH, post(h_sync))
         .route(&format!("{FORWARD_PATH}/{{*path}}"), any(h_forward))
         .route(&format!("{FORWARD_PATH}/"), any(h_forward))
         .with_state(ctx)
@@ -472,8 +611,147 @@ async fn h_blob(State(c): State<Arc<PeerCtx>>, AxPath(sha): AxPath<String>) -> a
     };
     match c.artifacts.get(&d).await {
         Ok(bytes) => (StatusCode::OK, bytes).into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+        // Not in this store (e.g. a bundle, kept in the build cache): nothing a follower can fetch.
+        // A success without a body, so the follower tells it from an unreachable leader.
+        Err(_) => StatusCode::NO_CONTENT.into_response(),
     }
+}
+
+async fn h_sync(State(c): State<Arc<PeerCtx>>, req: AxRequest) -> axum::response::Response {
+    if req.extensions().get::<PeerSan>().and_then(|s| s.0.clone()).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !c.node.is_leader() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    let Ok(raw) = axum::body::to_bytes(req.into_body(), 4096).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    (StatusCode::OK, c.sync.poll(&v).await).into_response()
+}
+
+/// Body: `{"nonce": u64, "changes": u64}`, what the follower applied last. Answers an empty body when
+/// the catalog has not changed since, otherwise [`CATALOG_HEADER`] bytes (nonce, changes) and the
+/// `meta.db` snapshot.
+async fn h_catalog(State(c): State<Arc<PeerCtx>>, req: AxRequest) -> axum::response::Response {
+    if req.extensions().get::<PeerSan>().and_then(|s| s.0.clone()).is_none() {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !c.node.is_leader() {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    catalog_answer(&c.meta, c.sync.nonce, req).await
+}
+
+async fn catalog_answer(meta: &SqliteMetaStore, nonce: u64, req: AxRequest) -> axum::response::Response {
+    let Ok(raw) = axum::body::to_bytes(req.into_body(), 4096).await else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&raw) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let seen = (
+        v.get("nonce").and_then(Value::as_u64),
+        v.get("changes").and_then(Value::as_u64),
+    );
+    if seen.0 == Some(nonce) && meta.catalog_changes().await.ok() == seen.1 {
+        return (StatusCode::OK, Vec::new()).into_response();
+    }
+    match meta.catalog_snapshot().await {
+        Ok((changes, db)) => {
+            let mut out = Vec::with_capacity(CATALOG_HEADER + db.len());
+            out.extend_from_slice(&nonce.to_be_bytes());
+            out.extend_from_slice(&changes.to_be_bytes());
+            out.extend_from_slice(&db);
+            (StatusCode::OK, out).into_response()
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "catalog snapshot not produced");
+            StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        }
+    }
+}
+
+/// What a follower got asking the leader for an artifact.
+enum Fetched {
+    Bytes(Vec<u8>),
+    /// The leader's artifact store lacks it too (a build-cache bundle): nothing to fetch.
+    Absent,
+    /// Leader unreachable or failing: retry later.
+    Failed,
+}
+
+/// Store the `digests` missing here, fetched through `fetch`. Returns those still to retry.
+async fn fetch_artifacts<F, Fut>(
+    digests: impl IntoIterator<Item = Digest>,
+    artifacts: &dyn ArtifactStore,
+    fetch: &F,
+) -> Vec<Digest>
+where
+    F: Fn(Digest) -> Fut,
+    Fut: Future<Output = Fetched>,
+{
+    let mut retry = Vec::new();
+    for d in digests {
+        if artifacts.exists(&d).await.unwrap_or(false) {
+            continue;
+        }
+        let stored = match fetch(d).await {
+            Fetched::Absent => {
+                tracing::debug!(digest = %d, "artifact not on the leader either");
+                continue;
+            }
+            Fetched::Bytes(bytes) => artifacts.put(bytes::Bytes::from(bytes)).await.ok(),
+            Fetched::Failed => None,
+        };
+        if stored.as_ref() != Some(&d) {
+            tracing::debug!(digest = %d, "artifact not fetched from the leader");
+            retry.push(d);
+        }
+    }
+    retry
+}
+
+/// Follower side of [`CATALOG_PATH`]: apply a changed catalog, fetch the artifacts it references
+/// that are missing here, then run `hook`. Returns the new `(nonce, changes)` and the artifacts to
+/// fetch again later, or `None` when nothing changed or the catalog was not applied.
+async fn apply_catalog<F, Fut>(
+    answer: &[u8],
+    meta: &SqliteMetaStore,
+    artifacts: &dyn ArtifactStore,
+    fetch: &F,
+    hook: &CatalogHook,
+) -> Option<((u64, u64), Vec<Digest>)>
+where
+    F: Fn(Digest) -> Fut,
+    Fut: Future<Output = Fetched>,
+{
+    if answer.len() <= CATALOG_HEADER {
+        return None;
+    }
+    let nonce = u64::from_be_bytes(answer[..8].try_into().ok()?);
+    let changes = u64::from_be_bytes(answer[8..16].try_into().ok()?);
+    let digests = match meta.catalog_restore(answer[CATALOG_HEADER..].to_vec()).await {
+        Ok(d) => d,
+        Err(e) => {
+            tracing::warn!(error = %e, "catalog not applied");
+            return None;
+        }
+    };
+    let wanted: Vec<Digest> = digests.iter().filter_map(|d| d.parse().ok()).collect();
+    let retry = fetch_artifacts(wanted, artifacts, fetch).await;
+    hook().await;
+    tracing::info!(
+        nonce,
+        changes,
+        artifacts = digests.len(),
+        pending = retry.len(),
+        "catalog applied"
+    );
+    Some(((nonce, changes), retry))
 }
 
 async fn h_wal(State(c): State<Arc<PeerCtx>>, AxPath(db): AxPath<String>, req: AxRequest) -> axum::response::Response {
@@ -594,18 +872,162 @@ pub async fn run_leadership(adapter: Arc<ClusterAdapter>, schedules: Arc<Schedul
 // ---------------------------------------------------------------------------------------------
 // replication (follower side)
 
-/// While this node follows: pull every service's `data.db` from the leader and apply it. On leading, the
-/// copies become writable again.
-pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServiceData>, services: Services) {
-    let mut appliers: HashMap<ServiceId, Arc<Mutex<ReplicaApplier>>> = HashMap::new();
+/// Run `fut` unless a leadership change arrives first (`None`): the caller re-reads its role at once.
+// The future is a boxed `dyn Send`: a generic one carrying borrows trips rustc's higher-ranked `Send`
+// inference once `run_replication` is spawned.
+async fn unless_leadership_changes<T>(
+    rx: &mut broadcast::Receiver<LeaderChange>,
+    mut fut: std::pin::Pin<Box<dyn Future<Output = T> + Send + '_>>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        ev = rx.recv() => match ev {
+            Err(broadcast::error::RecvError::Closed) => Some(fut.await),
+            _ => None,
+        },
+        out = &mut fut => Some(out),
+    }
+}
+
+/// Make every replica copy writable again: clear the flag and close the connections opened as a
+/// replica (they carry `query_only`), so the first write after a failover succeeds.
+async fn step_down(data: &Arc<LocalServiceData>, appliers: &mut HashMap<ServiceId, Arc<Mutex<ReplicaApplier>>>) {
+    for (svc, _) in appliers.drain() {
+        data.set_replica(svc, false);
+        let d = data.clone();
+        if let Ok(Err(e)) = tokio::task::spawn_blocking(move || d.release(svc)).await {
+            tracing::warn!(service = %svc, error = %e, "replica connections not released");
+        }
+    }
+}
+
+/// What a follower has applied from the current leader.
+#[derive(Default)]
+struct FollowerState {
+    appliers: HashMap<ServiceId, Arc<Mutex<ReplicaApplier>>>,
+    /// (leader nonce, leader change counter) of the applied catalog.
+    catalog: Option<(u64, u64)>,
+    /// Artifacts of the applied catalog not fetched yet.
+    missing: Vec<Digest>,
+}
+
+/// One full pull: catalog, its missing artifacts, every service's `data.db`. True when all of it is
+/// current with the leader as of the moment the pull started.
+#[allow(clippy::too_many_arguments)]
+async fn pull_once(
+    st: &mut FollowerState,
+    client: &PeerClient,
+    addr: &str,
+    data: &Arc<LocalServiceData>,
+    services: &Services,
+    meta: &SqliteMetaStore,
+    artifacts: &dyn ArtifactStore,
+    on_catalog: &CatalogHook,
+) -> bool {
+    let mut ok = true;
+    let body = json!({ "nonce": st.catalog.map(|c| c.0), "changes": st.catalog.map(|c| c.1) })
+        .to_string()
+        .into_bytes();
+    // Owned captures: a future borrowing from the closure is not provably `Send` for `tokio::spawn`.
+    let fetch = |d: Digest| {
+        let (client, addr) = (client.clone(), addr.to_owned());
+        async move {
+            let path = BLOB_PATH.replace("{sha256}", &d.hex());
+            match client.get_bytes(&addr, &path).await {
+                Ok(b) if b.is_empty() && Digest::of(&b) != d => Fetched::Absent,
+                Ok(b) => Fetched::Bytes(b),
+                Err(_) => Fetched::Failed,
+            }
+        }
+    };
+    match client.post_bytes(addr, CATALOG_PATH, body, CATALOG_PULL_TIMEOUT).await {
+        Ok(answer) => {
+            tracing::debug!(bytes = answer.len(), seen = ?st.catalog, "catalog pulled");
+            if answer.len() > CATALOG_HEADER {
+                match apply_catalog(&answer, meta, artifacts, &fetch, on_catalog).await {
+                    Some((applied, retry)) => {
+                        st.catalog = Some(applied);
+                        st.missing = retry;
+                    }
+                    None => ok = false,
+                }
+            } else if !st.missing.is_empty() {
+                st.missing = fetch_artifacts(std::mem::take(&mut st.missing), artifacts, &fetch).await;
+            }
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "catalog pull failed");
+            ok = false;
+        }
+    }
+    ok &= st.missing.is_empty();
+    let ids: Vec<ServiceId> = services.load().keys().copied().collect();
+    for svc in ids {
+        let applied = st.appliers.get(&svc).map_or(Lsn::default(), |a| a.lock().applied_lsn());
+        let body = json!({ "epoch": applied.epoch.0, "counter": applied.counter })
+            .to_string()
+            .into_bytes();
+        let path = WAL_PATH.replace("{db}", &svc.to_string());
+        let bytes = match client.post_bytes(addr, &path, body, Duration::from_secs(30)).await {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::debug!(service = %svc, error = %e, "replication pull failed");
+                return false;
+            }
+        };
+        if bytes.is_empty() {
+            continue;
+        }
+        let Some(seg) = decode_segment(&bytes) else {
+            tracing::warn!(service = %svc, "malformed replication segment");
+            ok = false;
+            continue;
+        };
+        let applier = st
+            .appliers
+            .entry(svc)
+            .or_insert_with(|| Arc::new(Mutex::new(ReplicaApplier::new(data.clone(), svc))))
+            .clone();
+        match tokio::task::spawn_blocking(move || applier.lock().apply(seg)).await {
+            Ok(Ok(())) => {}
+            // The next pull reports the stale position and the leader answers with a snapshot.
+            Ok(Err(ReplicaError::Gap { .. })) => {
+                tracing::debug!(service = %svc, "replication gap, resyncing");
+                ok = false;
+            }
+            Ok(Err(e)) => {
+                tracing::warn!(service = %svc, error = %e, "replication segment refused");
+                ok = false;
+            }
+            Err(_) => ok = false,
+        }
+    }
+    ok
+}
+
+/// While this node follows: pull the control catalog (`meta.db`, plus the artifacts it references) and
+/// every service's `data.db` from the leader and apply them, each time the leader's sync poll reports a
+/// catalog change and at least every [`SYNC_HOLD`]. Any leadership change interrupts the wait; on
+/// leading, the copies become writable again at once.
+pub async fn run_replication(
+    adapter: Arc<ClusterAdapter>,
+    data: Arc<LocalServiceData>,
+    services: Services,
+    meta: Arc<SqliteMetaStore>,
+    artifacts: Arc<dyn ArtifactStore>,
+    on_catalog: CatalogHook,
+) {
+    let mut st = FollowerState::default();
+    let mut leadership = adapter.node.subscribe();
+    // The leader's (nonce, generation) as of the last sync answer.
+    let mut sync: Option<(u64, u64)> = None;
     let mut tick = tokio::time::interval(REPLICATION_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tick.tick().await;
         if !adapter.is_member() || adapter.node.is_leader() {
-            for (svc, _) in appliers.drain() {
-                data.set_replica(svc, false);
-            }
+            step_down(&data, &mut st.appliers).await;
+            sync = None;
+            unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
             continue;
         }
         // Witnesses hold no data.
@@ -617,42 +1039,47 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
             .and_then(|n| n.into_iter().find(|n| n.id == adapter.node_id))
             .is_some_and(|n| n.role == NodeRole::Witness);
         if witness {
+            unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
             continue;
         }
         let (Some(addr), Some(client)) = (adapter.node.leader_addr(), adapter.node.peer_client()) else {
+            unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
             continue;
         };
-        let ids: Vec<ServiceId> = services.load().keys().copied().collect();
-        for svc in ids {
-            let applied = appliers.get(&svc).map_or(Lsn::default(), |a| a.lock().applied_lsn());
-            let body = json!({ "epoch": applied.epoch.0, "counter": applied.counter })
-                .to_string()
-                .into_bytes();
-            let path = WAL_PATH.replace("{db}", &svc.to_string());
-            let bytes = match client.post_bytes(&addr, &path, body, Duration::from_secs(30)).await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::debug!(service = %svc, error = %e, "replication pull failed");
-                    break;
-                }
-            };
-            if bytes.is_empty() {
-                continue;
+        let pull = pull_once(
+            &mut st,
+            &client,
+            &addr,
+            &data,
+            &services,
+            &meta,
+            artifacts.as_ref(),
+            &on_catalog,
+        );
+        let Some(ok) = unless_leadership_changes(&mut leadership, Box::pin(pull)).await else {
+            continue;
+        };
+        if !ok {
+            sync = None;
+            unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
+            continue;
+        }
+        // Acknowledge the generation this pull covered, then hold until the next change.
+        let body = json!({ "nonce": sync.map(|s| s.0), "seen": sync.map(|s| s.1), "acked": sync.map(|s| s.1) })
+            .to_string()
+            .into_bytes();
+        let poll = client.post_bytes(&addr, SYNC_PATH, body, SYNC_HOLD + CATALOG_PULL_TIMEOUT);
+        match unless_leadership_changes(&mut leadership, Box::pin(poll)).await {
+            None => {}
+            Some(Ok(a)) if a.len() == 16 => {
+                sync = Some((
+                    u64::from_be_bytes(a[..8].try_into().unwrap_or_default()),
+                    u64::from_be_bytes(a[8..].try_into().unwrap_or_default()),
+                ));
             }
-            let Some(seg) = decode_segment(&bytes) else {
-                tracing::warn!(service = %svc, "malformed replication segment");
-                continue;
-            };
-            let applier = appliers
-                .entry(svc)
-                .or_insert_with(|| Arc::new(Mutex::new(ReplicaApplier::new(data.clone(), svc))))
-                .clone();
-            match tokio::task::spawn_blocking(move || applier.lock().apply(seg)).await {
-                Ok(Ok(())) => {}
-                // The next pull reports the stale position and the leader answers with a snapshot.
-                Ok(Err(ReplicaError::Gap { .. })) => tracing::debug!(service = %svc, "replication gap, resyncing"),
-                Ok(Err(e)) => tracing::warn!(service = %svc, error = %e, "replication segment refused"),
-                Err(_) => {}
+            Some(_) => {
+                sync = None;
+                unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
             }
         }
     }
@@ -662,6 +1089,386 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
 mod tests {
     use super::*;
     use bytes::Bytes;
+
+    async fn slugs(m: &SqliteMetaStore) -> Vec<String> {
+        use rt_store::{MetaStore, PageReq, ServiceFilter, TenantScope};
+        let page = m
+            .list_services(
+                TenantScope::Operator,
+                ServiceFilter::default(),
+                PageReq {
+                    limit: 100,
+                    cursor: None,
+                },
+            )
+            .await
+            .expect("list services");
+        let mut s: Vec<String> = page.items.into_iter().map(|s| s.slug).collect();
+        s.sort();
+        s
+    }
+
+    fn catalog_req(seen: Option<(u64, u64)>) -> AxRequest {
+        let body = json!({ "nonce": seen.map(|s| s.0), "changes": seen.map(|s| s.1) }).to_string();
+        AxRequest::builder()
+            .uri(CATALOG_PATH)
+            .body(Body::from(body))
+            .expect("request")
+    }
+
+    /// Leader answers its catalog; the follower applies it, fetches the deployed artifact it lacks and
+    /// reloads its tables: its services list then matches the leader's. An unchanged catalog is empty.
+    #[tokio::test]
+    async fn follower_learns_leader_catalog_and_artifacts() {
+        use rt_store::{LocalArtifactStore, MetaStore, TenantScope};
+        use rt_types::{CompileMode, NewService, NewTenant, NewVersion, RuntimeKind, ServiceConfig};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leader = SqliteMetaStore::open(&dir.path().join("l.db")).expect("leader meta");
+        let follower = SqliteMetaStore::open(&dir.path().join("f.db")).expect("follower meta");
+        let leader_art: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("la")).expect("art");
+        let follower_art: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("fa")).expect("art");
+
+        let t = leader
+            .create_tenant(NewTenant {
+                name: "acme".into(),
+                plan: "free".into(),
+                overrides: None,
+            })
+            .await
+            .expect("tenant");
+        let svc = leader
+            .create_service(
+                TenantScope::Tenant(t.id),
+                t.id,
+                NewService {
+                    slug: "app".into(),
+                    runtime: RuntimeKind::Deno,
+                    name: None,
+                    profile: None,
+                    environment: rt_types::DEFAULT_ENVIRONMENT.into(),
+                    project: rt_types::DEFAULT_PROJECT.into(),
+                    config: ServiceConfig::default(),
+                },
+            )
+            .await
+            .expect("service");
+        let source = leader_art
+            .put(Bytes::from_static(b"export default {}"))
+            .await
+            .expect("put");
+        leader
+            .add_version(
+                svc.id,
+                NewVersion {
+                    source_digest: source,
+                    compile: CompileMode::Lazy,
+                },
+            )
+            .await
+            .expect("version");
+        assert!(slugs(&follower).await.is_empty());
+
+        let resp = catalog_answer(&leader, 42, catalog_req(None)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: CatalogHook = {
+            let reloads = reloads.clone();
+            Arc::new(move || {
+                reloads.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {})
+            })
+        };
+        let fetch = leader_blobs(leader_art.clone());
+        let (applied, retry) = apply_catalog(&answer, &follower, follower_art.as_ref(), &fetch, &hook)
+            .await
+            .expect("applied");
+        assert!(retry.is_empty());
+        assert_eq!(applied.0, 42);
+        assert_eq!(slugs(&follower).await, slugs(&leader).await);
+        assert_eq!(slugs(&follower).await, vec!["app".to_string()]);
+        assert_eq!(
+            follower_art.get(&source).await.expect("artifact fetched"),
+            Bytes::from_static(b"export default {}")
+        );
+        assert_eq!(reloads.load(Ordering::Relaxed), 1);
+
+        // A service deployed after the first pull reaches the follower on the next pull, promptly.
+        leader
+            .create_service(
+                TenantScope::Tenant(t.id),
+                t.id,
+                NewService {
+                    slug: "later".into(),
+                    runtime: RuntimeKind::Deno,
+                    name: None,
+                    profile: None,
+                    environment: rt_types::DEFAULT_ENVIRONMENT.into(),
+                    project: rt_types::DEFAULT_PROJECT.into(),
+                    config: ServiceConfig::default(),
+                },
+            )
+            .await
+            .expect("later service");
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            catalog_answer(&leader, 42, catalog_req(Some(applied))),
+        )
+        .await
+        .expect("second pull answered promptly");
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let (applied, _) = apply_catalog(&answer, &follower, follower_art.as_ref(), &fetch, &hook)
+            .await
+            .expect("second catalog applied");
+        assert_eq!(slugs(&follower).await, vec!["app".to_string(), "later".to_string()]);
+        assert_eq!(reloads.load(Ordering::Relaxed), 2);
+
+        // Nothing changed since: an empty answer, nothing applied again.
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            catalog_answer(&leader, 42, catalog_req(Some(applied))),
+        )
+        .await
+        .expect("third pull answered promptly");
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        assert!(answer.is_empty());
+        let none = |_: Digest| async { Fetched::Failed };
+        assert!(apply_catalog(&answer, &follower, follower_art.as_ref(), &none, &hook)
+            .await
+            .is_none());
+        assert_eq!(reloads.load(Ordering::Relaxed), 2);
+        // A restarted leader (new nonce) answers the full catalog again.
+        let resp = catalog_answer(&leader, 43, catalog_req(Some(applied))).await;
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        assert!(answer.len() > CATALOG_HEADER);
+    }
+
+    /// The leader's `/blob` answer as the follower sees it.
+    fn leader_blobs(
+        art: Arc<dyn ArtifactStore>,
+    ) -> impl Fn(Digest) -> std::pin::Pin<Box<dyn Future<Output = Fetched> + Send>> {
+        move |d: Digest| {
+            let art = art.clone();
+            Box::pin(async move {
+                match art.get(&d).await {
+                    Ok(b) => Fetched::Bytes(b.to_vec()),
+                    Err(_) => Fetched::Absent,
+                }
+            })
+        }
+    }
+
+    async fn deploy(leader: &SqliteMetaStore, art: &Arc<dyn ArtifactStore>, slug: &str) -> (ServiceId, Digest) {
+        use rt_store::{MetaStore, TenantScope};
+        use rt_types::{CompileMode, NewService, NewTenant, NewVersion, RuntimeKind, ServiceConfig};
+        let t = leader
+            .create_tenant(NewTenant {
+                name: format!("t-{slug}"),
+                plan: "free".into(),
+                overrides: None,
+            })
+            .await
+            .expect("tenant");
+        let svc = leader
+            .create_service(
+                TenantScope::Tenant(t.id),
+                t.id,
+                NewService {
+                    slug: slug.into(),
+                    runtime: RuntimeKind::Deno,
+                    name: None,
+                    profile: None,
+                    environment: rt_types::DEFAULT_ENVIRONMENT.into(),
+                    project: rt_types::DEFAULT_PROJECT.into(),
+                    config: ServiceConfig::default(),
+                },
+            )
+            .await
+            .expect("service");
+        let source = art
+            .put(Bytes::from(format!("export default {{}} // {slug}")))
+            .await
+            .expect("put");
+        leader
+            .add_version(
+                svc.id,
+                NewVersion {
+                    source_digest: source,
+                    compile: CompileMode::Lazy,
+                },
+            )
+            .await
+            .expect("version");
+        (svc.id, source)
+    }
+
+    /// A version's bundle lives in the leader's build cache, not its artifact store: the follower
+    /// cannot fetch it and must not count the catalog as unapplied (it was restored again every tick).
+    /// An artifact whose fetch failed is kept for a retry, without restoring the catalog again.
+    #[tokio::test]
+    async fn catalog_applies_once_despite_unfetchable_bundle() {
+        use rt_store::{LocalArtifactStore, MetaStore};
+        let dir = tempfile::tempdir().expect("tempdir");
+        let leader = SqliteMetaStore::open(&dir.path().join("l.db")).expect("leader meta");
+        let follower = SqliteMetaStore::open(&dir.path().join("f.db")).expect("follower meta");
+        let leader_art: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("la")).expect("art");
+        let follower_art: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("fa")).expect("art");
+        let (svc, source) = deploy(&leader, &leader_art, "app").await;
+        let v = leader.list_versions(svc).await.expect("versions")[0].number;
+        leader
+            .set_bundle_digest(svc, v, Digest::of(b"bundle in the build cache"))
+            .await
+            .expect("bundle");
+        let hook: CatalogHook = Arc::new(|| Box::pin(async {}));
+
+        let resp = catalog_answer(&leader, 7, catalog_req(None)).await;
+        let answer = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+        let fetch = leader_blobs(leader_art.clone());
+        let (applied, retry) = apply_catalog(&answer, &follower, follower_art.as_ref(), &fetch, &hook)
+            .await
+            .expect("catalog counts as applied");
+        assert!(retry.is_empty(), "nothing left to fetch: {retry:?}");
+        assert!(follower_art.exists(&source).await.expect("exists"));
+        let resp = catalog_answer(&leader, 7, catalog_req(Some(applied))).await;
+        assert!(axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("body")
+            .is_empty());
+
+        // Leader unreachable while fetching: catalog applied, the source kept for a retry.
+        let follower2 = SqliteMetaStore::open(&dir.path().join("f2.db")).expect("meta");
+        let art2: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("fa2")).expect("art");
+        let down = |_: Digest| async { Fetched::Failed };
+        let (_, retry) = apply_catalog(&answer, &follower2, art2.as_ref(), &down, &hook)
+            .await
+            .expect("applied");
+        // Both the source and the (unknowable-as-absent) bundle are kept; the retry drops the bundle.
+        assert!(retry.contains(&source) && retry.len() == 2, "{retry:?}");
+        assert!(fetch_artifacts(retry, art2.as_ref(), &fetch).await.is_empty());
+        assert!(art2.exists(&source).await.expect("exists"));
+    }
+
+    /// A node that becomes leader must stop waiting for its replication tick at once.
+    #[tokio::test]
+    async fn leadership_change_interrupts_the_replication_wait() {
+        let (tx, mut rx) = broadcast::channel(4);
+        let waiting = tokio::spawn(async move {
+            unless_leadership_changes(&mut rx, Box::pin(tokio::time::sleep(Duration::from_secs(30)))).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        tx.send(LeaderChange {
+            leader_id: Some("me".into()),
+            epoch: Epoch(2),
+            term: 3,
+        })
+        .expect("send");
+        let out = tokio::time::timeout(Duration::from_millis(500), waiting)
+            .await
+            .expect("interrupted promptly")
+            .expect("task");
+        assert!(out.is_none());
+        let (_tx, mut rx) = broadcast::channel::<LeaderChange>(4);
+        assert_eq!(unless_leadership_changes(&mut rx, Box::pin(async { 5 })).await, Some(5));
+    }
+
+    fn barrier_app(sync: Arc<ReplicationSync>) -> Router {
+        let meta = sync.meta.clone();
+        Router::new()
+            .route(
+                "/v1/tenants",
+                post(move || {
+                    let meta = meta.clone();
+                    async move {
+                        use rt_store::MetaStore;
+                        meta.create_tenant(rt_types::NewTenant {
+                            name: "x".into(),
+                            plan: "free".into(),
+                            overrides: None,
+                        })
+                        .await
+                        .expect("tenant");
+                        StatusCode::CREATED
+                    }
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(sync, replication_barrier))
+    }
+
+    fn post_tenant() -> AxRequest {
+        AxRequest::builder()
+            .method("POST")
+            .uri("/v1/tenants")
+            .body(Body::empty())
+            .expect("req")
+    }
+
+    /// Single node (or a leader nobody pulls from): a catalog write is not delayed at all.
+    #[tokio::test]
+    async fn barrier_adds_no_latency_without_followers() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = SqliteMetaStore::open(&dir.path().join("m.db")).expect("meta");
+        let sync = Arc::new(ReplicationSync::with_leader(Box::new(|| true), meta));
+        let started = Instant::now();
+        let resp = barrier_app(sync).oneshot(post_tenant()).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// A deploy acknowledged on the leader was pulled by a follower first: the write wakes the
+    /// follower's poll, and its response waits until the follower acknowledges that generation.
+    /// Without an acknowledgement it still succeeds after `ACK_TIMEOUT`.
+    #[tokio::test]
+    async fn catalog_write_waits_for_a_follower_ack() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = SqliteMetaStore::open(&dir.path().join("m.db")).expect("meta");
+        let sync = Arc::new(ReplicationSync::with_leader(Box::new(|| true), meta));
+        let parse = |a: Vec<u8>| {
+            (
+                u64::from_be_bytes(a[..8].try_into().unwrap()),
+                u64::from_be_bytes(a[8..].try_into().unwrap()),
+            )
+        };
+        // The follower's first poll: unknown nonce, answered at once.
+        let (nonce, g0) = parse(sync.poll(&json!({})).await);
+        // Its next poll parks until a change.
+        let parked = {
+            let sync = sync.clone();
+            tokio::spawn(async move { sync.poll(&json!({ "nonce": nonce, "seen": g0, "acked": g0 })).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let write = tokio::spawn(barrier_app(sync.clone()).oneshot(post_tenant()));
+        let (_, g1) = parse(
+            tokio::time::timeout(Duration::from_secs(1), parked)
+                .await
+                .expect("the write woke the follower")
+                .expect("task"),
+        );
+        assert!(g1 > g0);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!write.is_finished(), "answered before any follower pulled the change");
+        // Follower pulled; its next poll acknowledges g1.
+        let ack = {
+            let sync = sync.clone();
+            tokio::spawn(async move { sync.poll(&json!({ "nonce": nonce, "seen": g1, "acked": g1 })).await })
+        };
+        let resp = tokio::time::timeout(Duration::from_millis(500), write)
+            .await
+            .expect("answered once acknowledged")
+            .expect("task")
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        ack.abort();
+
+        // A follower that never acknowledges: success after the bounded wait.
+        let started = Instant::now();
+        let resp = barrier_app(sync.clone()).oneshot(post_tenant()).await.expect("resp");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        assert!(started.elapsed() >= ACK_TIMEOUT && started.elapsed() < ACK_TIMEOUT + Duration::from_secs(1));
+    }
 
     fn seg(kind: SegmentKind, pages: Vec<(u32, Vec<u8>)>) -> Segment {
         Segment {

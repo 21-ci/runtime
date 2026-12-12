@@ -1374,6 +1374,54 @@ async fn load_tables(
     Ok(())
 }
 
+/// Schedules the engine runs that the freshly restored catalog no longer has.
+fn stale_schedules(
+    known: &HashMap<ScheduleId, ServiceId>,
+    fresh: &std::collections::HashSet<ScheduleId>,
+) -> Vec<ScheduleId> {
+    known.keys().filter(|id| !fresh.contains(id)).copied().collect()
+}
+
+/// A follower applied the leader's catalog (cluster): rebuild the tenant, key, route and service tables
+/// from `meta.db`, dropping tenants the catalog no longer has.
+async fn reload_catalog(
+    meta: &Arc<dyn MetaStore>,
+    tenants: &DashMap<TenantId, Tenant>,
+    keys: &KeyCache,
+    state: &ApiState,
+    node: &NodeImpl,
+) {
+    node.control.invalidate_all_env();
+    match meta.all_schedules().await {
+        Ok(all) => {
+            let stale = stale_schedules(&node.sched_services.lock(), &all.iter().map(|s| s.id).collect());
+            for id in stale {
+                node.sched_services.lock().remove(&id);
+                node.schedules.remove(id);
+            }
+            for s in all {
+                node.sched_services.lock().insert(s.id, s.service_id);
+                if let Err(e) = node.schedules.upsert(s) {
+                    tracing::warn!(error = %e, "schedule rejected by the engine");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "schedules not reloaded from the replicated catalog"),
+    }
+    let fresh = DashMap::new();
+    if let Err(e) = load_tables(meta, &fresh, keys).await {
+        tracing::warn!(error = %e, "tenant tables not reloaded from the replicated catalog");
+    } else {
+        tenants.retain(|id, _| fresh.contains_key(id));
+        for (id, t) in fresh {
+            tenants.insert(id, t);
+        }
+    }
+    if let Err(e) = rt_api::refresh_routes(state).await {
+        tracing::warn!(error = %e.message, "routes not refreshed from the replicated catalog");
+    }
+}
+
 pub async fn start_with(
     config: Config,
     secrets: NodeSecrets,
@@ -1487,6 +1535,7 @@ pub async fn start_with(
     let backup_meta = meta_db.clone();
     let tls_meta = backup_meta.clone();
     let asset_meta = backup_meta.clone();
+    let catalog_meta = backup_meta.clone();
     let meta: Arc<dyn MetaStore> = meta_db;
     // queue.db also holds the one-off schedules of std:schedule (its `delayed` table).
     let queue_db = SqliteQueueStore::open(
@@ -2211,13 +2260,21 @@ pub async fn start_with(
         cluster: cluster.clone(),
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
+    // Catalog writes on the leader wait (bounded) for one follower to pull them: see `cluster`.
+    let replication = Arc::new(crate::cluster::ReplicationSync::new(
+        cluster.clone(),
+        catalog_meta.clone(),
+    ));
+    let barrier = axum::middleware::from_fn_with_state(replication.clone(), crate::cluster::replication_barrier);
     {
         let peer_routes = crate::cluster::peer_routes(
             cluster_node.clone(),
             local_data.clone(),
             artifacts.clone(),
+            catalog_meta.clone(),
+            replication,
             invoke_router(state.clone(), Listener::Public),
-            control_router(state.clone()),
+            control_router(state.clone()).layer(barrier.clone()),
         );
         cluster.set_peer_routes(peer_routes);
         crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
@@ -2328,7 +2385,7 @@ pub async fn start_with(
     .await?;
     let control_addr = bind_tcp(
         &cfg.listeners.control,
-        control_router(state.clone()),
+        control_router(state.clone()).layer(barrier),
         &limits,
         &shutdown_rx,
         &mut servers,
@@ -2443,10 +2500,27 @@ pub async fn start_with(
             schedule_engine.clone(),
             fence.clone(),
         )));
+        let on_catalog: crate::cluster::CatalogHook = {
+            let (meta, tenants, keys, state, node) = (
+                meta.clone(),
+                tenant_table.clone(),
+                keys.clone(),
+                state.clone(),
+                node.clone(),
+            );
+            Arc::new(move || {
+                let (meta, tenants, keys, state, node) =
+                    (meta.clone(), tenants.clone(), keys.clone(), state.clone(), node.clone());
+                Box::pin(async move { reload_catalog(&meta, &tenants, &keys, &state, &node).await })
+            })
+        };
         background.push(tokio::spawn(crate::cluster::run_replication(
             cluster.clone(),
             local_data.clone(),
             service_table.clone(),
+            catalog_meta,
+            artifacts.clone(),
+            on_catalog,
         )));
         let q = queue_engine.clone();
         background.push(tokio::spawn(async move { q.run().await }));
@@ -2821,6 +2895,13 @@ pub async fn start_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_missing_from_the_restored_catalog_are_stale() {
+        let (a, b) = (ScheduleId::from_u128(1), ScheduleId::from_u128(2));
+        let known: HashMap<_, _> = [(a, ServiceId::from_u128(9)), (b, ServiceId::from_u128(9))].into();
+        assert_eq!(stale_schedules(&known, &[a].into()), vec![b]);
+    }
     use rt_host::SocketHost as _;
 
     fn ctx() -> TaskCtx {
