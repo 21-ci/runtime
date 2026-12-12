@@ -602,14 +602,14 @@
       },
       "linear_memory_keep_resident": {
         "type": "int",
-        "default": 1,
+        "default": 8,
         "min": 0,
         "help": "Keep resident linear memory in MB",
         "profile_scoped": "node",
         "profile_defaults": {
           "max_density": 0,
-          "balanced": 1,
-          "min_latency": 8
+          "balanced": 8,
+          "min_latency": 32
         }
       },
       "reuse_instances": {

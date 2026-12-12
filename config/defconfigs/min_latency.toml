@@ -96,7 +96,7 @@ reuse_max_uses = 1000
 [wasm]
 fuel = false
 reuse_max_idle = 8
-linear_memory_keep_resident = 8 # Keep 8MB resident
+linear_memory_keep_resident = 32 # Keep 32MB resident
 reuse_instances = true          # Reuse instances
 max_unused_warm_slots = 1000
 

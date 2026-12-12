@@ -87,7 +87,7 @@ The knobs that differ (from `config/schema.json`):
 | `deno.max_bound_per_m` | node | 128 | 64 | 32 |
 | `deno.isolate_pool_per_p` | node | 0 | 1 | 4 |
 | `deno.reuse_isolates` | service | false | false | true |
-| `wasm.linear_memory_keep_resident` (MB) | node | 0 | 1 | 8 |
+| `wasm.linear_memory_keep_resident` (MB) | node | 0 | 8 | 32 |
 | `wasm.reuse_instances` | service | false | false | true |
 | `wasm.max_unused_warm_slots` | node | 0 | 100 | 1000 |
 | `build.compile` | service | lazy | lazy | eager |

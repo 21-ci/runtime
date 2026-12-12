@@ -92,7 +92,7 @@ config block `"wasm": {"reuse_instances": true}`; `effective.reuse_instances.sou
 | `memory.critical` | 0.97 | 0.92 | 0.88 |
 | `memory.purge_min_interval` | 5s | 30s | 120s |
 | `cache.t1_share` | 10% | 20% | 35% |
-| `wasm.linear_memory_keep_resident` | 0 | 1 MB | 8 MB |
+| `wasm.linear_memory_keep_resident` | 0 | 8 MB | 32 MB |
 | `wasm.max_unused_warm_slots` | 0 | 100 | 1000 |
 
 **Caching and Service Lifecycle:**
@@ -339,7 +339,7 @@ fuel = false                    # Enable WASM fuel metering
 
 reuse_max_idle = 8              # Maximum idle reused instances
 
-linear_memory_keep_resident = 1 # Keep N MB of linear memory resident
+linear_memory_keep_resident = 8 # Keep N MB of linear memory resident
                                  # Profile-scoped: max_density=0, min_latency=8
 
 reuse_instances = false         # Reuse WASM instances across tasks

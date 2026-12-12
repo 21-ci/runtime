@@ -72,7 +72,7 @@ pub fn node_knobs(p: Profile) -> NodeProfileKnobs {
             memory_critical: 0.92,
             memory_purge_min_interval: Duration::from_secs(30),
             cache_t1_share: 0.20,
-            wasm_linear_memory_keep_resident: MIB,
+            wasm_linear_memory_keep_resident: 8 * MIB,
             wasm_max_unused_warm_slots: 100,
         },
         Profile::MinLatency => NodeProfileKnobs {
@@ -88,7 +88,7 @@ pub fn node_knobs(p: Profile) -> NodeProfileKnobs {
             memory_critical: 0.88,
             memory_purge_min_interval: Duration::from_secs(120),
             cache_t1_share: 0.35,
-            wasm_linear_memory_keep_resident: 8 * MIB,
+            wasm_linear_memory_keep_resident: 32 * MIB,
             wasm_max_unused_warm_slots: 1000,
         },
     }
