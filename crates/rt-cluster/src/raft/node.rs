@@ -76,8 +76,12 @@ impl RaftNode {
         let raft_cfg = Config {
             cluster_name: "21cloud".to_string(),
             heartbeat_interval: cfg.heartbeat_ms,
-            election_timeout_min: cfg.election_timeout_ms,
-            election_timeout_max: cfg.election_timeout_ms.saturating_mul(2),
+            // A follower campaigns only after its vote lease (`election_timeout_max`, also the leader lease)
+            // plus a randomised `min..=max` timeout, so failover takes `max + rand(min, max)`. Mapping the
+            // configured timeout T onto `T/2..=T` bounds failover to 1.5T..2T while keeping lease and fencing
+            // consistent (openraft derives both from `max`); `valid_timing` guarantees T/2 >= 2 x heartbeat.
+            election_timeout_min: cfg.election_timeout_ms / 2,
+            election_timeout_max: cfg.election_timeout_ms,
             enable_elect: cfg.role != NodeRole::Witness,
             snapshot_policy: SnapshotPolicy::LogsSinceLast(500),
             max_in_snapshot_log_to_keep: 100,

@@ -450,6 +450,26 @@ async fn leader_kill_elects_new_leader_and_bumps_epoch() {
     cluster.shutdown().await;
 }
 
+/// Failover must finish within twice the configured election timeout plus a small margin. The harness runs with
+/// `election_timeout_ms = 300`; openraft waits its vote lease (`election_timeout_max`) plus a randomised timeout
+/// before campaigning, so mapping the configured timeout onto `min = T, max = 2T` took 3T..4T (12–16 s live at 4 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn leader_failover_finishes_within_twice_election_timeout() {
+    const ELECTION_TIMEOUT: Duration = Duration::from_millis(300);
+    let bound = ELECTION_TIMEOUT * 2 + Duration::from_millis(150);
+    for _ in 0..3 {
+        let cluster = Cluster::with_roles(&[NodeRole::Voter, NodeRole::Voter, NodeRole::Witness]);
+        let old = cluster.wait_for_leader(Duration::from_secs(10)).await;
+        let started = std::time::Instant::now();
+        cluster.kill(&old).await;
+        let new = cluster.wait_for_leader(Duration::from_secs(15)).await;
+        let took = started.elapsed();
+        assert_ne!(new, old);
+        assert!(took <= bound, "failover took {took:?}, bound {bound:?}");
+        cluster.shutdown().await;
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_voters_plus_witness_survive_one_voter_loss() {
     let cluster = Cluster::with_roles(&[NodeRole::Voter, NodeRole::Voter, NodeRole::Witness]);
