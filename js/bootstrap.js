@@ -54,6 +54,7 @@ const {
   Proxy,
   ReflectApply,
   RegExpPrototypeTest,
+  FunctionPrototypeBind,
   FunctionPrototypeToString,
   SafeSet,
   SafeWeakMap,
@@ -450,8 +451,14 @@ defineGlobal("fetch", rtFetch);
 // std:kv
 // ---------------------------------------------------------------------------------------------
 
-const textEncoder = new encoding.TextEncoder();
-const textDecoder = new encoding.TextDecoder();
+// Bound to the original prototype methods: guests can replace `TextEncoder.prototype.encode` /
+// `TextDecoder.prototype.decode`, and the runtime's own wire encoding must not follow them.
+const textEncoder = ObjectFreeze({
+  encode: FunctionPrototypeBind(encoding.TextEncoder.prototype.encode, new encoding.TextEncoder()),
+});
+const textDecoder = ObjectFreeze({
+  decode: FunctionPrototypeBind(encoding.TextDecoder.prototype.decode, new encoding.TextDecoder()),
+});
 
 function encodeValue(value) {
   if (value instanceof Uint8Array) {
