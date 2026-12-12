@@ -34,6 +34,32 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+
+/// Buffers a gated response body; a body that arrives in one frame is passed through uncopied.
+#[derive(Default)]
+struct BodyAcc {
+    first: Option<Bytes>,
+    rest: BytesMut,
+}
+
+impl BodyAcc {
+    fn len(&self) -> usize {
+        self.first.as_ref().map_or(0, Bytes::len) + self.rest.len()
+    }
+    fn push(&mut self, data: Bytes) {
+        if self.first.is_none() && self.rest.is_empty() {
+            self.first = Some(data);
+            return;
+        }
+        if let Some(first) = self.first.take() {
+            self.rest.extend_from_slice(&first);
+        }
+        self.rest.extend_from_slice(&data);
+    }
+    fn finish(self) -> Bytes {
+        self.first.unwrap_or_else(|| self.rest.freeze())
+    }
+}
 use futures_util::future::poll_immediate;
 use futures_util::task::noop_waker_ref;
 use futures_util::StreamExt;
@@ -1190,7 +1216,7 @@ where
     let mut stream: Option<HyperOutgoingBody> = None;
     let mut streamed = 0u64;
     // Gated: the head and the body so far, held until the run (and its commit) finished.
-    let mut held: Option<(http::response::Parts, BytesMut)> = None;
+    let mut held: Option<(http::response::Parts, BodyAcc)> = None;
 
     loop {
         tokio::select! {
@@ -1209,7 +1235,7 @@ where
                                         if (buf.len() + data.len()) as u64 > cap {
                                             return Streamed { run: r, head, error: Some(StreamError::TooLarge) };
                                         }
-                                        buf.extend_from_slice(&data);
+                                        buf.push(data);
                                     }
                                 }
                                 Some(Some(Err(_))) => return Streamed { run: r, head, error: Some(StreamError::Body) },
@@ -1218,7 +1244,7 @@ where
                             }
                         }
                     }
-                    return Streamed { run: r, head: HeadState::Buffered(parts, buf.freeze()), error: None };
+                    return Streamed { run: r, head: HeadState::Buffered(parts, buf.finish()), error: None };
                 }
                 // The guest returned: the head may still sit in the channel, and whatever the
                 // body pipe holds now is all there will ever be.
@@ -1226,7 +1252,7 @@ where
                     match resp {
                         Ok(resp) => {
                             let (parts, mut body) = resp.into_parts();
-                            let mut buf = BytesMut::new();
+                            let mut buf = BodyAcc::default();
                             loop {
                                 match poll_immediate(body.frame()).await {
                                     Some(Some(Ok(frame))) => {
@@ -1234,7 +1260,7 @@ where
                                             if (buf.len() + data.len()) as u64 > cap {
                                                 return Streamed { run: r, head, error: Some(StreamError::TooLarge) };
                                             }
-                                            buf.extend_from_slice(&data);
+                                            buf.push(data);
                                         }
                                     }
                                     Some(Some(Err(_))) => return Streamed { run: r, head, error: Some(StreamError::Body) },
@@ -1242,7 +1268,7 @@ where
                                     None => return Streamed { run: r, head, error: Some(StreamError::Unfinished) },
                                 }
                             }
-                            head = HeadState::Buffered(parts, buf.freeze());
+                            head = HeadState::Buffered(parts, buf.finish());
                         }
                         Err(code) => head = HeadState::Error(code),
                     }
@@ -1266,7 +1292,7 @@ where
                 match h {
                     Ok(Ok(resp)) if gate => {
                         let (parts, body) = resp.into_parts();
-                        held = Some((parts, BytesMut::new()));
+                        held = Some((parts, BodyAcc::default()));
                         stream = Some(body);
                     }
                     Ok(Ok(resp)) => {
@@ -1295,7 +1321,7 @@ where
                                 let run = Err(wasmtime::Error::msg("response stream failed"));
                                 return Streamed { run, head, error: Some(StreamError::TooLarge) };
                             }
-                            buf.extend_from_slice(&data);
+                            buf.push(data);
                         }
                     }
                     Some(frame) => {
