@@ -288,7 +288,7 @@ mod tests {
         assert_eq!(store.put(data.clone()).await.unwrap(), h);
         put.assert();
         assert_eq!(store.get(&h).await.unwrap().unwrap(), data);
-        get.assert_hits(0);
+        get.assert_calls(0);
     }
 
     #[tokio::test]
@@ -306,7 +306,7 @@ mod tests {
         let store = S3BlobStore::new(dir.path(), cfg(&server), 1 << 20).unwrap();
         assert_eq!(&store.get(&h).await.unwrap().unwrap()[..], data);
         assert_eq!(&store.get(&h).await.unwrap().unwrap()[..], data);
-        get.assert_hits(1);
+        get.assert_calls(1);
         assert!(dir.path().join(&h).exists());
     }
 

@@ -247,6 +247,8 @@ fn sample_metrics(slot: &MetricsSlot) -> (Option<f64>, Option<f64>) {
     f.map_or((None, None), |f| f())
 }
 
+type ReportedLoad = (Option<f64>, Option<f64>);
+
 struct Member {
     node_id: String,
     meta: Meta,
@@ -269,7 +271,7 @@ struct Member {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     metrics: Arc<MetricsSlot>,
     /// Last `(cpu_pct, mem_pct)` each peer reported in its heartbeat (leader only).
-    reported: Mutex<HashMap<String, (Option<f64>, Option<f64>)>>,
+    reported: Mutex<HashMap<String, ReportedLoad>>,
 }
 
 impl Member {

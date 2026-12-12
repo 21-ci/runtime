@@ -74,8 +74,8 @@ impl ClusterSecretKey {
             .truncate(true)
             .mode(0o600)
             .open(path)
-            .map_err(|e| ClusterError::Io(e))?;
-        f.write_all(self.to_b64().as_bytes()).map_err(|e| ClusterError::Io(e))
+            .map_err(ClusterError::Io)?;
+        f.write_all(self.to_b64().as_bytes()).map_err(ClusterError::Io)
     }
 
     fn cipher(&self) -> Aes256Gcm {

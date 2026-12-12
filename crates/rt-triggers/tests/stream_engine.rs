@@ -734,7 +734,8 @@ async fn ac_stm_eng_15_trim_runs_on_its_interval() {
     for _ in 0..40 {
         r.step(1, 1_000).await;
         first = r.store.heads(t.id).await.unwrap()[0].first;
-        if first > 0 {
+        // The store trims before the metric is bumped; wait for both.
+        if first > 0 && r.metrics.stream_trimmed_total.get() > 0 {
             break;
         }
     }

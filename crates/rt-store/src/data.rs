@@ -3464,7 +3464,7 @@ impl BlobBackend for BlobHandle {
             let Some((meta, file)) = row else { return Ok(None) };
             match tokio::fs::File::open(object_path(&self.dir.join("objects"), &file)?).await {
                 Ok(f) => break (meta, f),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 8 => attempts += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && attempts < 1000 => attempts += 1,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(e) => return Err(e.into()),
             }
