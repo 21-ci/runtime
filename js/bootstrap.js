@@ -2552,28 +2552,29 @@ async function pumpResponse(res) {
     op_rt_resp_end();
     return true;
   }
-  const headers = [];
-  for (const pair of res.headers) {
-    ArrayPrototypePush(headers, [pair[0], pair[1]]);
-  }
-  const cookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
-  if (cookies.length > 1) {
-    for (let i = 0; i < headers.length; i++) {
-      if (headers[i][0] === "set-cookie") {
-        ArrayPrototypeSplice(headers, i, 1);
-        i--;
-      }
-    }
-    for (let i = 0; i < cookies.length; i++) {
-      ArrayPrototypePush(headers, ["set-cookie", cookies[i]]);
-    }
-  }
-  op_rt_respond(res.status, headers);
-  if (res.body === null) {
+  // The internal list already preserves separate Set-Cookie values. Iterating Headers
+  // normalizes/sorts it and allocates pairs that we would immediately copy again.
+  // This also materializes a lazy string body without creating a ReadableStream.
+  const inner = responseMod.toInnerResponseForDenoServe(res);
+  op_rt_respond(inner.status, responseMod.wireHeaderList(inner));
+  if (inner.body === null) {
     op_rt_resp_end();
     return true;
   }
-  const reader = res.body.getReader();
+  const body = inner.body;
+  if (body.streamOrStatic.consumed === false) {
+    try {
+      const value = body.consume();
+      const bytes = typeof value === "string" ? textEncoder.encode(value) : value;
+      await op_rt_resp_chunk(bytes);
+      op_rt_resp_end();
+      return true;
+    } catch (e) {
+      await op_rt_resp_abort(toErrorText(e));
+      return false;
+    }
+  }
+  const reader = body.stream.getReader();
   try {
     for (;;) {
       const r = await reader.read();
