@@ -176,10 +176,74 @@ pub fn create_isolate(cfg: &DenoExecutorConfig, reservation: Option<Reservation>
     })
 }
 
+impl Isolate {
+    /// Make this isolate current until the guard drops. Not tied to a borrow of `self`, so the
+    /// runtime can be used mutably while the guard is held.
+    pub fn enter(&self) -> Entered {
+        // SAFETY: `self` owns a live isolate that is exited between uses.
+        unsafe { Entered::new(self.raw) }
+    }
+
+    /// Bind a (possibly pooled) isolate to a task: its reservation becomes the isolate's (the
+    /// pool's is released), topped up to the heap limit V8 already granted plus the buffers the
+    /// bootstrap holds. `Err` = the governor refused (`oom`).
+    #[allow(clippy::result_unit_err)] // the only failure is the governor's refusal (`oom` is set)
+    pub fn attach(&mut self, reservation: Reservation, limit_mb: u32, clock: ClockState) -> Result<(), ()> {
+        if !self.mem.0.attach(reservation, u64::from(limit_mb) * MIB) {
+            return Err(());
+        }
+        *self.runtime.op_state().borrow_mut().borrow_mut::<ClockState>() = clock;
+        Ok(())
+    }
+
+    pub fn oom(&self) -> bool {
+        self.mem.0.oom()
+    }
+}
+
 #[cfg(test)]
 mod lifecycle_bench {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn fresh_snapshot_has_no_request_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let cfg = DenoExecutorConfig::default();
+        for _ in 0..2 {
+            let mut isolate = create_isolate(&cfg, None).unwrap();
+            let _entered = isolate.enter();
+            isolate
+                .runtime
+                .execute_script(
+                    "snapshot_isolation",
+                    r#"
+                if (Object.hasOwn(globalThis, "__snapshot_request_state")) throw Error("leaked request");
+                if (Object.hasOwn(globalThis, "__rt_seal")) throw Error("unsealed");
+                if (Object.hasOwn(globalThis, "__rt_warmup")) throw Error("leaked warmup");
+                if (Headers.prototype.__snapshot_request_state) throw Error("leaked prototype");
+                if (new Headers().has("x-rt-warmup")) throw Error("leaked headers");
+                if (new Response().body !== null) throw Error("leaked body");
+                globalThis.__snapshot_request_state = new Request("https://tenant.invalid/");
+                Headers.prototype.__snapshot_request_state = true;
+            "#,
+                )
+                .unwrap();
+            isolate
+                .runtime
+                .execute_script(
+                    "prototype_isolation",
+                    r#"
+                if (!Headers.prototype.__snapshot_request_state) throw Error("missing mutation");
+            "#,
+                )
+                .unwrap();
+        }
+    }
 
     /// Fresh isolates only: includes snapshot restore, sealing and disposal, never warm reuse.
     /// Run with `cargo test -p rt-exec-deno --release --lib fresh_isolate_lifecycle -- --ignored --nocapture`.
@@ -210,30 +274,5 @@ mod lifecycle_bench {
             disposed.as_micros() / 200,
             started.elapsed().as_micros() / 200,
         );
-    }
-}
-
-impl Isolate {
-    /// Make this isolate current until the guard drops. Not tied to a borrow of `self`, so the
-    /// runtime can be used mutably while the guard is held.
-    pub fn enter(&self) -> Entered {
-        // SAFETY: `self` owns a live isolate that is exited between uses.
-        unsafe { Entered::new(self.raw) }
-    }
-
-    /// Bind a (possibly pooled) isolate to a task: its reservation becomes the isolate's (the
-    /// pool's is released), topped up to the heap limit V8 already granted plus the buffers the
-    /// bootstrap holds. `Err` = the governor refused (`oom`).
-    #[allow(clippy::result_unit_err)] // the only failure is the governor's refusal (`oom` is set)
-    pub fn attach(&mut self, reservation: Reservation, limit_mb: u32, clock: ClockState) -> Result<(), ()> {
-        if !self.mem.0.attach(reservation, u64::from(limit_mb) * MIB) {
-            return Err(());
-        }
-        *self.runtime.op_state().borrow_mut().borrow_mut::<ClockState>() = clock;
-        Ok(())
-    }
-
-    pub fn oom(&self) -> bool {
-        self.mem.0.oom()
     }
 }
