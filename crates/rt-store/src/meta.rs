@@ -656,6 +656,66 @@ pub trait MetaStore: Send + Sync {
 /// Read-only connections of a file-backed `meta.db` ([`SqliteMetaStore::open`]).
 pub const META_READERS: usize = 4;
 
+/// `meta.db` tables that stay node-local under catalog replication.
+pub const CATALOG_LOCAL_TABLES: &[&str] = &["node_secrets", "telemetry_state", "cache_freq"];
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Body of [`SqliteMetaStore::catalog_restore`]; `src` is attached, foreign keys are off.
+fn restore_from_src(c: &Connection) -> Result<Vec<String>> {
+    let schema = |db: &str| -> Result<i64> { Ok(c.query_row(&format!("PRAGMA {db}.user_version"), [], |r| r.get(0))?) };
+    let (mine, theirs) = (schema("main")?, schema("src")?);
+    if mine != theirs {
+        return Err(StoreError::Invalid(format!(
+            "catalog schema {theirs} does not match local schema {mine}"
+        )));
+    }
+    let tables: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT name FROM main.sqlite_master WHERE type = 'table' \
+             AND (name NOT LIKE 'sqlite_%' OR name = 'sqlite_sequence') \
+             AND name IN (SELECT name FROM src.sqlite_master WHERE type = 'table')",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let copy = (|| -> Result<()> {
+        for t in tables.iter().filter(|t| !CATALOG_LOCAL_TABLES.contains(&t.as_str())) {
+            let q = quote_ident(t);
+            let cols: Vec<String> = {
+                let mut st = c.prepare(&format!("SELECT name FROM pragma_table_info({})", quote_lit(t)))?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                rows.map(|r| r.map(|n| quote_ident(&n)))
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let cols = cols.join(", ");
+            c.execute(&format!("DELETE FROM main.{q}"), [])?;
+            c.execute(&format!("INSERT INTO main.{q} ({cols}) SELECT {cols} FROM src.{q}"), [])?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = copy {
+        let _ = c.execute_batch("ROLLBACK");
+        return Err(e);
+    }
+    c.execute_batch("COMMIT")?;
+    let mut st = c.prepare(
+        "SELECT source_digest FROM versions \
+         UNION SELECT lock_digest FROM versions WHERE lock_digest IS NOT NULL \
+         UNION SELECT bundle_digest FROM versions WHERE bundle_digest IS NOT NULL \
+         UNION SELECT module_digest FROM lock_modules",
+    )?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn quote_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// `rusqlite`-backed [`MetaStore`]. Writes run on one writer thread (the only read-write
 /// connection); reads run on [`META_READERS`] read-only connections, each on its own thread, so
 /// the control API, route snapshots and usage flushes do not serialize behind each other (WAL).
@@ -4813,6 +4873,55 @@ impl SqliteMetaStore {
                 Ok(())
             })
             .await
+    }
+
+    // -- catalog replication (cluster) --
+
+    /// Rows modified through the writer since it opened: changes whenever the catalog may have.
+    pub async fn catalog_changes(&self) -> Result<u64> {
+        self.db
+            .call(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))? as u64))
+            .await
+    }
+
+    /// A consistent copy of the whole `meta.db` (`VACUUM INTO`) with [`Self::catalog_changes`] at
+    /// the moment it was taken. The leader ships it to followers ([`Self::catalog_restore`]).
+    pub async fn catalog_snapshot(&self) -> Result<(u64, Vec<u8>)> {
+        self.db
+            .call(|c| {
+                let tmp = std::env::temp_dir().join(format!("rt-catalog-{}.db", crate::sqlutil::unique_name()));
+                let out = (|| {
+                    c.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+                    let changes = c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))? as u64;
+                    Ok((changes, std::fs::read(&tmp)?))
+                })();
+                let _ = std::fs::remove_file(&tmp);
+                out
+            })
+            .await
+    }
+
+    /// Replace every replicated table of this `meta.db` with the rows of `snapshot` (a leader's
+    /// [`Self::catalog_snapshot`]), in one transaction. Node-local tables ([`CATALOG_LOCAL_TABLES`])
+    /// stay. Refused when the schema versions differ. Returns the artifact digests the catalog
+    /// references (sources, locks, bundles, vendored modules), so the caller can fetch missing ones.
+    pub async fn catalog_restore(&self, snapshot: Vec<u8>) -> Result<Vec<String>> {
+        let out = self
+            .db
+            .call(move |c| {
+                let tmp = std::env::temp_dir().join(format!("rt-catalog-{}.db", crate::sqlutil::unique_name()));
+                std::fs::write(&tmp, &snapshot)?;
+                c.execute_batch("PRAGMA foreign_keys = OFF")?;
+                let attached = c.execute("ATTACH DATABASE ?1 AS src", [tmp.to_string_lossy()]);
+                let out = attached.map_err(StoreError::from).and_then(|_| restore_from_src(c));
+                let _ = c.execute_batch("DETACH DATABASE src");
+                let _ = c.execute_batch("PRAGMA foreign_keys = ON");
+                let _ = std::fs::remove_file(&tmp);
+                out
+            })
+            .await?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
     }
 
     // -- hosted DNS --
