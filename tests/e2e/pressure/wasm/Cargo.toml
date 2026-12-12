@@ -1,0 +1,22 @@
+[package]
+name = "rt-pressure-wasm"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "Pressure/abuse handler for the WASM executor (tests/e2e/pressure)"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+wasip2 = "2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+panic = "abort"
+codegen-units = 1
+
+# Standalone crate: NOT a member of the runtime workspace.
+[workspace]
