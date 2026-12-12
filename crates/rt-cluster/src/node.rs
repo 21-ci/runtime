@@ -1,7 +1,7 @@
 //! [`ClusterNode`]: the facade `rt-server` wires into `rt-api`'s `ClusterControl`.
 //!
 //! A node is either `Single` (no cluster) or a member of one. Membership state lives under
-//! `<data_dir>/cluster/` (`state.json`, `ca.crt`, `ca.key` on voters only, `node.key`, `node.crt`, `cluster.db`), all
+//! `<data_dir>/cluster/` (`state.json`, `ca.crt`, `ca.key` on the creator only, `node.key`, `node.crt`, `cluster.db`), all
 //! written 0600. Mutations are leader-only and answer `NotLeader { leader: <node id> }` elsewhere.
 //!
 //! Join: the joiner pins the CA hash from the token, posts the token secret and a CSR to `/peer/v1/join` over
@@ -169,12 +169,17 @@ fn load(dir: &Path) -> Result<Option<Material>, ClusterError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
+    let (node_key_pem, node_cert_pem) = match std::fs::read(dir.join("node-identity.json")) {
+        Ok(bytes) => serde_json::from_slice::<(String, String)>(&bytes).map_err(internal)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (read("node.key")?, read("node.crt")?),
+        Err(e) => return Err(e.into()),
+    };
     Ok(Some(Material {
         meta,
         ca_pem: read("ca.crt")?,
         ca_key_pem,
-        node_key_pem: read("node.key")?,
-        node_cert_pem: read("node.crt")?,
+        node_key_pem,
+        node_cert_pem,
     }))
 }
 
@@ -200,9 +205,9 @@ struct JoinResp {
     cluster_id: String,
     name: String,
     ca_cert_pem: String,
-    ca_key_pem: Option<String>,
     node_cert_pem: String,
     leader_id: String,
+    leader_addr: String,
     /// base64url cluster secret key (all roles; never the CA key). Absent from older leaders.
     #[serde(default)]
     cluster_secret_key: Option<String>,
@@ -712,6 +717,7 @@ impl Inner {
                 weak_inner.clone(),
                 weak_member.clone(),
             )));
+            t.push(tokio::spawn(renewal_loop(weak_inner.clone(), weak_member.clone())));
             t.push(tokio::spawn(monitor(weak_inner, weak_member)));
         }
         self.tls.store(Some(tls_cfg));
@@ -903,6 +909,11 @@ impl ClusterNode {
         self.inner.member.load().as_ref().and_then(|m| m.leader_addr())
     }
 
+    /// Shared outbound peer identity, including subsequent certificate renewals.
+    pub fn peer_client(&self) -> Option<PeerClient> {
+        self.inner.member.load().as_ref().map(|m| m.client.clone())
+    }
+
     pub fn leader_id(&self) -> Option<String> {
         self.inner.member.load().as_ref().and_then(|m| m.raft.leader_id())
     }
@@ -1084,16 +1095,11 @@ impl ClusterNode {
             csr_pem,
         };
         let client = PeerClient::pinned(&body.ca_sha256)?;
-        let (resp, contact) = join_request(&client, candidates, &wire, inner.cfg.allow_loopback).await?;
+        let (resp, _contact) = join_request(&client, candidates, &wire, inner.cfg.allow_loopback).await?;
 
         let ca_der_hash = peer::cert_pem_sha256(&resp.ca_cert_pem)?;
         if ca_der_hash != body.ca_sha256 || resp.cluster_id != body.cluster_id {
             return Err(ClusterError::CaMismatch);
-        }
-        if (body.role == NodeRole::Voter) != resp.ca_key_pem.is_some() {
-            return Err(ClusterError::Internal(
-                "leader answered with an unexpected CA key policy".to_string(),
-            ));
         }
         let mat = Material {
             meta: Meta {
@@ -1106,7 +1112,7 @@ impl ClusterNode {
                 zone,
             },
             ca_pem: resp.ca_cert_pem,
-            ca_key_pem: resp.ca_key_pem,
+            ca_key_pem: None,
             node_key_pem: key_pem,
             node_cert_pem: resp.node_cert_pem,
         };
@@ -1121,7 +1127,7 @@ impl ClusterNode {
         }
         match inner.start_member(mat).await {
             Ok(m) => {
-                lock(&m.learned).insert(resp.leader_id, contact);
+                lock(&m.learned).insert(resp.leader_id, resp.leader_addr);
                 Ok(inner.view())
             }
             Err(e) => {
@@ -1519,6 +1525,8 @@ fn peer_router(inner: Weak<Inner>) -> Router {
     Router::new()
         .route(JOIN_PATH, post(h_join).layer(DefaultBodyLimit::max(64 * 1024)))
         .route(HEARTBEAT_PATH, post(h_heartbeat))
+        .route("/peer/v1/ca/sign", post(h_sign))
+        .route("/peer/v1/renew", post(h_renew))
         .route(LEAVE_PATH, post(h_leave))
         .route(PROMOTE_PATH, post(h_promote))
         .route(
@@ -1650,6 +1658,134 @@ async fn h_promote(
     Ok(Json(Empty {}))
 }
 
+#[derive(Serialize, Deserialize)]
+struct SignReq {
+    node_id: String,
+    csr_pem: String,
+    #[serde(default)]
+    joining: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SignedCert {
+    node_cert_pem: String,
+}
+
+fn current_member(m: &Member, id: &str) -> bool {
+    m.raft.nodes().iter().any(|n| n.id == id && n.state != NodeState::Left)
+}
+
+async fn sign_at_holder(m: &Member, req: &SignReq) -> Result<String, ClusterError> {
+    if let Some(ca) = &m.ca {
+        return ca.sign_node_csr(&req.csr_pem, &req.node_id);
+    }
+    for n in m.raft.nodes() {
+        if n.id == m.node_id || n.state == NodeState::Left {
+            continue;
+        }
+        if let Ok(cert) = m
+            .client
+            .post_json::<_, SignedCert>(&n.advertise_addr, "/peer/v1/ca/sign", req)
+            .await
+        {
+            return Ok(cert.node_cert_pem);
+        }
+    }
+    Err(ClusterError::Unreachable("cluster CA holder is unavailable".into()))
+}
+
+async fn h_sign(
+    State(s): State<PeerState>,
+    Extension(san): Extension<PeerSan>,
+    Json(req): Json<SignReq>,
+) -> Result<Json<SignedCert>, ApiError> {
+    let m = s.member()?;
+    let caller = san_node_id(&san).ok_or_else(|| ClusterError::Invalid("missing node SAN".into()))?;
+    // Only the elected leader may authorize a new identity; renewal is self-service
+    // for current members. Never trust the CSR's requested subject or SAN.
+    let authorized = if req.joining {
+        m.raft.leader_id().as_deref() == Some(caller)
+            && !m.raft.is_revoked(&req.node_id)
+            && !current_member(&m, &req.node_id)
+    } else {
+        caller == req.node_id && current_member(&m, caller)
+    };
+    if !authorized {
+        return Err(ClusterError::Invalid("certificate signing is not authorized".into()).into());
+    }
+    let ca =
+        m.ca.as_ref()
+            .ok_or_else(|| ClusterError::Unreachable("not a CA holder".into()))?;
+    Ok(Json(SignedCert {
+        node_cert_pem: ca.sign_node_csr(&req.csr_pem, &req.node_id)?,
+    }))
+}
+
+async fn h_renew(
+    State(s): State<PeerState>,
+    Extension(san): Extension<PeerSan>,
+    Json(mut req): Json<SignReq>,
+) -> Result<Json<SignedCert>, ApiError> {
+    let m = s.member()?;
+    let caller = san_node_id(&san).ok_or_else(|| ClusterError::Invalid("missing node SAN".into()))?;
+    if caller != req.node_id || !current_member(&m, caller) {
+        return Err(ClusterError::Invalid("renewal requires the member's own certificate".into()).into());
+    }
+    req.joining = false;
+    // A relay cannot impersonate the original caller at the holder: clients send
+    // renewal directly to holders using their existing mutual-TLS identity.
+    let ca =
+        m.ca.as_ref()
+            .ok_or_else(|| ClusterError::Unreachable("not a CA holder".into()))?;
+    Ok(Json(SignedCert {
+        node_cert_pem: ca.sign_node_csr(&req.csr_pem, &req.node_id)?,
+    }))
+}
+
+async fn renewal_loop(inner: Weak<Inner>, member: Weak<Member>) {
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let (Some(inner), Some(m)) = (inner.upgrade(), member.upgrade()) else {
+            return;
+        };
+        let result = async {
+            let cert = std::fs::read_to_string(inner.cluster_dir.join("node.crt"))?;
+            if crate::identity::certificate_not_after(&cert)? - now_ms() / 1000 > 30 * 86_400 {
+                // Normal certificates need no per-second filesystem reads or ASN.1 parsing.
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                return Ok::<(), ClusterError>(());
+            }
+            if !current_member(&m, &m.node_id) {
+                return Ok(());
+            }
+            let (key, csr) = NodeKeys::generate(&m.node_id)?;
+            let cert = sign_at_holder(
+                &m,
+                &SignReq {
+                    node_id: m.node_id.clone(),
+                    csr_pem: csr,
+                    joining: false,
+                },
+            )
+            .await?;
+            let cfg = peer::server_config(&m.ca_pem, &cert, &key)?;
+            // One atomic authoritative bundle prevents mismatched cert/key after a crash.
+            let bundle = serde_json::to_vec(&(&key, &cert)).map_err(internal)?;
+            write_private(&inner.cluster_dir.join("node-identity.json"), &bundle)?;
+            write_private(&inner.cluster_dir.join("node.key"), key.as_bytes())?;
+            write_private(&inner.cluster_dir.join("node.crt"), cert.as_bytes())?;
+            m.client.reload(&m.meta.ca_sha256, &cert, &key)?;
+            inner.tls.store(Some(cfg));
+            Ok(())
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, "node certificate renewal failed");
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
+    }
+}
+
 async fn h_join(
     State(s): State<PeerState>,
     Extension(PeerAddr(ip)): Extension<PeerAddr>,
@@ -1666,16 +1802,12 @@ async fn h_join(
         .map_err(|_| ClusterError::Invalid("too many concurrent join attempts, retry later".to_string()))?;
     let m = inner.member()?;
     if !m.raft.is_leader() {
-        return Err(ApiError {
-            error: ClusterError::NotLeader {
-                leader: m.raft.leader_id(),
-            },
-            leader_addr: m.leader_addr(),
-        });
+        let addr = m.leader_addr().ok_or_else(|| ClusterError::NotLeader {
+            leader: m.raft.leader_id(),
+        })?;
+        let response = m.client.post_json(&addr, JOIN_PATH, &w).await?;
+        return Ok(Json(response));
     }
-    let ca =
-        m.ca.as_ref()
-            .ok_or_else(|| ClusterError::Internal("leader holds no CA key".to_string()))?;
     check_protocol(w.protocol_version)?;
     if w.node_id.parse::<ulid::Ulid>().is_err() {
         return Err(ClusterError::Invalid("node_id is not a valid id".to_string()).into());
@@ -1707,7 +1839,15 @@ async fn h_join(
             now_secs: now_ms() / 1000,
         })
         .await?;
-    let cert = ca.sign_node_csr(&w.csr_pem, &w.node_id)?;
+    let cert = sign_at_holder(
+        &m,
+        &SignReq {
+            node_id: w.node_id.clone(),
+            csr_pem: w.csr_pem.clone(),
+            joining: true,
+        },
+    )
+    .await?;
 
     let node = inner.node_view(
         &w.node_id,
@@ -1726,9 +1866,9 @@ async fn h_join(
         cluster_id: m.meta.cluster_id.clone(),
         name: m.meta.name.clone(),
         ca_cert_pem: m.ca_pem.clone(),
-        ca_key_pem: (w.role == NodeRole::Voter).then(|| ca.key_pem()),
         node_cert_pem: cert,
         leader_id: m.node_id.clone(),
+        leader_addr: lock(&m.own_addr).clone(),
         cluster_secret_key: Some(ClusterSecretKey::load_or_create(&inner.secret_key_path())?.to_b64()),
     };
     Ok(Json(resp))

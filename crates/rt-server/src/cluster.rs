@@ -2,30 +2,27 @@
 //! (`/peer/v1/wal`, `/blob`, `/forward`), the leader-driven schedule arming and the replication loop.
 //!
 //! The leader owns every service (whole-node ownership). A follower proxies stateful traffic to the leader
-//! through the forward route (the request travels as one JSON envelope over the mTLS peer channel), pulls each
+//! through a streaming HTTP hop over the mTLS peer channel, pulls each
 //! service's `data.db` from the leader's [`WalShipper`] and turns it into a read-only copy.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwap;
 use axum::body::Body;
 use axum::extract::{Path as AxPath, Request as AxRequest, State};
-use axum::http::{HeaderName, HeaderValue, Method, Response, StatusCode, Uri};
+use axum::http::{HeaderName, HeaderValue, Response, StatusCode, Uri};
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{any, get, post};
 use axum::Router;
-use base64::Engine as _;
-use bytes::Bytes;
 use dashmap::DashMap;
 use parking_lot::Mutex;
 use rt_api::cluster::PeerChannel;
 use rt_api::state::{ClusterApiError, ClusterControl, ClusterFuture};
-use rt_cluster::peer::{cert_pem_sha256, PeerClient, PeerSan, BLOB_PATH, FORWARD_PATH, WAL_PATH};
+use rt_cluster::peer::{PeerSan, BLOB_PATH, FORWARD_PATH, WAL_PATH};
 use rt_cluster::{ClusterError, ClusterNode};
 use rt_store::replicate::{Lsn, ReplicaApplier, ReplicaError, Segment, SegmentKind, WalShipper};
 use rt_store::{ArtifactStore, EpochFence, LocalServiceData};
@@ -39,14 +36,11 @@ use rt_types::{Digest, Service, ServiceId};
 use serde_json::{json, Value};
 use tower::ServiceExt as _;
 
-/// Largest request or response body proxied through the forward route.
-const FORWARD_BODY_MAX: usize = 32 * 1024 * 1024;
-const FORWARD_TIMEOUT: Duration = Duration::from_secs(60);
+const FORWARD_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a follower asks the leader for new WAL segments.
 const REPLICATION_INTERVAL: Duration = Duration::from_secs(2);
 /// Safety net next to the `LeaderChange` events: leadership, epoch and membership are re-read this often.
 const LEADERSHIP_RESYNC: Duration = Duration::from_secs(1);
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 
 type Services = Arc<ArcSwap<HashMap<ServiceId, Arc<Service>>>>;
 
@@ -57,26 +51,22 @@ type Services = Arc<ArcSwap<HashMap<ServiceId, Arc<Service>>>>;
 pub struct ClusterAdapter {
     node: ClusterNode,
     node_id: String,
-    cluster_dir: PathBuf,
     peer_listen: String,
     /// True while the node is a cluster member (refreshed by the leadership task and by create/join/leave).
     clustered: AtomicBool,
     /// Peer routes, set once the `ApiState` exists.
     extra: OnceLock<Router>,
-    client: ArcSwapOption<PeerClient>,
 }
 
 impl ClusterAdapter {
-    pub fn new(node: ClusterNode, data_dir: &std::path::Path, peer_listen: &str) -> Self {
+    pub fn new(node: ClusterNode, _data_dir: &std::path::Path, peer_listen: &str) -> Self {
         let view = node.view();
         Self {
             clustered: AtomicBool::new(view.mode == ClusterMode::Cluster),
             node_id: view.node_id,
             node,
-            cluster_dir: data_dir.join("cluster"),
             peer_listen: peer_listen.to_string(),
             extra: OnceLock::new(),
-            client: ArcSwapOption::empty(),
         }
     }
 
@@ -87,7 +77,6 @@ impl ClusterAdapter {
     fn refresh_mode(&self) {
         self.clustered
             .store(self.node.view().mode == ClusterMode::Cluster, Ordering::Relaxed);
-        self.client.store(None);
     }
 
     pub fn set_peer_routes(&self, routes: Router) {
@@ -101,19 +90,6 @@ impl ClusterAdapter {
         })?;
         let extra = self.extra.get().cloned().unwrap_or_default();
         self.node.serve_peers_with(addr, extra).await.map(|_| ())
-    }
-
-    /// The mTLS client of this member, built from the files `create`/`join` wrote.
-    fn peer_client(&self) -> Option<Arc<PeerClient>> {
-        if let Some(c) = self.client.load_full() {
-            return Some(c);
-        }
-        let read = |f: &str| std::fs::read_to_string(self.cluster_dir.join(f)).ok();
-        let (ca, crt, key) = (read("ca.crt")?, read("node.crt")?, read("node.key")?);
-        let sha = cert_pem_sha256(&ca).ok()?;
-        let client = Arc::new(PeerClient::mutual(&sha, &crt, &key).ok()?);
-        self.client.store(Some(client.clone()));
-        Some(client)
     }
 
     fn api_err(&self, e: ClusterError) -> ClusterApiError {
@@ -241,105 +217,136 @@ impl ClusterControl for ClusterAdapter {
         Box::pin(async move {
             let no_leader = || ClusterApiError::new(503, "not_leader", "no leader to forward to");
             let addr = self.node.leader_addr().ok_or_else(no_leader)?;
-            let client = self.peer_client().ok_or_else(no_leader)?;
-            let (parts, body) = req.into_parts();
-            let body = axum::body::to_bytes(body, FORWARD_BODY_MAX)
-                .await
-                .map_err(|_| ClusterApiError::new(413, "payload_too_large", "request body is too large to forward"))?;
-            let envelope = encode_request(&parts, &body);
-            let out = client
-                .post_bytes(&addr, FORWARD_PATH, envelope, FORWARD_TIMEOUT)
-                .await
-                .map_err(|e| self.api_err(e))?;
-            decode_response(&out).ok_or_else(|| {
-                ClusterApiError::new(
-                    502,
-                    "cluster_unreachable",
-                    "the leader answered with a malformed envelope",
-                )
+            let client = self.node.peer_client().ok_or_else(no_leader)?;
+            // Bound connection establishment, not the lifetime of an SSE stream or download.
+            let io = tokio::time::timeout(FORWARD_TIMEOUT, async {
+                let tcp = tokio::net::TcpStream::connect(&addr)
+                    .await
+                    .map_err(|e| ClusterError::Unreachable(e.to_string()))?;
+                let name = rustls::pki_types::ServerName::DnsName(
+                    rustls::pki_types::DnsName::try_from_str("peer.rt-cluster")
+                        .map_err(|e| ClusterError::Unreachable(e.to_string()))?
+                        .to_owned(),
+                );
+                tokio_rustls::TlsConnector::from(client.tls_config())
+                    .connect(name, tcp)
+                    .await
+                    .map_err(|e| ClusterError::Unreachable(e.to_string()))
             })
+            .await
+            .map_err(|_| no_leader())?
+            .map_err(|e| self.api_err(e))?;
+            forward_connection(io, &addr, req).await
         })
     }
 }
 
 // ---------------------------------------------------------------------------------------------
-// forward envelope
+// streaming HTTP forward hop
 
-fn hop_by_hop(name: &str) -> bool {
-    matches!(
-        name,
-        "connection" | "transfer-encoding" | "content-length" | "keep-alive" | "upgrade"
-    )
-}
-
-fn header_list(headers: &axum::http::HeaderMap) -> Vec<(String, String)> {
+fn websocket(headers: &axum::http::HeaderMap) -> bool {
     headers
+        .get("upgrade")
+        .is_some_and(|v| v.as_bytes().eq_ignore_ascii_case(b"websocket"))
+        && headers
+            .get_all("connection")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|v| v.trim().eq_ignore_ascii_case("upgrade"))
+}
+
+fn strip_hop_headers(headers: &mut axum::http::HeaderMap, upgrade: bool) {
+    let nominated: Vec<HeaderName> = headers
+        .get_all("connection")
         .iter()
-        .filter(|(k, _)| !hop_by_hop(k.as_str()))
-        .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.as_str().to_string(), v.to_string())))
-        .collect()
-}
-
-fn encode_request(parts: &axum::http::request::Parts, body: &[u8]) -> Vec<u8> {
-    let uri = parts.uri.path_and_query().map_or("/", |p| p.as_str());
-    json!({
-        "method": parts.method.as_str(),
-        "uri": uri,
-        "headers": header_list(&parts.headers),
-        "body": B64.encode(body),
-    })
-    .to_string()
-    .into_bytes()
-}
-
-fn headers_of(v: &Value) -> Vec<(HeaderName, HeaderValue)> {
-    v.as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|h| {
-            let h = h.as_array()?;
-            let name = HeaderName::from_bytes(h.first()?.as_str()?.as_bytes()).ok()?;
-            let value = HeaderValue::from_str(h.get(1)?.as_str()?).ok()?;
-            (!hop_by_hop(name.as_str())).then_some((name, value))
-        })
-        .collect()
-}
-
-fn decode_request(raw: &[u8]) -> Option<(AxRequest, bool)> {
-    let v: Value = serde_json::from_slice(raw).ok()?;
-    let method = Method::from_bytes(v.get("method")?.as_str()?.as_bytes()).ok()?;
-    let uri: Uri = v.get("uri")?.as_str()?.parse().ok()?;
-    let body = B64.decode(v.get("body")?.as_str()?).ok()?;
-    let control = uri.path().starts_with("/v1/");
-    let mut req = axum::http::Request::builder().method(method).uri(uri);
-    for (k, val) in headers_of(v.get("headers")?) {
-        req = req.header(k, val);
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .filter_map(|v| HeaderName::from_bytes(v.trim().as_bytes()).ok())
+        .collect();
+    for name in nominated {
+        // The loop guard is transport metadata, not a client-controlled hop header.
+        if name != "x-rt-hop" && (name != "upgrade" || !upgrade) {
+            headers.remove(name);
+        }
     }
-    let mut req = req.header("content-length", body.len()).body(Body::from(body)).ok()?;
-    // Over the mTLS peer channel: the hop header is believed.
+    for name in [
+        "connection",
+        "transfer-encoding",
+        "keep-alive",
+        "proxy-authenticate",
+        "proxy-authorization",
+        "te",
+        "trailer",
+        "upgrade",
+    ] {
+        if !upgrade || (name != "connection" && name != "upgrade") {
+            headers.remove(name);
+        }
+    }
+    if upgrade {
+        headers.insert("connection", HeaderValue::from_static("upgrade"));
+    }
+}
+
+fn pack_forward(req: &mut AxRequest, _addr: &str) -> Result<(), ClusterApiError> {
+    let path = req.uri().path_and_query().map_or("/", |p| p.as_str());
+    let uri: Uri = format!("{FORWARD_PATH}{path}")
+        .parse()
+        .map_err(|_| ClusterApiError::new(502, "cluster_unreachable", "invalid forward URI"))?;
+    *req.uri_mut() = uri;
+    let upgrade = websocket(req.headers());
+    strip_hop_headers(req.headers_mut(), upgrade);
+    // Preserve Host: invoke routing may depend on the original authority.
+    Ok(())
+}
+
+fn unpack_forward(mut req: AxRequest) -> Option<AxRequest> {
+    let path = req.uri().path_and_query()?.as_str().strip_prefix(FORWARD_PATH)?;
+    if !path.starts_with('/') {
+        return None;
+    }
+    let uri = path.parse().ok()?;
+    *req.uri_mut() = uri;
+    let upgrade = websocket(req.headers());
+    strip_hop_headers(req.headers_mut(), upgrade);
     req.extensions_mut().insert(PeerChannel);
-    Some((req, control))
+    Some(req)
 }
 
-fn encode_response(status: StatusCode, headers: &axum::http::HeaderMap, body: &[u8]) -> Vec<u8> {
-    json!({
-        "status": status.as_u16(),
-        "headers": header_list(headers),
-        "body": B64.encode(body),
-    })
-    .to_string()
-    .into_bytes()
-}
-
-fn decode_response(raw: &[u8]) -> Option<Response<Body>> {
-    let v: Value = serde_json::from_slice(raw).ok()?;
-    let status = StatusCode::from_u16(u16::try_from(v.get("status")?.as_u64()?).ok()?).ok()?;
-    let body = B64.decode(v.get("body")?.as_str()?).ok()?;
-    let mut resp = Response::builder().status(status);
-    for (k, val) in headers_of(v.get("headers")?) {
-        resp = resp.header(k, val);
+async fn forward_connection<I>(io: I, addr: &str, mut req: AxRequest) -> Result<Response<Body>, ClusterApiError>
+where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let failed = |_| ClusterApiError::new(502, "cluster_unreachable", "peer connection failed");
+    let upgrade = websocket(req.headers());
+    let downstream = upgrade.then(|| hyper::upgrade::on(&mut req));
+    pack_forward(&mut req, addr)?;
+    *req.version_mut() = axum::http::Version::HTTP_11;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(io))
+        .await
+        .map_err(failed)?;
+    tokio::spawn(async move {
+        if let Err(error) = connection.with_upgrades().await {
+            tracing::debug!(%error, "forward connection ended");
+        }
+    });
+    let mut response = sender.send_request(req).await.map_err(failed)?;
+    if response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(downstream) = downstream {
+            let upstream = hyper::upgrade::on(&mut response);
+            tokio::spawn(async move {
+                if let Ok((down, up)) = tokio::try_join!(downstream, upstream) {
+                    let mut down = hyper_util::rt::TokioIo::new(down);
+                    let mut up = hyper_util::rt::TokioIo::new(up);
+                    let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                }
+            });
+        }
     }
-    resp.body(Body::from(body)).ok()
+    let switched = upgrade && response.status() == StatusCode::SWITCHING_PROTOCOLS;
+    strip_hop_headers(response.headers_mut(), switched);
+    Ok(response.map(Body::new))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -439,21 +446,24 @@ pub fn peer_routes(
     Router::new()
         .route(WAL_PATH, post(h_wal))
         .route(BLOB_PATH, get(h_blob))
-        .route(FORWARD_PATH, post(h_forward))
+        .route(&format!("{FORWARD_PATH}/{{*path}}"), any(h_forward))
+        .route(&format!("{FORWARD_PATH}/"), any(h_forward))
         .with_state(ctx)
 }
 
-async fn h_forward(State(c): State<Arc<PeerCtx>>, body: Bytes) -> axum::response::Response {
-    let Some((req, control)) = decode_request(&body) else {
+async fn h_forward(State(c): State<Arc<PeerCtx>>, req: AxRequest) -> axum::response::Response {
+    let Some(req) = unpack_forward(req) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let router = if control { c.control.clone() } else { c.public.clone() };
-    let Ok(resp) = router.oneshot(req).await;
-    let (parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, FORWARD_BODY_MAX).await else {
-        return StatusCode::BAD_GATEWAY.into_response();
+    let router = if req.uri().path().starts_with("/v1/") {
+        c.control.clone()
+    } else {
+        c.public.clone()
     };
-    (StatusCode::OK, encode_response(parts.status, &parts.headers, &bytes)).into_response()
+    let Ok(mut resp) = router.oneshot(req).await;
+    let upgrade = resp.status() == StatusCode::SWITCHING_PROTOCOLS;
+    strip_hop_headers(resp.headers_mut(), upgrade);
+    resp
 }
 
 async fn h_blob(State(c): State<Arc<PeerCtx>>, AxPath(sha): AxPath<String>) -> axum::response::Response {
@@ -609,7 +619,7 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
         if witness {
             continue;
         }
-        let (Some(addr), Some(client)) = (adapter.node.leader_addr(), adapter.peer_client()) else {
+        let (Some(addr), Some(client)) = (adapter.node.leader_addr(), adapter.node.peer_client()) else {
             continue;
         };
         let ids: Vec<ServiceId> = services.load().keys().copied().collect();
@@ -651,6 +661,7 @@ pub async fn run_replication(adapter: Arc<ClusterAdapter>, data: Arc<LocalServic
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
 
     fn seg(kind: SegmentKind, pages: Vec<(u32, Vec<u8>)>) -> Segment {
         Segment {
@@ -693,54 +704,184 @@ mod tests {
         assert!(decode_segment(&bad).is_none());
     }
 
-    #[test]
-    fn request_envelope_round_trips_and_drops_hop_headers() {
-        let req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/v1/services?x=1")
-            .header("x-custom", "yes")
-            .header("connection", "close")
-            .header("content-length", "3")
-            .body(())
+    #[tokio::test]
+    async fn forward_streams_response_before_leader_finishes() {
+        use futures_util::{stream, StreamExt};
+        let (release, held) = tokio::sync::oneshot::channel::<()>();
+        let held = Arc::new(Mutex::new(Some(held)));
+        let leader = Router::new().route(
+            "/events",
+            get(move || {
+                let held = held.lock().take().unwrap();
+                async move {
+                    (
+                        [("content-type", "text/event-stream")],
+                        Body::from_stream(
+                            stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"data: first\n\n")) })
+                                .chain(stream::once(async move {
+                                    let _ = held.await;
+                                    Ok::<_, std::io::Error>(Bytes::from_static(b"data: last\n\n"))
+                                })),
+                        ),
+                    )
+                }
+            }),
+        );
+        let (addr, peer, follower) = test_forwarder(leader).await;
+        let response = tokio::time::timeout(Duration::from_secs(2), reqwest::get(format!("http://{addr}/events")))
+            .await
+            .expect("response headers must not wait for stream EOF")
             .unwrap();
-        let (parts, _) = req.into_parts();
-        let raw = encode_request(&parts, b"abc");
-        let (out, control) = decode_request(&raw).expect("decodes");
-        assert!(control);
-        assert_eq!(out.method(), Method::POST);
-        assert_eq!(out.uri().to_string(), "/v1/services?x=1");
-        assert_eq!(out.headers().get("x-custom").unwrap(), "yes");
-        assert!(out.headers().get("connection").is_none());
-        assert_eq!(out.headers().get("content-length").unwrap(), "3");
+        let mut stream = response.bytes_stream();
+        let first = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut event = Vec::new();
+            while !event.ends_with(b"\n\n") {
+                event.extend_from_slice(&stream.next().await.unwrap().unwrap());
+            }
+            event
+        })
+        .await
+        .expect("first event must not wait for EOF");
+        assert_eq!(first, b"data: first\n\n");
+        release.send(()).unwrap();
+        let mut last = Vec::new();
+        while let Some(chunk) = stream.next().await {
+            last.extend_from_slice(&chunk.unwrap());
+        }
+        assert_eq!(last, b"data: last\n\n");
+        peer.abort();
+        follower.abort();
+    }
+
+    async fn test_forwarder(leader: Router) -> (SocketAddr, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
+        let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer.local_addr().unwrap();
+        let peer_app = Router::new().fallback(move |req: AxRequest| {
+            let leader = leader.clone();
+            async move { leader.oneshot(unpack_forward(req).unwrap()).await.unwrap() }
+        });
+        let peer_task = tokio::spawn(async move {
+            axum::serve(peer, peer_app).await.unwrap();
+        });
+        let follower = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = follower.local_addr().unwrap();
+        let app = Router::new().fallback(move |req: AxRequest| async move {
+            let io = tokio::net::TcpStream::connect(peer_addr).await.unwrap();
+            forward_connection(io, &peer_addr.to_string(), req).await.unwrap()
+        });
+        let follower_task = tokio::spawn(async move {
+            axum::serve(follower, app).await.unwrap();
+        });
+        (addr, peer_task, follower_task)
+    }
+
+    #[tokio::test]
+    async fn large_upload_reaches_leader_before_upload_finishes() {
+        use futures_util::{stream, StreamExt};
+        let (seen, received) = tokio::sync::oneshot::channel();
+        let seen = Arc::new(Mutex::new(Some(seen)));
+        let leader = Router::new().route(
+            "/upload",
+            post(move |req: AxRequest| {
+                let seen = seen.lock().take().unwrap();
+                async move {
+                    let mut body = req.into_body().into_data_stream();
+                    let first = body.next().await.unwrap().unwrap();
+                    seen.send(()).unwrap();
+                    let mut count = first.len();
+                    while let Some(chunk) = body.next().await {
+                        count += chunk.unwrap().len();
+                    }
+                    count.to_string()
+                }
+            }),
+        );
+        let (addr, peer, follower) = test_forwarder(leader).await;
+        let (release, held) = tokio::sync::oneshot::channel();
+        // More than the former 32 MiB limit, without allocating the whole upload.
+        let chunks = stream::once(async { Ok::<_, std::io::Error>(Bytes::from_static(b"first")) })
+            .chain(stream::once(async move {
+                held.await.unwrap();
+                Ok::<_, std::io::Error>(Bytes::new())
+            }))
+            .chain(stream::iter(
+                (0..513).map(|_| Ok::<_, std::io::Error>(Bytes::from(vec![7; 65536]))),
+            ));
+        let request = reqwest::Client::new()
+            .post(format!("http://{addr}/upload"))
+            .body(reqwest::Body::wrap_stream(chunks));
+        let upload = tokio::spawn(async move { request.send().await.unwrap().text().await.unwrap() });
+        tokio::time::timeout(Duration::from_secs(2), received)
+            .await
+            .expect("leader must see data before request EOF")
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(upload.await.unwrap(), (5 + 513 * 65536usize).to_string());
+        peer.abort();
+        follower.abort();
+    }
+
+    #[tokio::test]
+    async fn websocket_echo_crosses_forwarder() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{handshake::derive_accept_key, protocol::Role, Message};
+        let leader = Router::new().route(
+            "/socket",
+            get(|mut req: AxRequest| async move {
+                let accept = derive_accept_key(req.headers()["sec-websocket-key"].as_bytes());
+                let upgraded = hyper::upgrade::on(&mut req);
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(upgraded.await.unwrap());
+                    let mut socket = tokio_tungstenite::WebSocketStream::from_raw_socket(io, Role::Server, None).await;
+                    if let Some(Ok(message)) = socket.next().await {
+                        socket.send(message).await.unwrap();
+                    }
+                });
+                Response::builder()
+                    .status(StatusCode::SWITCHING_PROTOCOLS)
+                    .header("connection", "upgrade")
+                    .header("upgrade", "websocket")
+                    .header("sec-websocket-accept", accept)
+                    .body(Body::empty())
+                    .unwrap()
+            }),
+        );
+        let (addr, peer, follower) = test_forwarder(leader).await;
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(format!("ws://{addr}/socket")),
+        )
+        .await
+        .expect("upgrade must complete through the hop")
+        .unwrap();
+        socket.send(Message::Text("hello".into())).await.unwrap();
+        let echoed = tokio::time::timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed, Message::Text("hello".into()));
+        peer.abort();
+        follower.abort();
+    }
+
+    #[test]
+    fn forward_preserves_auth_and_strips_connection_nominated_headers() {
+        let mut req = axum::http::Request::builder()
+            .uri("/v1/services?x=1")
+            .header("authorization", "Bearer operator")
+            .header("connection", "x-private, keep-alive, x-rt-hop")
+            .header("x-private", "secret")
+            .header("x-rt-hop", "follower")
+            .body(Body::empty())
+            .unwrap();
+        pack_forward(&mut req, "localhost").unwrap();
+        let out = unpack_forward(req).unwrap();
+        assert_eq!(out.uri(), "/v1/services?x=1");
+        assert_eq!(out.headers()["authorization"], "Bearer operator");
+        assert_eq!(out.headers()["x-rt-hop"], "follower");
+        assert!(!out.headers().contains_key("x-private"));
         assert!(out.extensions().get::<PeerChannel>().is_some());
-    }
-
-    #[test]
-    fn request_decode_flags_non_control_paths_and_rejects_garbage() {
-        let req = axum::http::Request::builder().uri("/hello").body(()).unwrap();
-        let (parts, _) = req.into_parts();
-        let (_, control) = decode_request(&encode_request(&parts, b"")).unwrap();
-        assert!(!control);
-        assert!(decode_request(b"not json").is_none());
-        assert!(decode_request(br#"{"method":"GET","uri":"/","headers":[],"body":"!!"}"#).is_none());
-    }
-
-    #[test]
-    fn response_envelope_round_trips() {
-        let mut h = axum::http::HeaderMap::new();
-        h.insert("x-a", HeaderValue::from_static("b"));
-        h.insert("transfer-encoding", HeaderValue::from_static("chunked"));
-        let resp = decode_response(&encode_response(StatusCode::CREATED, &h, b"payload")).expect("decodes");
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        assert_eq!(resp.headers().get("x-a").unwrap(), "b");
-        assert!(resp.headers().get("transfer-encoding").is_none());
-    }
-
-    #[test]
-    fn response_decode_rejects_bad_status_and_body() {
-        assert!(decode_response(br#"{"status":99999,"headers":[],"body":""}"#).is_none());
-        assert!(decode_response(br#"{"status":200,"headers":[],"body":"***"}"#).is_none());
-        assert!(decode_response(b"[]").is_none());
     }
 
     async fn single() -> (ClusterAdapter, tempfile::TempDir) {

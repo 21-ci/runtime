@@ -284,7 +284,8 @@ impl WireError {
 /// presents this node's client certificate.
 #[derive(Clone)]
 pub struct PeerClient {
-    http: reqwest::Client,
+    http: Arc<arc_swap::ArcSwap<reqwest::Client>>,
+    tls: Arc<arc_swap::ArcSwap<ClientConfig>>,
 }
 
 fn error_chain_mentions(e: &(dyn std::error::Error + 'static), needle: &str) -> bool {
@@ -300,6 +301,7 @@ fn error_chain_mentions(e: &(dyn std::error::Error + 'static), needle: &str) -> 
 
 impl PeerClient {
     fn build(cfg: ClientConfig) -> Result<Self, ClusterError> {
+        let tls = Arc::new(arc_swap::ArcSwap::from_pointee(cfg.clone()));
         let http = reqwest::Client::builder()
             .use_preconfigured_tls(cfg)
             .https_only(true)
@@ -309,7 +311,23 @@ impl PeerClient {
             .pool_idle_timeout(Duration::from_secs(30))
             .build()
             .map_err(internal)?;
-        Ok(Self { http })
+        Ok(Self {
+            http: Arc::new(arc_swap::ArcSwap::from_pointee(http)),
+            tls,
+        })
+    }
+
+    /// Current peer identity for streaming HTTP connections; follows certificate reloads.
+    pub fn tls_config(&self) -> Arc<ClientConfig> {
+        self.tls.load_full()
+    }
+
+    /// Replace the outbound identity for every clone, including raft transports.
+    pub fn reload(&self, pin: &str, cert: &str, key: &str) -> Result<(), ClusterError> {
+        let replacement = Self::mutual(pin, cert, key)?;
+        self.http.store(replacement.http.load_full());
+        self.tls.store(replacement.tls.load_full());
+        Ok(())
     }
 
     fn base(pin: &str) -> Result<rustls::ConfigBuilder<ClientConfig, rustls::client::WantsClientCert>, ClusterError> {
@@ -373,6 +391,7 @@ impl PeerClient {
     ) -> Result<Vec<u8>, ClusterError> {
         let req = self
             .http
+            .load()
             .post(Self::url(addr, path))
             .header("content-type", "application/json")
             .timeout(timeout)
@@ -409,6 +428,7 @@ impl PeerClient {
         let bytes = serde_json::to_vec(body).map_err(|e| (internal(e), None))?;
         let req = self
             .http
+            .load()
             .post(Self::url(addr, path))
             .header("content-type", "application/json")
             .timeout(Duration::from_secs(30))
@@ -445,7 +465,10 @@ impl PeerClient {
     pub async fn get_bytes(&self, addr: &str, path: &str) -> Result<Vec<u8>, ClusterError> {
         let resp = self
             .send(
-                self.http.get(Self::url(addr, path)).timeout(Duration::from_secs(300)),
+                self.http
+                    .load()
+                    .get(Self::url(addr, path))
+                    .timeout(Duration::from_secs(300)),
                 addr,
             )
             .await?;
@@ -580,7 +603,7 @@ async fn accept_loop(listener: TcpListener, tls: Arc<TlsSlot>, app: Router) {
                 }
             });
             let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(tls_stream), svc)
+                .serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
                 .await;
         });
     }

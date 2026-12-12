@@ -15,8 +15,7 @@ use crate::ClusterError;
 
 const NODE_ID_FILE: &str = "node_id";
 const CA_VALIDITY_YEARS: i32 = 20;
-/// Node leaf lifetime. Removed ids are refused by membership checks (TLS-layer revocation is absent), so expiry only
-/// bounds a leaked key. KNOWN GAP: no automatic renewal yet; a member must leave and rejoin before expiry.
+/// Node leaf lifetime; members renew during the final thirty days.
 const NODE_VALIDITY_DAYS: i64 = 365;
 
 fn internal(e: impl std::fmt::Display) -> ClusterError {
@@ -88,7 +87,7 @@ fn ca_params(cluster_id: &str) -> Result<CertificateParams, ClusterError> {
     Ok(p)
 }
 
-/// Cluster certificate authority; its key never leaves voters.
+/// Cluster certificate authority; its key stays on the cluster creator.
 pub struct ClusterCa {
     cluster_id: String,
     cert_pem: String,
@@ -136,6 +135,20 @@ impl ClusterCa {
     /// Verify the CSR self-signature and issue a leaf for the CSR's own key, with SAN
     /// `node-<node_id>.rt-cluster` regardless of what the CSR asked for.
     pub fn sign_node_csr(&self, csr_pem: &str, node_id: &str) -> Result<String, ClusterError> {
+        self.sign_node_csr_with_validity(
+            csr_pem,
+            node_id,
+            std::time::Duration::from_secs(NODE_VALIDITY_DAYS as u64 * 86_400),
+        )
+    }
+
+    /// Explicit validity for short-lived certificates and renewal tests.
+    pub fn sign_node_csr_with_validity(
+        &self,
+        csr_pem: &str,
+        node_id: &str,
+        validity: std::time::Duration,
+    ) -> Result<String, ClusterError> {
         let invalid = |m: &str| ClusterError::Invalid(format!("csr: {m}"));
         let (_, pem) = x509_parser::pem::parse_x509_pem(csr_pem.as_bytes()).map_err(|_| invalid("not PEM"))?;
         if pem.label != "CERTIFICATE REQUEST" {
@@ -176,13 +189,23 @@ impl ClusterCa {
         let now_days = unix_days_now();
         let (y, m, d) = civil(now_days - 1);
         p.not_before = rcgen::date_time_ymd(y, m, d);
-        let (y, m, d) = civil(now_days + NODE_VALIDITY_DAYS);
-        p.not_after = rcgen::date_time_ymd(y, m, d);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(internal)?;
+        let (y, m, d) = civil((now.as_secs() / 86_400) as i64);
+        p.not_after = rcgen::date_time_ymd(y, m, d) + std::time::Duration::from_secs(now.as_secs() % 86_400) + validity;
 
         let issuer = Issuer::new(ca_params(&self.cluster_id)?, &self.key);
         let cert = p.signed_by(&pk, &issuer).map_err(internal)?;
         Ok(cert.pem())
     }
+}
+
+/// Unix expiry timestamp of a PEM leaf certificate.
+pub fn certificate_not_after(cert_pem: &str) -> Result<i64, ClusterError> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).map_err(internal)?;
+    let (_, cert) = x509_parser::prelude::X509Certificate::from_der(&pem.contents).map_err(internal)?;
+    Ok(cert.validity().not_after.timestamp())
 }
 
 fn unix_days_now() -> i64 {
