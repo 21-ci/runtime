@@ -2588,7 +2588,7 @@ async function pumpResponse(res) {
     op_rt_resp_end();
     return true;
   } catch (e) {
-    op_rt_resp_abort(toErrorText(e));
+    await op_rt_resp_abort(toErrorText(e));
     try {
       await reader.cancel();
     } catch (_) {

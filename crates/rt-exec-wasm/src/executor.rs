@@ -714,6 +714,9 @@ fn failure(store: &Store<WasmState>, switch: &KillSwitch, e: &wasmtime::Error) -
     if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::OutOfFuel)) {
         return Outcome::Killed(KillReason::CpuLimit);
     }
+    if pool_exhausted(e) {
+        return Outcome::Rejected(rt_types::RejectReason::Overloaded);
+    }
     Outcome::GuestError
 }
 
@@ -850,6 +853,23 @@ async fn run_task(a: Args) -> Outcome {
     let acc = Arc::new(CpuAcc::new());
 
     let t_init = Instant::now();
+    // Keep admission through the driver's cleanup, including streamed response tails.
+    // Idle instances are evicted on allocator contention below; they do not consume admission.
+    let permit = if let Some(admission) = crate::engine::admission(&engine) {
+        let until = deadline.min(t_init.checked_add(queue_timeout).unwrap_or(deadline));
+        tokio::select! {
+            biased;
+            _ = switch.notify.notified() => return Outcome::Killed(switch.reason().unwrap_or(KillReason::Shutdown)),
+            result = tokio::time::timeout_at(tokio::time::Instant::from_std(until), admission.acquire_owned()) => {
+                match result {
+                    Ok(Ok(permit)) if Instant::now() < until => Some(permit),
+                    _ => return Outcome::Rejected(rt_types::RejectReason::Overloaded),
+                }
+            }
+        }
+    } else {
+        None
+    };
     let mut reservation = Some(reservation);
 
     // 1. An idle instance of this service on this P: a warm one, or a used one with reuse on.
@@ -1001,6 +1021,7 @@ async fn run_task(a: Args) -> Outcome {
     let head_cpu = Arc::new(AtomicU64::new(u64::MAX));
     let t_exec = Instant::now();
     let driver = Driver {
+        permit,
         store,
         guest,
         uses,
@@ -1314,6 +1335,7 @@ enum Entry {
 /// Owns the instance of one task from the guest call to cleanup.
 struct Driver {
     store: Store<WasmState>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     guest: GuestExports,
     uses: u32,
     entry: Entry,
@@ -1349,6 +1371,7 @@ struct Driver {
 impl Driver {
     async fn run(self) {
         let Driver {
+            permit,
             mut store,
             guest,
             uses,
@@ -1470,7 +1493,12 @@ impl Driver {
                 ..
             }) => {
                 handle.log_system(LogLevel::Error, "response exceeds the size limit".to_string());
-                Some((Outcome::GuestError, BodyError::TooLarge { limit: cap }))
+                let mut reply = Reply::new(http::StatusCode::BAD_GATEWAY, Body::empty());
+                reply.headers.insert(
+                    HeaderName::from_static("x-rt-reason"),
+                    HeaderValue::from_static("response_too_large"),
+                );
+                Some((Outcome::Ok(reply), BodyError::TooLarge { limit: cap }))
             }
             Ok(Streamed {
                 error: Some(StreamError::Body),
@@ -1576,6 +1604,7 @@ impl Driver {
         // The task's host handle goes now: its usage (egress, tail CPU) is recorded here.
         drop(handle);
         drop(unregister);
+        drop(permit);
 
         // Last: tell the client. Ending the body only now means the instance is already back on
         // its idle list when the response completes.
