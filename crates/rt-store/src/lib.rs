@@ -13,6 +13,7 @@ pub mod artifact;
 pub mod assets;
 pub mod backups;
 pub mod blob_pull;
+pub mod blob_s3;
 pub mod blocking;
 pub mod browse;
 pub mod data;

@@ -24,13 +24,15 @@ use axum::routing::post;
 use axum::Extension;
 use axum::{Json, Router};
 use rt_config::ClusterConfig;
+use rt_store::blob_s3::{S3Client, S3Config};
 use rt_types::cluster::{
-    valid_priority, valid_timing, ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsPatch, ClusterView,
-    CreateClusterRequest, Epoch, HeartbeatView, JoinClusterRequest, JoinTokenBody, JoinTokenRequest, JoinTokenResponse,
-    NodePatch, NodeRole, NodeState, NodeView, PromoteRequest, TransferRequest, CLUSTER_PROTOCOL_VERSION, PRIORITY_MAX,
+    valid_priority, valid_timing, ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsPatch,
+    ClusterSettingsUpdate, ClusterView, CreateClusterRequest, Epoch, HeartbeatView, JoinClusterRequest, JoinTokenBody,
+    JoinTokenRequest, JoinTokenResponse, NodePatch, NodeRole, NodeState, NodeView, PromoteRequest, TransferRequest,
+    CLUSTER_PROTOCOL_VERSION, PRIORITY_MAX,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 pub use crate::raft::LeaderChange;
@@ -42,6 +44,7 @@ use crate::peer::{
     LEAVE_PATH, RAFT_APPEND_PATH, RAFT_SNAPSHOT_PATH, RAFT_TRANSFER_PATH, RAFT_VOTE_PATH,
 };
 use crate::raft::{RaftCommand, RaftNode, RaftNodeConfig, RpcKind};
+use crate::secrets::{self, ClusterSecretKey};
 use crate::token;
 use crate::ClusterError;
 
@@ -62,6 +65,8 @@ const MAX_TTL_SECS: u32 = 86_400;
 const MAX_FIELD_LEN: usize = 64;
 const STATE_FILE: &str = "state.json";
 const NODE_ID_FILE: &str = "node_id";
+/// The cluster secret key (seals replicated credentials); lives in the cluster dir, 0600, wiped on leave.
+const SECRET_KEY_FILE: &str = "cluster.key";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
@@ -198,6 +203,9 @@ struct JoinResp {
     ca_key_pem: Option<String>,
     node_cert_pem: String,
     leader_id: String,
+    /// base64url cluster secret key (all roles; never the CA key). Absent from older leaders.
+    #[serde(default)]
+    cluster_secret_key: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -205,6 +213,10 @@ struct HeartbeatReq {
     node_id: String,
     rtt_ms: Option<f64>,
     protocol_version: u32,
+    #[serde(default)]
+    cpu_pct: Option<f64>,
+    #[serde(default)]
+    mem_pct: Option<f64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -224,6 +236,16 @@ struct Empty {}
 
 // ---------------------------------------------------------------------------------------------
 // member
+
+/// Supplies `(cpu_pct, mem_pct)` of the host for heartbeats; `None` = unknown.
+pub type HostMetrics = Arc<dyn Fn() -> (Option<f64>, Option<f64>) + Send + Sync>;
+
+type MetricsSlot = Mutex<Option<HostMetrics>>;
+
+fn sample_metrics(slot: &MetricsSlot) -> (Option<f64>, Option<f64>) {
+    let f = lock(slot).clone();
+    f.map_or((None, None), |f| f())
+}
 
 struct Member {
     node_id: String,
@@ -245,6 +267,9 @@ struct Member {
     elect_state: Mutex<Option<bool>>,
     last_failback: Mutex<Option<Instant>>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
+    metrics: Arc<MetricsSlot>,
+    /// Last `(cpu_pct, mem_pct)` each peer reported in its heartbeat (leader only).
+    reported: Mutex<HashMap<String, (Option<f64>, Option<f64>)>>,
 }
 
 impl Member {
@@ -287,11 +312,18 @@ impl Member {
         let leader = self.raft.leader_id();
         let lead = self.raft.is_leader();
         let now = now_ms();
+        let own = sample_metrics(&self.metrics);
+        let reported = lock(&self.reported);
         let det = lock(&self.detector);
         let since = *lock(&self.lead_since);
         let timeout = u64::from(lock(&self.det_params).1);
         for n in &mut nodes {
             n.is_leader = leader.as_deref() == Some(n.id.as_str());
+            if n.id == self.node_id {
+                (n.cpu_pct, n.mem_pct) = own;
+            } else if let Some(r) = reported.get(&n.id) {
+                (n.cpu_pct, n.mem_pct) = *r;
+            }
             if !lead || n.id == self.node_id || matches!(n.state, NodeState::Draining | NodeState::Left) {
                 continue;
             }
@@ -367,10 +399,13 @@ impl Member {
             return;
         }
         let Some(addr) = self.leader_addr() else { return };
+        let (cpu_pct, mem_pct) = sample_metrics(&self.metrics);
         let req = HeartbeatReq {
             node_id: self.node_id.clone(),
             rtt_ms: *lock(&self.last_rtt),
             protocol_version: CLUSTER_PROTOCOL_VERSION,
+            cpu_pct,
+            mem_pct,
         };
         let t = Instant::now();
         let call = self.client.post_json::<_, HeartbeatResp>(&addr, HEARTBEAT_PATH, &req);
@@ -384,6 +419,7 @@ impl Member {
     /// One monitor round; returns the heartbeat interval to sleep for.
     async fn tick(&self, inner: &Inner) -> u32 {
         let settings = self.raft.view().settings;
+        inner.sync_blob_store(self.raft.sealed_blob_store());
         self.sync_detector(&settings);
         let lead = self.raft.is_leader();
         {
@@ -398,6 +434,7 @@ impl Member {
             let nodes = self.overlay();
             let mut states = lock(&self.last_states);
             states.retain(|id, _| nodes.iter().any(|n| &n.id == id));
+            lock(&self.reported).retain(|id, _| nodes.iter().any(|n| &n.id == id));
             for n in nodes.iter().filter(|n| n.id != self.node_id) {
                 let prev = states.insert(n.id.clone(), n.state);
                 let kind = match n.state {
@@ -462,6 +499,7 @@ struct Inner {
     member: ArcSwapOption<Member>,
     tls: Arc<TlsSlot>,
     server: Mutex<Option<PeerServer>>,
+    metrics: Arc<MetricsSlot>,
     /// Non-zero when `peer_listen` asked for an ephemeral port: the advertised port follows the bound one.
     port_override: AtomicU16,
     events: Mutex<VecDeque<ClusterEvent>>,
@@ -472,6 +510,24 @@ struct Inner {
     join_slots: Arc<tokio::sync::Semaphore>,
     /// Serialises create / join / leave.
     op: tokio::sync::Mutex<()>,
+    /// The shared blob backend in effect (opened with the cluster key); `None` keeps blobs node-local.
+    blob_tx: watch::Sender<Option<S3Config>>,
+    /// The sealed settings `blob_tx` was last derived from.
+    blob_applied: Mutex<Option<rt_types::cluster::BlobStoreSettings>>,
+}
+
+impl Drop for Inner {
+    /// The last `ClusterNode` clone is gone: stop the background tasks and raft (the peer listener stops with
+    /// `server`). Raft shutdown is async, so it is handed to the runtime when one is running.
+    fn drop(&mut self) {
+        let Some(m) = self.member.swap(None) else { return };
+        for t in lock(&m.tasks).drain(..) {
+            t.abort();
+        }
+        if let Ok(h) = tokio::runtime::Handle::try_current() {
+            h.spawn(async move { m.raft.shutdown().await });
+        }
+    }
 }
 
 /// Cluster membership and control for this node. Cheap to clone.
@@ -483,6 +539,37 @@ pub struct ClusterNode {
 impl Inner {
     fn member(&self) -> Result<Arc<Member>, ClusterError> {
         self.member.load_full().ok_or(ClusterError::NotEnabled)
+    }
+
+    fn secret_key_path(&self) -> PathBuf {
+        self.cluster_dir.join(SECRET_KEY_FILE)
+    }
+
+    /// Reconcile the blob backend with the replicated settings: open the sealed credentials and publish the
+    /// result when they changed. A failure (no key yet, bad ciphertext) keeps the previous backend and retries
+    /// on the next tick.
+    fn sync_blob_store(&self, sealed: Option<rt_types::cluster::BlobStoreSettings>) {
+        let mut applied = lock(&self.blob_applied);
+        if *applied == sealed {
+            return;
+        }
+        let cfg = match &sealed {
+            None => None,
+            Some(b) => {
+                let opened =
+                    ClusterSecretKey::from_b64(&std::fs::read_to_string(self.secret_key_path()).unwrap_or_default())
+                        .and_then(|k| secrets::open_blob_store(&k, b));
+                match opened {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "cannot open the replicated blob store settings");
+                        return;
+                    }
+                }
+            }
+        };
+        *applied = sealed;
+        self.blob_tx.send_replace(cfg);
     }
 
     /// Sliding-window limiter for join attempts from one remote IP.
@@ -612,6 +699,8 @@ impl Inner {
             elect_state: Mutex::new(None),
             last_failback: Mutex::new(None),
             tasks: Mutex::new(Vec::new()),
+            metrics: self.metrics.clone(),
+            reported: Mutex::new(HashMap::new()),
         });
         let weak_inner = Arc::downgrade(self);
         let weak_member = Arc::downgrade(&member);
@@ -639,6 +728,8 @@ impl Inner {
             m.raft.shutdown().await;
         }
         *lock(&self.last_leader_event) = None;
+        *lock(&self.blob_applied) = None;
+        self.blob_tx.send_replace(None);
         if let Ok(rd) = std::fs::read_dir(&self.cluster_dir) {
             for e in rd.flatten() {
                 if e.file_name() == NODE_ID_FILE {
@@ -738,6 +829,7 @@ impl ClusterNode {
             member: ArcSwapOption::empty(),
             tls: Arc::new(TlsSlot::empty()),
             server: Mutex::new(None),
+            metrics: Arc::new(Mutex::new(None)),
             port_override: AtomicU16::new(0),
             events: Mutex::new(VecDeque::new()),
             last_leader_event: Mutex::new(None),
@@ -745,6 +837,8 @@ impl ClusterNode {
             join_hits: Mutex::new(HashMap::new()),
             join_slots: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_JOINS)),
             op: tokio::sync::Mutex::new(()),
+            blob_tx: watch::channel(None).0,
+            blob_applied: Mutex::new(None),
         });
         if let Some(mat) = load(&inner.cluster_dir)? {
             inner.start_member(mat).await?;
@@ -756,6 +850,26 @@ impl ClusterNode {
     /// Start the mTLS peer listener (idempotent) and return the bound address.
     pub async fn serve_peers(&self, addr: SocketAddr) -> Result<SocketAddr, ClusterError> {
         self.inner.ensure_server(addr, Router::new()).await
+    }
+
+    /// Install the host metrics source carried by heartbeats (and shown for this node in `nodes()`).
+    pub fn set_host_metrics(&self, f: HostMetrics) {
+        *lock(&self.inner.metrics) = Some(f);
+    }
+
+    /// Stop raft, the monitor tasks and the peer listener. Idempotent; the node stays on disk and can be
+    /// reopened. Further member operations report the cluster as not enabled.
+    pub async fn shutdown(&self) {
+        let server = lock(&self.inner.server).take();
+        drop(server); // aborts the accept loop and closes the port
+        let member = self.inner.member.swap(None);
+        self.inner.tls.store(None);
+        if let Some(m) = member {
+            for t in lock(&m.tasks).drain(..) {
+                t.abort();
+            }
+            m.raft.shutdown().await;
+        }
     }
 
     /// Like [`Self::serve_peers`], also mounting `extra` (WAL, blob, forward routes) under the same mTLS rules.
@@ -881,6 +995,7 @@ impl ClusterNode {
         persist(&inner.cluster_dir, &mat)?;
 
         let result = async {
+            ClusterSecretKey::load_or_create(&inner.secret_key_path())?;
             let m = inner.start_member(mat).await?;
             let me = inner.node_view(
                 &inner.node_id,
@@ -994,6 +1109,14 @@ impl ClusterNode {
             node_cert_pem: resp.node_cert_pem,
         };
         persist(&inner.cluster_dir, &mat)?;
+        let stored = match resp.cluster_secret_key.as_deref() {
+            Some(k) => ClusterSecretKey::from_b64(k).and_then(|k| k.store(&inner.secret_key_path())),
+            None => Ok(()),
+        };
+        if let Err(e) = stored {
+            inner.teardown().await;
+            return Err(e);
+        }
         match inner.start_member(mat).await {
             Ok(m) => {
                 lock(&m.learned).insert(resp.leader_id, contact);
@@ -1141,10 +1264,53 @@ impl ClusterNode {
                 "heartbeat_ms must be 100-10000 and election_timeout_ms 4x heartbeat_ms to 60000".to_string(),
             ));
         }
-        let detail = serde_json::to_value(&patch).map_err(internal)?;
+        let mut shown = patch.clone();
+        shown.blob_store = shown
+            .blob_store
+            .as_ref()
+            .map(rt_types::cluster::BlobStoreSettings::redacted);
+        let detail = serde_json::to_value(&shown).map_err(internal)?;
         m.raft.propose(RaftCommand::PutSettings { patch }).await?;
         self.inner.push_event("settings.changed", None, detail);
         Ok(self.inner.view())
+    }
+
+    /// [`Self::put_settings`] for an operator request: plaintext blob credentials are sealed under the cluster
+    /// key here, on the leader, so only ciphertext is ever proposed, replicated or snapshotted.
+    pub async fn put_settings_update(&self, u: ClusterSettingsUpdate) -> Result<ClusterView, ClusterError> {
+        let m = self.inner.member()?;
+        m.require_leader()?;
+        if u.clear_blob_store && u.blob_store.is_some() {
+            return Err(ClusterError::Invalid(
+                "blob_store and clear_blob_store are mutually exclusive".to_string(),
+            ));
+        }
+        let blob_store = match &u.blob_store {
+            None => None,
+            Some(req) => {
+                let key = ClusterSecretKey::load_or_create(&self.inner.secret_key_path())?;
+                let sealed = secrets::seal_blob_store(&key, req)?;
+                S3Client::new(secrets::open_blob_store(&key, &sealed)?)
+                    .map_err(|e| ClusterError::Invalid(format!("blob_store: {e}")))?;
+                Some(sealed)
+            }
+        };
+        self.put_settings(ClusterSettingsPatch {
+            expose_heartbeat: u.expose_heartbeat,
+            heartbeat_ms: u.heartbeat_ms,
+            election_timeout_ms: u.election_timeout_ms,
+            auto_failover: u.auto_failover,
+            auto_failback: u.auto_failback,
+            blob_store,
+            clear_blob_store: u.clear_blob_store,
+        })
+        .await
+    }
+
+    /// The shared blob backend currently in effect on this node; `None` = node-local blobs. Changes when the
+    /// replicated settings change, on every member.
+    pub fn blob_store_watch(&self) -> watch::Receiver<Option<S3Config>> {
+        self.inner.blob_tx.subscribe()
     }
 
     /// Planned leadership hand-off to a voter.
@@ -1408,7 +1574,10 @@ async fn h_heartbeat(
     }
     let lead = m.raft.is_leader();
     if lead && req.node_id != m.node_id && m.raft.nodes().iter().any(|n| n.id == req.node_id) {
-        lock(&m.detector).observe(&req.node_id, now_ms(), req.rtt_ms, Load::default());
+        let mut det = lock(&m.detector);
+        det.observe(&req.node_id, now_ms(), req.rtt_ms, Load::default());
+        drop(det);
+        lock(&m.reported).insert(req.node_id.clone(), (req.cpu_pct, req.mem_pct));
     }
     let body = HeartbeatResp {
         ready: true,
@@ -1558,6 +1727,7 @@ async fn h_join(
         ca_key_pem: (w.role == NodeRole::Voter).then(|| ca.key_pem()),
         node_cert_pem: cert,
         leader_id: m.node_id.clone(),
+        cluster_secret_key: Some(ClusterSecretKey::load_or_create(&inner.secret_key_path())?.to_b64()),
     };
     Ok(Json(resp))
 }
@@ -1569,6 +1739,8 @@ async fn admit(inner: Arc<Inner>, m: Arc<Member>, node: NodeView) {
         node_id: m.node_id.clone(),
         rtt_ms: None,
         protocol_version: CLUSTER_PROTOCOL_VERSION,
+        cpu_pct: None,
+        mem_pct: None,
     };
     let mut ready = false;
     for _ in 0..240 {

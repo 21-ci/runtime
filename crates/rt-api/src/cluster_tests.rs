@@ -15,7 +15,7 @@ use http_body_util::BodyExt;
 use parking_lot::Mutex;
 use rt_sec::{AuthError, Authenticator, Principal};
 use rt_types::cluster::{
-    ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsPatch, ClusterView, CreateClusterRequest, Epoch,
+    ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsUpdate, ClusterView, CreateClusterRequest, Epoch,
     HeartbeatView, JoinClusterRequest, JoinTokenRequest, JoinTokenResponse, NodePatch, NodeState, NodeView,
     PromoteRequest, TransferRequest, CLUSTER_PROTOCOL_VERSION, HOP_HEADER,
 };
@@ -171,7 +171,7 @@ impl ClusterControl for Fake {
         }))
     }
 
-    fn put_settings(&self, _patch: ClusterSettingsPatch) -> Out<'_, ClusterSettings> {
+    fn put_settings(&self, _patch: ClusterSettingsUpdate) -> Out<'_, ClusterSettings> {
         done(self.record("put_settings").map(|()| ClusterSettings::default()))
     }
 
@@ -487,6 +487,25 @@ async fn join_token_response_is_no_store_and_its_audit_entry_never_holds_the_tok
             "token secret leaked into audit: {dump}"
         );
         assert!(!dump.contains(TOKEN), "token leaked into audit: {dump}");
+    }
+}
+
+#[tokio::test]
+async fn blob_store_credentials_never_reach_the_response_or_the_audit_trail() {
+    let f = fake(true, true, true);
+    let n = with_cluster(f.clone()).await;
+    let body = json!({"blob_store": {
+        "endpoint": "http://minio:9000", "bucket": "b", "region": "us-east-1",
+        "access_key_id": "AKID-MARKER-7f3", "secret_access_key": "SECRET-MARKER-9c1"
+    }});
+    let (s, _, b) = n.call(Method::PUT, "/v1/cluster/settings", None, Some(body)).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(f.calls().contains(&"put_settings"));
+    let resp = b.to_string();
+    assert!(!resp.contains("MARKER"), "credentials echoed: {resp}");
+    for ev in n.audit.0.lock().iter() {
+        let dump = format!("{ev:?}");
+        assert!(!dump.contains("MARKER"), "credentials leaked into audit: {dump}");
     }
 }
 

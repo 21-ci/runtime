@@ -25,7 +25,7 @@ pub enum BlobPullError {
     Io(#[from] std::io::Error),
 }
 
-fn valid_sha(s: &str) -> bool {
+pub(crate) fn valid_sha(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 

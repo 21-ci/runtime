@@ -14,9 +14,10 @@ pub mod identity;
 pub mod node;
 pub mod peer;
 pub mod raft;
+pub mod secrets;
 pub mod token;
 
-pub use node::{ClusterNode, LeaderChange};
+pub use node::{ClusterNode, HostMetrics, LeaderChange};
 
 /// Errors surfaced to the control API; `code()` is the wire error code.
 #[derive(Debug, thiserror::Error)]

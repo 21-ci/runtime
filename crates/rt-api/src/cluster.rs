@@ -19,7 +19,7 @@ use axum::{Json, Router};
 use dashmap::DashMap;
 use rt_sec::Principal;
 use rt_types::cluster::{
-    valid_priority, valid_timing, ClusterSettingsPatch, CreateClusterRequest, JoinClusterRequest, JoinTokenRequest,
+    valid_priority, valid_timing, ClusterSettingsUpdate, CreateClusterRequest, JoinClusterRequest, JoinTokenRequest,
     NodePatch, PromoteRequest, TransferRequest, HOP_HEADER, SERVED_BY_HEADER,
 };
 use rt_types::Listener;
@@ -384,11 +384,11 @@ pub(crate) async fn tokens_issue(State(s): State<ApiState>, a: Auth, ApiJson(b):
     Ok(no_store(Json(out).into_response()))
 }
 
-#[utoipa::path(put, path = "/v1/cluster/settings", tag = "cluster", request_body = Object, responses(
+#[utoipa::path(put, path = "/v1/cluster/settings", tag = "cluster", request_body(content = Object, description = "`ClusterSettingsUpdate`: any of expose_heartbeat, heartbeat_ms, election_timeout_ms, auto_failover, auto_failback; blob_store {endpoint, bucket, region, prefix, access_key_id, secret_access_key} sets the shared S3 blob backend (credentials are sealed by the leader and never returned); clear_blob_store: true unsets it (not combinable with blob_store). The response is `ClusterSettings` with blob_store credentials redacted."), responses(
     (status = 200, description = "`ClusterSettings`", body = Object), (status = 403, body = ErrorEnvelope),
     (status = 409, description = "`cluster_not_enabled`", body = ErrorEnvelope),
     (status = 422, body = ErrorEnvelope), (status = 503, description = "`no_quorum`, `not_leader`", body = ErrorEnvelope)))]
-pub(crate) async fn settings_put(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<ClusterSettingsPatch>) -> R {
+pub(crate) async fn settings_put(State(s): State<ApiState>, a: Auth, ApiJson(b): ApiJson<ClusterSettingsUpdate>) -> R {
     a.require_operator()?;
     if b.heartbeat_ms.is_some() || b.election_timeout_ms.is_some() {
         let cur = s.cluster.view().await.settings;
@@ -404,6 +404,8 @@ pub(crate) async fn settings_put(State(s): State<ApiState>, a: Auth, ApiJson(b):
         "expose_heartbeat": b.expose_heartbeat, "heartbeat_ms": b.heartbeat_ms,
         "election_timeout_ms": b.election_timeout_ms, "auto_failover": b.auto_failover,
         "auto_failback": b.auto_failback,
+        // Never the credentials: only whether the shared blob backend was set or cleared.
+        "blob_store_set": b.blob_store.is_some(), "blob_store_cleared": b.clear_blob_store,
     });
     let out = s
         .cluster

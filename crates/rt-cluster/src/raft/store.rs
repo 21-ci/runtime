@@ -314,6 +314,11 @@ impl SmHandle {
         self.lock().sm.nodes()
     }
 
+    /// The replicated blob backend with its sealed (not redacted) credentials.
+    pub fn sealed_blob_store(&self) -> Option<rt_types::cluster::BlobStoreSettings> {
+        self.lock().sm.settings().blob_store.clone()
+    }
+
     pub fn snapshot_view(&self, node_id: &str) -> ClusterView {
         self.lock().sm.snapshot_view(node_id)
     }

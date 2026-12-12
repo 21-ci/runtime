@@ -991,6 +991,7 @@
         ],
         "operationId": "settings_put",
         "requestBody": {
+          "description": "`ClusterSettingsUpdate`: any of expose_heartbeat, heartbeat_ms, election_timeout_ms, auto_failover, auto_failback; blob_store {endpoint, bucket, region, prefix, access_key_id, secret_access_key} sets the shared S3 blob backend (credentials are sealed by the leader and never returned); clear_blob_store: true unsets it (not combinable with blob_store). The response is `ClusterSettings` with blob_store credentials redacted.",
           "content": {
             "application/json": {
               "schema": {

@@ -180,6 +180,10 @@ impl RaftNode {
         v
     }
 
+    pub fn sealed_blob_store(&self) -> Option<rt_types::cluster::BlobStoreSettings> {
+        self.sm.sealed_blob_store()
+    }
+
     pub fn nodes(&self) -> Vec<NodeView> {
         self.sm.nodes()
     }

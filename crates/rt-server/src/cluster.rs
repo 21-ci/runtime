@@ -31,7 +31,7 @@ use rt_store::replicate::{Lsn, ReplicaApplier, ReplicaError, Segment, SegmentKin
 use rt_store::{ArtifactStore, EpochFence, LocalServiceData};
 use rt_triggers::ScheduleEngine;
 use rt_types::cluster::{
-    ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsPatch, ClusterView, CreateClusterRequest, Epoch,
+    ClusterEvent, ClusterMode, ClusterSettings, ClusterSettingsUpdate, ClusterView, CreateClusterRequest, Epoch,
     HeartbeatView, JoinClusterRequest, JoinTokenRequest, JoinTokenResponse, NodePatch, NodeRole, NodeView,
     PromoteRequest, TransferRequest,
 };
@@ -208,10 +208,13 @@ impl ClusterControl for ClusterAdapter {
         Box::pin(async move { self.node.issue_token(req).await.map_err(|e| self.api_err(e)) })
     }
 
-    fn put_settings(&self, patch: ClusterSettingsPatch) -> ClusterFuture<'_, Result<ClusterSettings, ClusterApiError>> {
+    fn put_settings(
+        &self,
+        update: ClusterSettingsUpdate,
+    ) -> ClusterFuture<'_, Result<ClusterSettings, ClusterApiError>> {
         Box::pin(async move {
             self.node
-                .put_settings(patch)
+                .put_settings_update(update)
                 .await
                 .map(|v| v.settings)
                 .map_err(|e| self.api_err(e))

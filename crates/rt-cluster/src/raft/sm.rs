@@ -136,6 +136,19 @@ impl StateMachine {
                 if let Some(v) = patch.auto_failback {
                     next.auto_failback = v;
                 }
+                if patch.clear_blob_store {
+                    next.blob_store = None;
+                } else if let Some(b) = patch.blob_store {
+                    if b.endpoint.is_empty() || b.bucket.is_empty() || b.sealed_credentials.is_empty() {
+                        return Err(ClusterError::Invalid(
+                            "blob_store needs endpoint, bucket and sealed credentials".to_string(),
+                        ));
+                    }
+                    if b.sealed_credentials == rt_types::cluster::REDACTED {
+                        return Err(ClusterError::Invalid("blob_store credentials are redacted".to_string()));
+                    }
+                    next.blob_store = Some(b);
+                }
                 if !valid_timing(next.heartbeat_ms, next.election_timeout_ms) {
                     return Err(ClusterError::Invalid(format!(
                         "heartbeat_ms {} / election_timeout_ms {} violate 100-10000 ms and election >= 4 x heartbeat (max 60000)",
@@ -273,7 +286,7 @@ impl StateMachine {
             voters,
             warning,
             protocol_version: CLUSTER_PROTOCOL_VERSION,
-            settings: self.settings.clone(),
+            settings: self.settings.redacted(),
         }
     }
 
@@ -310,5 +323,74 @@ impl StateMachine {
             leader: wire.leader,
             revoked: wire.revoked,
         })
+    }
+}
+
+#[cfg(test)]
+mod blob_store_tests {
+    use rt_types::cluster::{BlobStoreSettings, ClusterSettingsPatch, REDACTED};
+
+    use super::StateMachine;
+    use crate::raft::RaftCommand;
+
+    fn sealed() -> BlobStoreSettings {
+        BlobStoreSettings {
+            endpoint: "http://s3:9000".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            prefix: String::new(),
+            sealed_credentials: "CIPHERTEXT".into(),
+        }
+    }
+
+    #[test]
+    fn blob_store_replicates_sealed_and_views_are_redacted() {
+        let mut sm = StateMachine::default();
+        sm.apply(RaftCommand::PutSettings {
+            patch: ClusterSettingsPatch {
+                blob_store: Some(sealed()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        // Replicas and snapshots keep the ciphertext...
+        assert_eq!(
+            sm.settings().blob_store.as_ref().unwrap().sealed_credentials,
+            "CIPHERTEXT"
+        );
+        let restored = StateMachine::restore(&sm.snapshot()).unwrap();
+        assert_eq!(restored.settings().blob_store, sm.settings().blob_store);
+        // ...the API view never does.
+        let view = sm.snapshot_view("n1");
+        assert_eq!(view.settings.blob_store.unwrap().sealed_credentials, REDACTED);
+    }
+
+    #[test]
+    fn clear_blob_store_unsets_it() {
+        let mut sm = StateMachine::default();
+        let set = ClusterSettingsPatch {
+            blob_store: Some(sealed()),
+            ..Default::default()
+        };
+        sm.apply(RaftCommand::PutSettings { patch: set }).unwrap();
+        let clear = ClusterSettingsPatch {
+            clear_blob_store: true,
+            ..Default::default()
+        };
+        sm.apply(RaftCommand::PutSettings { patch: clear }).unwrap();
+        assert!(sm.settings().blob_store.is_none());
+    }
+
+    #[test]
+    fn redacted_placeholder_cannot_be_stored() {
+        let mut sm = StateMachine::default();
+        let mut b = sealed();
+        b.sealed_credentials = REDACTED.into();
+        let patch = ClusterSettingsPatch {
+            blob_store: Some(b),
+            ..Default::default()
+        };
+        assert!(sm.apply(RaftCommand::PutSettings { patch }).is_err());
+        assert!(sm.settings().blob_store.is_none());
     }
 }

@@ -128,6 +128,75 @@ pub struct ClusterSettings {
     pub auto_failover: bool,
     /// When true a recovered higher-priority node takes leadership back once caught up.
     pub auto_failback: bool,
+    /// Shared S3-compatible blob backend; `None` keeps blobs node-local.
+    #[serde(default)]
+    pub blob_store: Option<BlobStoreSettings>,
+}
+
+/// Placeholder shown instead of the sealed credentials in anything an API returns.
+pub const REDACTED: &str = "[redacted]";
+
+/// Shared blob backend as replicated through raft. The credentials are only ever present sealed
+/// (AES-256-GCM under the cluster secret key); the plaintext never enters the raft log or a snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlobStoreSettings {
+    /// Base URL, e.g. `https://s3.eu-central-1.amazonaws.com` or `http://minio:9000` (path-style addressing).
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    /// Key prefix inside the bucket (may be empty).
+    #[serde(default)]
+    pub prefix: String,
+    /// base64url(nonce || ciphertext || tag) of the credentials JSON; [`REDACTED`] in API output.
+    pub sealed_credentials: String,
+}
+
+impl BlobStoreSettings {
+    /// Copy safe to return from an API.
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            sealed_credentials: REDACTED.to_string(),
+            ..self.clone()
+        }
+    }
+}
+
+impl ClusterSettings {
+    /// Copy safe to return from an API (no credential material, sealed or not).
+    #[must_use]
+    pub fn redacted(&self) -> Self {
+        Self {
+            blob_store: self.blob_store.as_ref().map(BlobStoreSettings::redacted),
+            ..self.clone()
+        }
+    }
+}
+
+/// Plaintext S3 credentials as an operator submits them to the leader. Never serialized back out:
+/// there is deliberately no `Serialize`, and `Debug` hides the secrets.
+#[derive(Clone, PartialEq, Eq, Deserialize)]
+pub struct BlobStoreRequest {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    pub access_key_id: String,
+    pub secret_access_key: String,
+}
+
+impl std::fmt::Debug for BlobStoreRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobStoreRequest")
+            .field("endpoint", &self.endpoint)
+            .field("bucket", &self.bucket)
+            .field("region", &self.region)
+            .field("prefix", &self.prefix)
+            .field("access_key_id", &REDACTED)
+            .field("secret_access_key", &REDACTED)
+            .finish()
+    }
 }
 
 impl Default for ClusterSettings {
@@ -138,6 +207,7 @@ impl Default for ClusterSettings {
             election_timeout_ms: 4000,
             auto_failover: true,
             auto_failback: false,
+            blob_store: None,
         }
     }
 }
@@ -198,6 +268,26 @@ pub struct ClusterSettingsPatch {
     pub election_timeout_ms: Option<u32>,
     pub auto_failover: Option<bool>,
     pub auto_failback: Option<bool>,
+    /// Sealed (never plaintext) blob backend; the leader seals the operator's request before proposing.
+    pub blob_store: Option<BlobStoreSettings>,
+    /// Unset the shared blob backend (blobs become node-local again). Wins over `blob_store`.
+    #[serde(default)]
+    pub clear_blob_store: bool,
+}
+
+/// `PUT /v1/cluster/settings` as the operator sends it: like [`ClusterSettingsPatch`], but the blob
+/// backend carries plaintext credentials that the leader seals before anything is proposed.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+pub struct ClusterSettingsUpdate {
+    pub expose_heartbeat: Option<bool>,
+    pub heartbeat_ms: Option<u32>,
+    pub election_timeout_ms: Option<u32>,
+    pub auto_failover: Option<bool>,
+    pub auto_failback: Option<bool>,
+    pub blob_store: Option<BlobStoreRequest>,
+    /// Unset the shared blob backend. Cannot be combined with `blob_store`.
+    #[serde(default)]
+    pub clear_blob_store: bool,
 }
 
 /// `POST /v1/cluster/promote` (forced, possible data loss): `confirm` must equal `PROMOTE <node_id>`.

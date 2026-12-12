@@ -5677,6 +5677,7 @@ dependencies = [
 name = "rt-cluster"
 version = "0.1.1"
 dependencies = [
+ "aes-gcm",
  "arc-swap",
  "axum",
  "base64 0.22.1",
@@ -6004,9 +6005,12 @@ dependencies = [
  "dashmap",
  "futures-util",
  "hex",
+ "hmac",
+ "httpmock",
  "libc",
  "parking_lot",
  "proptest",
+ "reqwest",
  "rt-sec",
  "rt-testkit",
  "rt-types",

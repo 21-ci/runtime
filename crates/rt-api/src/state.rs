@@ -596,7 +596,7 @@ pub trait ClusterControl: Send + Sync {
     ) -> ClusterFuture<'_, Result<rt_types::cluster::JoinTokenResponse, ClusterApiError>>;
     fn put_settings(
         &self,
-        patch: rt_types::cluster::ClusterSettingsPatch,
+        update: rt_types::cluster::ClusterSettingsUpdate,
     ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>>;
     fn transfer(&self, req: rt_types::cluster::TransferRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
     fn promote(&self, req: rt_types::cluster::PromoteRequest) -> ClusterFuture<'_, Result<(), ClusterApiError>>;
@@ -683,7 +683,7 @@ impl ClusterControl for SingleNodeCluster {
     }
     fn put_settings(
         &self,
-        _: rt_types::cluster::ClusterSettingsPatch,
+        _: rt_types::cluster::ClusterSettingsUpdate,
     ) -> ClusterFuture<'_, Result<rt_types::cluster::ClusterSettings, ClusterApiError>> {
         ready_now(Err(ClusterApiError::not_enabled()))
     }
