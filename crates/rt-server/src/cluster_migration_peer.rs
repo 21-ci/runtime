@@ -149,6 +149,7 @@ impl MigrationRuntime {
             let apply = local.clone();
             tokio::task::spawn_blocking(move || {
                 let mut transfer = apply.lock();
+                #[expect(clippy::expect_used, reason = "local_transfer initializes the target applier")]
                 let applier = transfer.applier.as_mut().expect("target transfer owns applier");
                 applier.apply(segment)?;
                 if applier.applied_lsn() != expected {
@@ -328,6 +329,7 @@ impl MigrationRuntime {
                 let frozen = transfer.clone();
                 let lsn = tokio::task::spawn_blocking(move || -> Result<Lsn, ReplicaError> {
                     let mut transfer = frozen.lock();
+                    #[expect(clippy::expect_used, reason = "local_transfer initializes the source shipper")]
                     let shipper = transfer.shipper.as_mut().expect("source owns shipper");
                     let segment = if shipper.lsn().counter == 0 {
                         shipper.snapshot()?
@@ -629,6 +631,7 @@ async fn handler(
                 Err(e) => return Err(e.into()),
             }
             let mut transfer = local.lock();
+            #[expect(clippy::expect_used, reason = "local_transfer initializes the source shipper")]
             let shipper = transfer.shipper.as_mut().expect("source transfer owns shipper");
             let lsn = shipper.lsn();
             let segment = if lsn.counter > 0 && epoch == lsn.epoch.0 && counter == lsn.counter {

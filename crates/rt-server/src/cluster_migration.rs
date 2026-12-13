@@ -389,14 +389,13 @@ impl MigrationRuntime {
                 tracing::warn!(migration=%id,code=e.code,"migration coordinator failed");
                 if this.node.is_fenced_leader() {
                     if let Some(m) = this.node.migration_authority().migration(&id) {
-                        if m.state.can_abort() {
-                            if this
+                        if m.state.can_abort()
+                            && this
                                 .transition(&id, MigrationState::Aborting, None, Some(e.message.clone()))
                                 .await
                                 .is_ok()
-                            {
-                                let _ = this.abort(&id).await;
-                            }
+                        {
+                            let _ = this.abort(&id).await;
                         }
                     }
                 }
