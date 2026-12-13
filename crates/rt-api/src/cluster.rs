@@ -23,12 +23,12 @@ use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use dashmap::DashMap;
 use rt_sec::Principal;
+use rt_triggers::RouteResolver as _;
 use rt_types::cluster::{
     valid_priority, valid_timing, ClusterSettingsUpdate, CreateClusterRequest, JoinClusterRequest, JoinTokenRequest,
     NodePatch, PromoteRequest, TransferRequest, HOP_HEADER, SERVED_BY_HEADER,
 };
 use rt_types::Listener;
-use rt_triggers::RouteResolver as _;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -185,8 +185,12 @@ fn data_service(path: &str) -> Option<rt_types::ServiceId> {
     let rest = path.strip_prefix("/v1/services/")?;
     let (service, resource) = rest.split_once('/')?;
     let resource = resource.split('/').next()?;
-    matches!(resource, "data" | "queue" | "dlq" | "invocations" | "objects" | "sockets")
-        .then(|| service.parse().ok()).flatten()
+    matches!(
+        resource,
+        "data" | "queue" | "dlq" | "invocations" | "objects" | "sockets"
+    )
+    .then(|| service.parse().ok())
+    .flatten()
 }
 
 pub(crate) async fn catalog_gate(State(s): State<ApiState>, mut req: Request<Body>, next: Next) -> Response {
@@ -200,13 +204,30 @@ pub(crate) async fn catalog_gate(State(s): State<ApiState>, mut req: Request<Bod
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
     if mutating {
-        let service = path.strip_prefix("/v1/services/").and_then(|rest| rest.split('/').next()).and_then(|id| id.parse().ok());
+        let service = path
+            .strip_prefix("/v1/services/")
+            .and_then(|rest| rest.split('/').next())
+            .and_then(|id| id.parse().ok());
         let migration_route = path.contains("/migrations");
         if !migration_route && service.is_some() && s.cluster.migration_locked(service) {
-            return cluster_error(&s, ClusterApiError::new(409, "migration_in_progress", "service revisions are pinned during migration"));
+            return cluster_error(
+                &s,
+                ClusterApiError::new(
+                    409,
+                    "migration_in_progress",
+                    "service revisions are pinned during migration",
+                ),
+            );
         }
         if path == "/v1/cluster/settings" && s.cluster.migration_locked(None) {
-            return cluster_error(&s, ClusterApiError::new(409, "migration_in_progress", "cluster settings are pinned during migration"));
+            return cluster_error(
+                &s,
+                ClusterApiError::new(
+                    409,
+                    "migration_in_progress",
+                    "cluster settings are pinned during migration",
+                ),
+            );
         }
     }
     if !mutating || path.starts_with("/v1/node/") || path == "/v1/cluster" || path.starts_with("/v1/cluster/") {
@@ -235,16 +256,25 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
     } else if let Some(service) = parts.extensions.get::<rt_types::ServiceId>() {
         Some(*service)
     } else {
-        let host = parts.headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok())
-            .or_else(|| parts.uri.authority().map(|a| a.as_str())).unwrap_or_default();
+        let host = parts
+            .headers
+            .get(axum::http::header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(|a| a.as_str()))
+            .unwrap_or_default();
         parts.extensions.get::<Listener>().and_then(|listener| {
-            s.routes.resolve(*listener, host, parts.uri.path()).map(|route| route.entry.service)
+            s.routes
+                .resolve(*listener, host, parts.uri.path())
+                .map(|route| route.entry.service)
         })
     };
     if let Some(service) = service {
         parts.extensions.insert(service);
     }
-    if service.map_or_else(|| s.cluster.is_fenced_leader(), |service| s.cluster.owns_service(service)) {
+    if service.map_or_else(
+        || s.cluster.is_fenced_leader(),
+        |service| s.cluster.owns_service(service),
+    ) {
         let _admission = if let Some(service) = service {
             match s.cluster.admit_service(service).await {
                 Ok(permit) => permit,
