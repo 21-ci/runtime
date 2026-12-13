@@ -31,6 +31,7 @@ struct LocalTransfer {
     applier: Option<ReplicaApplier>,
     copied_blobs: HashMap<String, u64>,
     frozen: bool,
+    final_segment: Option<Segment>,
     _hold: rt_store::snapshot::ServiceHold,
 }
 pub struct MigrationRuntime {
@@ -482,7 +483,13 @@ impl MigrationRuntime {
         self.node
             .migration_event("migration.paused", json!({"migration":id,"service":m.service}));
         self.transition(id, FinalSync, None, None).await?;
-        self.peer(&m, &m.to, "sync", json!({"final":true})).await?;
+        self.peer(
+            &m,
+            &m.to,
+            "sync",
+            json!({"final":true,"expected_lsn":handoff.get("lsn")}),
+        )
+        .await?;
         if m.opts.handoff {
             self.peer(&m, &m.to, "handoff", handoff).await?;
         }

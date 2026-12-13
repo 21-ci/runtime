@@ -18,6 +18,7 @@ impl MigrationRuntime {
                     applier: (!source).then(|| ReplicaApplier::new(self.data.clone(), m.service)),
                     copied_blobs: HashMap::new(),
                     frozen: false,
+                    final_segment: None,
                     _hold: self.data.holds().hold(m.service),
                 }))
             })
@@ -48,7 +49,12 @@ impl MigrationRuntime {
             .await
             .map_err(store_error)
     }
-    async fn sync_target(&self, m: &Migration, final_sync: bool) -> Result<Value, ClusterApiError> {
+    async fn sync_target(
+        &self,
+        m: &Migration,
+        final_sync: bool,
+        expected_lsn: Option<Lsn>,
+    ) -> Result<Value, ClusterApiError> {
         let local = self.local_transfer(m, false);
         let list = self.transfer_call(m, "blobs", json!({})).await?;
         let list: Value = serde_json::from_slice(&list).map_err(store_error)?;
@@ -170,6 +176,13 @@ impl MigrationRuntime {
             .applier
             .as_ref()
             .map_or(Lsn::default(), ReplicaApplier::applied_lsn);
+        if final_sync && expected_lsn != Some(applied) {
+            return Err(failure(
+                409,
+                "migration_lsn_mismatch",
+                "target did not reach the source frozen LSN",
+            ));
+        }
         Ok(json!({"bytes":copied,"epoch":applied.epoch.0,"counter":applied.counter}))
     }
     async fn operation(&self, m: &Migration, action: &str, body: &Value) -> Result<Value, ClusterApiError> {
@@ -185,6 +198,8 @@ impl MigrationRuntime {
         }
         match action {
             "prepare_source" => {
+                // Materialize an empty database too: an absent source must not resurrect stale target data.
+                self.data.pragma(m.service, "user_version").await.map_err(store_error)?;
                 self.local_transfer(m, true);
                 let bytes = match tokio::fs::metadata(self.data.db_path(m.service)).await {
                     Ok(metadata) => metadata.len(),
@@ -261,8 +276,26 @@ impl MigrationRuntime {
                 Ok(json!({}))
             }
             "sync" => {
-                self.sync_target(m, body.get("final").and_then(Value::as_bool).unwrap_or(false))
-                    .await
+                let expected_lsn = body
+                    .get("expected_lsn")
+                    .map(|lsn| {
+                        let epoch = lsn.get("epoch").and_then(Value::as_u64);
+                        let counter = lsn.get("counter").and_then(Value::as_u64);
+                        match (epoch, counter) {
+                            (Some(epoch), Some(counter)) => Ok(Lsn {
+                                epoch: rt_types::cluster::Epoch(epoch),
+                                counter,
+                            }),
+                            _ => Err(failure(409, "migration_manifest_invalid", "invalid final LSN")),
+                        }
+                    })
+                    .transpose()?;
+                self.sync_target(
+                    m,
+                    body.get("final").and_then(Value::as_bool).unwrap_or(false),
+                    expected_lsn,
+                )
+                .await
             }
             "warm" => {
                 let hooks = self
@@ -291,7 +324,27 @@ impl MigrationRuntime {
                     .await
                     .map_err(store_error)?
                     .map_err(store_error)?;
-                self.local_transfer(m, true).lock().frozen = true;
+                let transfer = self.local_transfer(m, true);
+                let frozen = transfer.clone();
+                let lsn = tokio::task::spawn_blocking(move || -> Result<Lsn, ReplicaError> {
+                    let mut transfer = frozen.lock();
+                    let shipper = transfer.shipper.as_mut().expect("source owns shipper");
+                    let segment = if shipper.lsn().counter == 0 {
+                        shipper.snapshot()?
+                    } else {
+                        shipper.incremental()?
+                    };
+                    let lsn = Lsn {
+                        epoch: segment.epoch,
+                        counter: segment.to,
+                    };
+                    transfer.final_segment = Some(segment);
+                    transfer.frozen = true;
+                    Ok(lsn)
+                })
+                .await
+                .map_err(store_error)?
+                .map_err(store_error)?;
                 let state = if m.opts.handoff {
                     let hooks = self
                         .hooks
@@ -311,7 +364,9 @@ impl MigrationRuntime {
                         "application state exceeds 1 MiB",
                     ));
                 }
-                Ok(json!({"state":state.map(|b|base64::engine::general_purpose::STANDARD.encode(b))}))
+                Ok(
+                    json!({"state":state.map(|b|base64::engine::general_purpose::STANDARD.encode(b)),"lsn":{"epoch":lsn.epoch.0,"counter":lsn.counter}}),
+                )
             }
             "handoff" => {
                 if let Some(state) = body.get("state").and_then(Value::as_str) {
@@ -553,6 +608,17 @@ async fn handler(
                 axum::Json(json!({"error":"final database delta requires a frozen source"})),
             )
                 .into_response();
+        }
+        if body.get("final").and_then(Value::as_bool) == Some(true) {
+            let transfer = local.lock();
+            return match transfer.final_segment.as_ref() {
+                Some(segment) => (StatusCode::OK, encode_segment(segment)).into_response(),
+                None => (
+                    StatusCode::CONFLICT,
+                    axum::Json(json!({"error":"source final segment is unavailable"})),
+                )
+                    .into_response(),
+            };
         }
         let epoch = body.get("epoch_applied").and_then(Value::as_u64).unwrap_or(0);
         let counter = body.get("counter").and_then(Value::as_u64).unwrap_or(0);
