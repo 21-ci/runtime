@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Remove only recorded benchmark resources; never prune Docker or reset a cluster."""
-import argparse,json,os,pathlib,shutil,signal,subprocess,sys,tarfile,time
+import argparse,json,os,pathlib,shutil,signal,subprocess,sys,tarfile,tempfile,time
 from support import Cluster
 p=argparse.ArgumentParser();p.add_argument('tier',choices=['medium','big','small','small-cluster']);a=p.parse_args()
 root=pathlib.Path(os.getenv('ROOT','/root/compare-tiers')).resolve()
@@ -22,7 +22,9 @@ for run in sorted((root/a.tier).glob('*')):
                 if fields[19]==owned['start_ticks'] and os.readlink(proc/'exe')==owned['exe']:
                     os.kill(pid,signal.SIGTERM)
                     # pidwait blocks only on our identity-checked PID.
-                    result=subprocess.run(['timeout','20','pidwait','-p',str(pid)])
+                    with tempfile.NamedTemporaryFile(mode='w') as pidfile:
+                        pidfile.write(str(pid)+'\n'); pidfile.flush()
+                        result=subprocess.run(['timeout','20','pidwait','-F',pidfile.name])
                     if result.returncode: errors.append(f'owned process did not exit: {pid}')
             except FileNotFoundError: pass
         containers=target/'containers.json'

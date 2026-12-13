@@ -31,6 +31,15 @@ for key,rs in sorted(groups.items(),key=lambda x:str(x[0])):
     disk=max((r.get('disk_bytes') or 0 for r in rs),default=0)/1024**2
     tail=[str(len(vals)),f'{fmt(median)} [{fmt(min(vals) if vals else None)}–{fmt(max(vals) if vals else None)}]','YES' if spread else 'no','/'.join(latency),fmt(med('server_cpu_avg_pct'))+'/'+fmt(max((r.get('server_cpu_peak_pct') or 0 for r in rs),default=0)),fmt(peak),fmt(disk),fmt(med('client_cpu_pct')),str(any(r.get('client_bound') for r in rs)),json.dumps(dict(errors)),'<br>'.join(r['source'] for r in rs)]
     lines.append('| '+' | '.join([str(x) if x is not None else '—' for x in key]+tail)+' |')
+lines+=['','## Observed failure ceilings','','A stopped level is not a successful capacity measurement; unattempted higher levels and remaining data cases are unknown.','','| Tier | Target | Case | Level | Mix | c | p99 ms | Stop reason | Evidence |','|---|---|---|---:|---|---:|---:|---|---|']
+for r in rows:
+    if r.get('stop_reason'):
+        lines.append('| '+' | '.join(str(v) for v in [r.get('tier'),r.get('target'),r.get('case'),r.get('level'),r.get('mix'),r.get('conc'),r.get('all',{}).get('p99'),r['stop_reason'],r['source']])+' |')
+for root in a.inputs:
+    if root.is_dir():
+        for path in sorted(root.rglob('*-stopped.json')):
+            r=json.loads(path.read_text())
+            lines.append(f'| {path.parent.parent.name} | {path.name.removesuffix("-stopped.json")} | startup / remaining matrix | — | — | — | — | {r["reason"]} | {path} |')
 lines+=['','## Startup and calibration','','| Source | Target | Level | Startup ms | RSS MiB |','|---|---|---:|---:|---:|']
 for root in a.inputs:
     if root.is_dir():

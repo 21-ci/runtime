@@ -25,7 +25,7 @@ def http(path,body=None,token=None,ctype='application/json',method=None):
         return json.loads(data) if data else None
 
 def ready(url,pid):
-    deadline=time.monotonic()+120
+    deadline=time.monotonic()+float(os.getenv('READINESS_TIMEOUT','120'))
     while time.monotonic()<deadline:
         if pid.poll() is not None: raise RuntimeError('runtime exited; see node.log')
         try:
@@ -94,7 +94,7 @@ class Target:
         db=f'postgres://openworkers:{password}@127.0.0.1:55439/openworkers'
         def cli(*args): return output_env([STAGE/'ow',*args],self.env)
         cli('alias','set','tiers','--db',db,'--user','tiers')
-        cli('tiers','migrate'); cli('tiers','users','create','tiers','--system')
+        cli('tiers','migrate','run'); cli('tiers','users','create','tiers','--system')
         self.ow=lambda *args: cli('tiers',*args)
         run(['docker','run','-d','--name',ow,'--network','host',*(['--memory',str(max(128,int(os.environ['MEMORY_LIMIT_MB'])-192))+'m','--memory-swap',str(max(128,int(os.environ['MEMORY_LIMIT_MB'])-192))+'m'] if os.getenv('MEMORY_LIMIT_MB') else []),'-e','DATABASE_URL='+db,'-e','WORKER_DOMAINS=tiers.local','-e',f'HTTP_ADDR=127.0.0.1:{PORT+10}','-e',f'INTERNAL_PORT={PORT+11}','-e',f'HTTPS_ADDR=127.0.0.1:{PORT+12}',versions['openworkers_image']],stdout=subprocess.DEVNULL)
         self.container_pid=int(output(['docker','inspect','-f','{{.State.Pid}}',ow])); self.pg_pid=int(output(['docker','inspect','-f','{{.State.Pid}}',pg]))

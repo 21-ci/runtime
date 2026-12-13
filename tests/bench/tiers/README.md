@@ -74,6 +74,9 @@ backend is substituted. Their CS is compute-only and is labelled non-equivalent.
 Data cases operate on one service each, so skew is not meaningful for those rows.
 A dry run uses two services, c=2, 3 seconds, one replicate and only rt-deno/workerd CS.
 
+`READINESS_TIMEOUT` overrides the default 120-second startup deadline for a recorded
+retry; it does not change load latency or memory stop rules.
+
 Stop rules: observed OOM-kill increment, runtime exit, disk below 5%/512 MiB, failed
 client, or per-run p99 >5 seconds abort the tier immediately; owned processes and
 firewall entries are cleaned on normal exceptions. p99 is evaluated after each run,
