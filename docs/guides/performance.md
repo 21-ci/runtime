@@ -381,6 +381,19 @@ services in the last two rows compute a SHA-256 of a 64-field document and read 
 services after each had served once: rt 910 MB, workerd 3756 MB (every worker stays loaded), openworkers 472 MB plus
 43 MB for Postgres.
 
+After `118c89e` (idle isolates charged their measured size rather than their heap limit, idle caps scaled to the
+budget), same node, rt only, `tests/bench/run.sh` at 200 connections, 20 s per row, two runs each; requests per second
+with p99 ms in brackets. "Before" is the same harness with the previous caps (4 per service, 16 per machine):
+
+| scenario | before | after, run 1 | after, run 2 |
+|---|---|---|---|
+| 100 services, random | 727–858 (1461–2136) | 3034 (494) | 3904 (168) |
+| KV read | 767–879 (369–430) | 991 (293) | 984 (312) |
+| SQL + KV write | — | 623 (723) | 702 (591) |
+
+Isolates created per 100-service run fell from ~13,300–14,900 to ~1,600, and most kept isolates are now reused (146k
+of 164k with the caps at 128 per machine, against 20k of 44k before).
+
 ## See also
 
 - [Performance characteristics](../concepts/performance.md): what costs what, the model behind these knobs.
