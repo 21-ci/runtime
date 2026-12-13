@@ -22,7 +22,35 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
+
+pub(crate) type WarmReadiness = Arc<Mutex<HashMap<ServiceId, usize>>>;
+
+/// Counts only parked isolates; taking, evicting or dropping one removes its readiness.
+struct ReadyGuard {
+    counts: WarmReadiness,
+    service: ServiceId,
+}
+
+impl ReadyGuard {
+    fn new(counts: WarmReadiness, service: ServiceId) -> Self {
+        *counts.lock().expect("warm readiness lock").entry(service).or_default() += 1;
+        Self { counts, service }
+    }
+}
+
+impl Drop for ReadyGuard {
+    fn drop(&mut self) {
+        let mut counts = self.counts.lock().expect("warm readiness lock");
+        if let Some(count) = counts.get_mut(&self.service) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.service);
+            }
+        }
+    }
+}
 
 use rt_types::{EnvBundle, PreparedKey, ServiceId, ServiceRef, TenantId};
 
@@ -73,6 +101,7 @@ pub struct Keep {
 /// An idle kept isolate.
 pub struct Kept {
     pub iso: Isolate,
+    _ready: Option<ReadyGuard>,
     pub parked: Instant,
     /// Not taken nor kept (above the protected count) from this instant on.
     pub expires: Instant,
@@ -96,6 +125,7 @@ struct Entry {
 /// The kept isolates of one Machine.
 #[derive(Default)]
 pub struct WarmStore {
+    pub(crate) readiness: Option<WarmReadiness>,
     services: HashMap<(TenantId, ServiceId), Entry>,
     total: usize,
 }
@@ -187,6 +217,10 @@ impl WarmStore {
         }
         entry.idle.push_back(Kept {
             iso,
+            _ready: self
+                .readiness
+                .as_ref()
+                .map(|counts| ReadyGuard::new(counts.clone(), id.service.service)),
             parked: now,
             expires,
             handoff,

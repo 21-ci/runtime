@@ -72,6 +72,11 @@ use crate::ops::{add_request_body, Head, TaskOps, ENV_FETCH_MAX_WAIT};
 use crate::prepared::{init_v8_once, DenoPrepared};
 use crate::warm::{env_hash, Keep, WarmId, WarmStore, REUSE_MAX_GROWTH};
 
+#[path = "migration.rs"]
+mod migration;
+#[path = "migration_bridge.rs"]
+pub mod migration_bridge;
+
 /// State shared between the executor and its task drivers (both live on the Machine thread).
 #[derive(Default)]
 struct Shared {
@@ -83,6 +88,8 @@ struct Shared {
     warm: WarmStore,
     /// What the warm floor builds from, per service: the latest task's spec and artifact (D-B2).
     templates: HashMap<(TenantId, ServiceId), Template>,
+    /// Services explicitly prewarmed for migration also reuse their restored isolates.
+    migration_services: HashMap<ServiceRef, usize>,
     /// Warm-ups running, per service (local tasks building a kept isolate).
     warming: HashMap<(TenantId, ServiceId), usize>,
     /// Numbers the ids of warm-up tasks.
@@ -121,6 +128,7 @@ impl Shared {
 }
 
 /// What a warm-up needs of a service: the limits and knobs of its latest task and its artifact.
+#[derive(Clone)]
 struct Template {
     id: WarmId,
     prepared: Arc<DenoPrepared>,
@@ -131,6 +139,8 @@ struct Template {
     seen: Instant,
     /// No warm-up before this time (the last one did not produce a kept isolate).
     retry_at: Instant,
+    /// Ordinary warm floors learn templates only while a target is published.
+    floor_eligible: bool,
 }
 
 /// A template of a service that has no target and has not run for this long is forgotten.
@@ -281,7 +291,7 @@ impl Executor for DenoExecutor {
             return;
         }
         // 2. build a kept isolate the warm floor is short of (a local task)
-        self.prewarm();
+        self.prewarm_floor();
         // 3. refill the pool, never above its size (`isolate_pool_per_p`, or the warm floor of
         // services without reuse). One isolate is always created when the pool is empty so an
         // idle P converges even with a tiny budget.
@@ -305,7 +315,7 @@ impl Executor for DenoExecutor {
         let shed = self.relieve_pressure() >= Pressure::High;
         if !shed {
             self.trim_warm();
-            self.prewarm();
+            self.prewarm_floor();
         }
         // One unit at a time, then the budget. An empty pool is refilled first (otherwise the
         // next task creates its isolate on its own path); else a finished isolate is disposed
@@ -409,10 +419,15 @@ impl DenoExecutor {
                 s.dispose.push_back(iso);
             }
         }
+        let Shared {
+            warm,
+            migration_services,
+            ..
+        } = &mut *s;
         let kept = if critical {
-            s.warm.drain()
+            warm.drain()
         } else {
-            s.warm.shed_to(|id| target_of(&self.cfg, id))
+            warm.shed_to(|id| target_of(&self.cfg, id).max(migration_services.get(&id.service).copied().unwrap_or(0)))
         };
         keepalive(self.metrics.as_deref(), "shed", kept.len());
         s.dispose.extend(kept);
@@ -433,10 +448,22 @@ impl DenoExecutor {
             dispose,
             pool,
             templates,
+            migration_services,
             ..
         } = &mut *s;
         if !warm.is_empty() {
-            let out = warm.trim(now, |id| warm_keep(cfg, id), |id| waiting_of(cfg, id) > 0);
+            let out = warm.trim(
+                now,
+                |id| {
+                    let mut keep = warm_keep(cfg, id);
+                    keep.protected = keep
+                        .protected
+                        .max(migration_services.get(&id.service).copied().unwrap_or(0));
+                    keep.bound = keep.bound.max(keep.protected);
+                    keep
+                },
+                |id| waiting_of(cfg, id) > 0,
+            );
             keepalive(self.metrics.as_deref(), "expired", out.len());
             dispose.extend(out);
         }
@@ -457,14 +484,14 @@ impl DenoExecutor {
             service: spec.service,
             key: prepared.key,
         };
-        if target_of(&self.cfg, &id) == 0 {
-            return;
-        }
         let key = (id.service.tenant, id.service.service);
         let now = Instant::now();
         let mut s = self.shared.borrow_mut();
+        s.migration_services
+            .retain(|service, _| (service.tenant, service.service) != key || *service == spec.service);
         if let Some(t) = s.templates.get_mut(&key) {
             if t.id == id && t.knobs == spec.knobs && t.limits == spec.limits {
+                t.floor_eligible |= target_of(&self.cfg, &id) > 0;
                 t.seen = now;
                 return;
             }
@@ -479,6 +506,7 @@ impl DenoExecutor {
                 slug: spec.slug.clone(),
                 seen: now,
                 retry_at: now,
+                floor_eligible: target_of(&self.cfg, &id) > 0,
             },
         );
     }
@@ -487,7 +515,7 @@ impl DenoExecutor {
     /// does not meet (kept plus warm-ups running), unless the Machine already holds
     /// `reuse_max_idle_total`. The isolate evaluates the entry module through a warm-up dispatch
     /// (no handler runs) as a local task and parks itself like any task's.
-    fn prewarm(&self) {
+    fn prewarm_floor(&self) {
         let now = Instant::now();
         let picked = {
             let s = self.shared.borrow();
@@ -499,9 +527,12 @@ impl DenoExecutor {
                 return;
             }
             s.templates.iter().find_map(|(key, t)| {
-                let missing =
-                    target_of(&self.cfg, &t.id) > s.warm.len_of(&t.id) + s.warming.get(key).copied().unwrap_or(0);
-                (t.knobs.reuse_isolates && missing && now >= t.retry_at)
+                let migration_floor = s.migration_services.get(&t.id.service).copied().unwrap_or(0);
+                let missing = target_of(&self.cfg, &t.id).max(migration_floor)
+                    > s.warm.len_of(&t.id) + s.warming.get(key).copied().unwrap_or(0);
+                ((migration_floor > 0 || t.floor_eligible && t.knobs.reuse_isolates)
+                    && missing
+                    && now >= t.retry_at)
                     .then(|| (*key, t.id, t.prepared.clone(), t.limits, t.knobs, t.slug.clone()))
             })
         };
@@ -883,7 +914,14 @@ async fn take_kept(
     loop {
         let (kept, expired) = {
             let mut out = Vec::new();
-            let protected = target_of(cfg, id);
+            let protected = target_of(cfg, id).max(
+                shared
+                    .borrow()
+                    .migration_services
+                    .get(&id.service)
+                    .copied()
+                    .unwrap_or(0),
+            );
             let kept = shared.borrow_mut().warm.take(id, Instant::now(), protected, &mut out);
             (kept, out)
         };
@@ -945,10 +983,11 @@ async fn run_task_as(
     let host_cfg = host.config_for(&spec).await;
     let slug = spec.slug.clone();
     let handle: HostHandle = host.handle_for(&spec, task, deadline, host_cfg);
-    let warm_id = spec.knobs.reuse_isolates.then_some(WarmId {
-        service: spec.service,
-        key: prepared.key,
-    });
+    let warm_id = (spec.knobs.reuse_isolates || shared.borrow().migration_services.contains_key(&spec.service))
+        .then_some(WarmId {
+            service: spec.service,
+            key: prepared.key,
+        });
     let limit_bytes = u64::from(spec.limits.memory_mb) * MIB;
     // `Deno.env` reads are synchronous: fetch the env here, asynchronously, whenever the code may
     // read it, so a read never parks the Machine thread (`ops::env_of`).
@@ -1498,7 +1537,15 @@ impl Driver {
             AfterAnswer::For(t) => (now + t, false),
             AfterAnswer::Handoff { cap } => (now + cap, true),
             AfterAnswer::Dispose => {
-                if floor_of(cfg, &id, self.min_instances) <= self.shared.borrow().warm.len_of(&id) {
+                let floor = floor_of(cfg, &id, self.min_instances).max(
+                    self.shared
+                        .borrow()
+                        .migration_services
+                        .get(&id.service)
+                        .copied()
+                        .unwrap_or(0),
+                );
+                if floor <= self.shared.borrow().warm.len_of(&id) {
                     keepalive(metrics, "disposed", 1);
                     dispose_later(&self.shared, cfg.dispose_backlog, iso);
                     return false;
