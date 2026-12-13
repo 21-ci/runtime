@@ -100,6 +100,7 @@ impl StateMachine {
                     MigrationCommand::Configure { placement, .. } => {
                         placement.standbys.iter().map(String::as_str).collect()
                     }
+                    MigrationCommand::Failover { to, .. } => vec![to.as_str()],
                     _ => Vec::new(),
                 };
                 for id in targets {

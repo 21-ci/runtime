@@ -46,6 +46,14 @@ pub enum MigrationCommand {
         expected_revision: u64,
         now_ms: i64,
     },
+    /// The primary is down: promote one of its standbys. Revokes the old generation so the former
+    /// primary cannot serve again unless a later placement hands the service back.
+    Failover {
+        service: ServiceId,
+        expected_generation: u64,
+        from: String,
+        to: String,
+    },
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MigrationAuthority {
@@ -225,6 +233,44 @@ impl MigrationAuthority {
                     return Err(invalid("invalid_migration_transition"));
                 }
                 self.revoked.remove(&m.service);
+                Ok(())
+            }
+            Failover {
+                service,
+                expected_generation,
+                from,
+                to,
+            } => {
+                let p = self.placements.get(&service).ok_or_else(|| invalid("placement_changed"))?;
+                if p.gen != expected_generation || p.primary != from || !p.standbys.contains(&to) {
+                    return Err(invalid("placement_changed"));
+                }
+                if p.pinned {
+                    return Err(invalid("service_pinned"));
+                }
+                if self
+                    .migrations
+                    .values()
+                    .any(|m| m.service == service && !m.state.terminal())
+                {
+                    return Err(invalid("migration_in_progress"));
+                }
+                let generation = p.gen.checked_add(1).ok_or_else(|| invalid("generation_exhausted"))?;
+                let mut standbys = p.standbys.clone();
+                standbys.retain(|n| n != &to);
+                standbys.push(from.clone());
+                let pinned = p.pinned;
+                self.revoked.insert(service, p.gen);
+                self.placements.insert(
+                    service,
+                    ServicePlacement {
+                        service,
+                        primary: to,
+                        standbys,
+                        gen: generation,
+                        pinned,
+                    },
+                );
                 Ok(())
             }
             Flip {

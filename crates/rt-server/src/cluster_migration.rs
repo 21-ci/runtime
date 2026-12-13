@@ -413,6 +413,47 @@ impl MigrationRuntime {
             for m in self.node.migration_authority().active_migrations() {
                 self.spawn(m.id, true);
             }
+            self.fail_over_dead_primaries().await;
+        }
+    }
+    /// Promote a standby for every placed service whose primary node is down. The leader's own
+    /// standby copy is preferred: it has the freshest replicated data it can vouch for.
+    async fn fail_over_dead_primaries(&self) {
+        if !self.node.view().has_quorum {
+            return;
+        }
+        let Ok(adapter) = self.adapter() else { return };
+        let me = adapter.node_id.clone();
+        let authority = self.node.migration_authority();
+        let Ok(nodes) = self.node.nodes().await else { return };
+        let state = |id: &str| nodes.iter().find(|n| n.id == id).map(|n| (n.state, n.role));
+        for p in authority.placements() {
+            if p.pinned || state(&p.primary).is_none_or(|(s, _)| s != rt_types::cluster::NodeState::Down) {
+                continue;
+            }
+            let usable = |id: &&String| {
+                state(id).is_some_and(|(s, role)| s == rt_types::cluster::NodeState::Up && role != NodeRole::Witness)
+            };
+            let Some(to) = p
+                .standbys
+                .iter()
+                .find(|id| **id == me && usable(id))
+                .or_else(|| p.standbys.iter().find(usable))
+            else {
+                continue;
+            };
+            let result = self
+                .command(MigrationCommand::Failover {
+                    service: p.service,
+                    expected_generation: p.gen,
+                    from: p.primary.clone(),
+                    to: to.clone(),
+                })
+                .await;
+            match result {
+                Ok(()) => tracing::warn!(service = %p.service, from = %p.primary, to = %to, "primary down; standby promoted"),
+                Err(e) => tracing::debug!(service = %p.service, code = e.code, "failover not applied"),
+            }
         }
     }
     async fn drive(&self, id: &str, recovery: bool) -> Result<(), ClusterApiError> {

@@ -304,7 +304,6 @@ impl ClusterControl for ClusterAdapter {
             if !self.owns_service(service) {
                 return Err(ClusterApiError::new(421, "not_primary", "service placement changed"));
             }
-            Ok(Some(permit))
         })
     }
 

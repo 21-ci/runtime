@@ -249,9 +249,10 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
             match s.cluster.admit_service(service).await {
                 Ok(permit) => permit,
                 Err(error) => {
-                    // No execution started: after a committed flip a held admission may safely
-                    // take its first hop to the new owner, never replay an executed mutation.
-                    if !hopped && !s.cluster.owns_service(service) {
+                    // No execution started: after a committed flip a held admission may safely be
+                    // passed to the new owner, even when a stale peer already hopped it here; the
+                    // new owner stops it if it is not the owner either, so it cannot loop.
+                    if !s.cluster.owns_service(service) {
                         if let Some(id) = s.cluster.node_id().and_then(|id| HeaderValue::from_str(&id).ok()) {
                             parts.headers.insert(HOP_HEADER, id);
                         }
