@@ -20,6 +20,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Workspace feature unification enables both rustls providers, so none can be auto-detected: pick ring.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     rt_obs::init_tracing(&rt_obs::TracingOptions::default())?;
 
     let opts = LoadOptions {
