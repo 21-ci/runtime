@@ -84,8 +84,11 @@ pub struct Assets {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Egress {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub allowed_hosts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub denied_hosts: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub tcp_ports: Option<Vec<u16>>,
 }
 
@@ -852,6 +855,13 @@ cpu_ms = 10
             .get("domains")
             .is_none());
         assert!(m.get("egress").is_none() && m.get("profile").is_none());
+    }
+
+    #[test]
+    fn partial_egress_block_omits_unset_fields() {
+        let src = format!("{BASE}\n[egress]\nallowed_hosts = [\"a.example\"]\ntcp_ports = [465]\n");
+        let m = parse(&src, None, "f").unwrap().apply_manifest(true);
+        assert_eq!(m["egress"], json!({"allowed_hosts": ["a.example"], "tcp_ports": [465]}));
     }
 
     #[test]
