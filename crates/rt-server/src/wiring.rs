@@ -11,6 +11,9 @@
 //! 7. API routers on the four listeners; `harden_process` (seccomp/Landlock, no-dump);
 //! 8. report `ready` (`/readyz`).
 
+#[path = "migration_hooks.rs"]
+mod migration_hooks;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ use rt_api::{
 use rt_build::{DefaultBuilder, DefaultResolver, FetcherConfig, GuardedFetcher, ResolverConfig, UploadLimits};
 use rt_cache::{CacheSettings, PreparedCache, T2Store, TamperSink, WTinyLfu};
 use rt_config::{Config, LoadOptions, NodeSecrets};
-use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, V8CodeCacheProducer};
+use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, DenoMigrationBridge, V8CodeCacheProducer};
 use rt_exec_wasm::{
     build_engine, publish_pool_slots, EpochTicker, IdleSlots, PoolSizing, WasmEngineConfig, WasmExecutor, WasmLoader,
     WasmPrecompiler, EPOCH_TICK,
@@ -1257,7 +1260,7 @@ fn bind_private_unix(path: &Path) -> Result<tokio::net::UnixListener, ServerErro
 }
 
 /// Free bytes available to this process on the filesystem holding `path` (`statvfs`).
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` is a plain C struct of integers, for which all-zero bytes are a valid value.
@@ -1898,6 +1901,8 @@ pub async fn start_with(
     // Warm-capacity targets the autoscaler publishes (D-A3/D-A4); both executors read this same
     // `Arc` (`Scheduler::warm_targets` returns it too).
     let warm_targets = WarmTargets::new();
+    let deno_migrations = DenoMigrationBridge::default();
+    let machine_migrations = deno_migrations.clone();
     let (host_d, metrics_d) = (host.clone(), metrics.clone());
     let dcfg_d = dcfg.clone().with_warm_targets(warm_targets.clone());
     let (host_w, engine_w, warm_w) = (host.clone(), engine.clone(), warm_targets.clone());
@@ -1907,7 +1912,8 @@ pub async fn start_with(
     let mut sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone())
         .warm_targets(warm_targets.clone())
         .executor(
-            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone()).with_metrics(metrics_d.clone()),
+            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone())
+                .with_metrics(metrics_d.clone()).with_migration_bridge(machine_migrations.clone()),
             deno_cache.clone(),
             deno_fp,
         )
@@ -1934,6 +1940,7 @@ pub async fn start_with(
         sb = sb.schedtrace(Duration::from_millis(ms), Arc::new(|line: &str| eprintln!("{line}")));
     }
     let scheduler = sb.build().map_err(startup("scheduler"))?;
+    deno_migrations.expect_machines(scheduler.snapshot().machines.len());
     deno_cache.bind_scheduler(scheduler.clone());
     wasm_cache.bind_scheduler(scheduler.clone());
 
@@ -1973,7 +1980,11 @@ pub async fn start_with(
             // `plan.allowed_triggers` at fire time too (in-memory plan cache, never meta.db).
             .with_plans(plans.clone())
             // Disarmed until `cluster::arm_initial` / the leadership task decide (single mode arms at once).
-            .with_fence(fence.clone()),
+            .with_fence(fence.clone())
+            .with_service_gate({
+                let cluster = cluster.clone();
+                Arc::new(move |service| cluster.dispatches_service(service))
+            }),
     );
     let queue_engine = Arc::new(
         QueueEngine::new(
@@ -2268,6 +2279,30 @@ pub async fn start_with(
     ));
     let barrier = axum::middleware::from_fn_with_state(replication.clone(), crate::cluster::replication_barrier);
     {
+        let migrations = crate::cluster::migration::MigrationRuntime::new(
+            &cluster, local_data.clone(), queue_db.clone(), catalog_meta.clone(), artifacts.clone(),
+        );
+        migration_hooks::install(&migrations, node.clone(), deno_migrations.clone(), t2.clone());
+        let _ = cluster.migrations.set(migrations.clone());
+        let _ = cluster.metrics.set(metrics.clone());
+        let _ = cluster.queue.set(queue_db.clone());
+        let _ = cluster.services.set(service_table.clone());
+        let standby_deno = deno_migrations.clone();
+        let _ = cluster.is_warm.set(Arc::new(move |service| standby_deno.is_warm(service)));
+        let migration_metrics = metrics.clone();
+        let _ = migrations.observer.set(Arc::new(move |observation| {
+            use crate::cluster::migration::MigrationObservation;
+            match observation {
+                MigrationObservation::Phase { phase, seconds } => {
+                    let phase = format!("{phase:?}");
+                    migration_metrics.migration_phase_seconds.with_label_values(&[&phase]).observe(seconds);
+                }
+                MigrationObservation::Pause { seconds } => migration_metrics.migration_pause_seconds.observe(seconds),
+                MigrationObservation::Result { result } => migration_metrics.migration_total.with_label_values(&[result]).inc(),
+                MigrationObservation::Bytes { kind, bytes } => migration_metrics.migration_bytes_copied.with_label_values(&[kind]).inc_by(bytes),
+                MigrationObservation::Catchup => migration_metrics.migration_catchup_rounds.inc(),
+            }
+        }));
         let peer_routes = crate::cluster::peer_routes(
             cluster_node.clone(),
             local_data.clone(),
@@ -2277,7 +2312,7 @@ pub async fn start_with(
             invoke_router(state.clone(), Listener::Public),
             control_router(state.clone()).layer(barrier.clone()),
         );
-        cluster.set_peer_routes(peer_routes);
+        cluster.set_peer_routes(peer_routes.merge(migrations.routes()).merge(cluster.data_plane_routes()));
         crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
         if cluster.is_member() {
             cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;
@@ -2515,6 +2550,10 @@ pub async fn start_with(
                 Box::pin(async move { reload_catalog(&meta, &tenants, &keys, &state, &node).await })
             })
         };
+        if let Some(migrations) = cluster.migrations.get() {
+            let _ = migrations.catalog_hook.set(on_catalog.clone());
+            background.push(tokio::spawn(migrations.clone().run()));
+        }
         background.push(tokio::spawn(crate::cluster::run_replication(
             cluster.clone(),
             local_data.clone(),

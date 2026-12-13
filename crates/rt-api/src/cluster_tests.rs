@@ -68,6 +68,8 @@ struct Fake {
     /// `x-rt-hop` as seen by `forward`, one entry per forwarded request.
     hops: Mutex<Vec<Option<String>>>,
     event_limit: Mutex<Option<u32>>,
+    service_owner: Mutex<Option<bool>>,
+    service_hold: Mutex<Option<Arc<crate::cluster::hold::RequestHold>>>,
 }
 
 fn fake(clustered: bool, leader: bool, quorum: bool) -> Arc<Fake> {
@@ -123,6 +125,21 @@ impl Fake {
 }
 
 impl ClusterControl for Fake {
+    fn owns_service(&self, _service: rt_types::ServiceId) -> bool {
+        self.service_owner.lock().unwrap_or_else(|| self.is_leader())
+    }
+
+    fn admit_service(&self, _service: rt_types::ServiceId) -> Pin<Box<dyn Future<Output = Result<Option<crate::cluster::hold::AdmissionPermit>, ClusterApiError>> + Send + '_>> {
+        let hold = self.service_hold.lock().clone();
+        Box::pin(async move {
+            match hold {
+                Some(hold) => hold.admit(0, std::time::Duration::from_millis(5)).await.map(Some)
+                    .map_err(|_| ClusterApiError::new(503, "service_fenced", "held")),
+                None => Ok(None),
+            }
+        })
+    }
+
     fn view(&self) -> Pin<Box<dyn Future<Output = ClusterView> + Send + '_>> {
         Box::pin(std::future::ready(Fake::view(self)))
     }
@@ -802,6 +819,77 @@ async fn a_request_bouncing_between_two_non_leaders_stops_after_one_hop() {
     assert!(b.hops.lock().is_empty(), "B must not forward a hopped request back");
     assert!(a.hops.lock().is_empty());
     drop(na);
+}
+
+#[tokio::test]
+async fn invoke_resolves_placement_before_the_listener_handler_runs() {
+    let f = fake(true, true, true);
+    *f.service_owner.lock() = Some(false);
+    let n = with_cluster(f.clone()).await;
+    n.state.routes.swap(&rt_types::RouteSnapshot {
+        generation: 1,
+        entries: vec![rt_types::RouteEntry {
+            tenant: TenantId::new(), service: rt_types::ServiceId::new(), slug: "placement-app".into(),
+            runtime: rt_types::RuntimeKind::Deno, version: Default::default(),
+            digest: rt_types::Digest::of(b"placement"), access: rt_types::Access::Public,
+            triggers: Default::default(), ingress: Default::default(), profile: None, hosts: vec![],
+            project: rt_types::ProjectId::new(), environment: rt_types::DEFAULT_ENVIRONMENT.into(),
+            call: Default::default(), isolated: false,
+        }],
+        sdk: Default::default(),
+    });
+    let router = crate::invoke_router(n.state.clone(), Listener::Public);
+    let request = || Request::builder().uri("/s/placement-app").body(Body::empty()).unwrap();
+    let response = router.clone().oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(f.hops.lock().len(), 1, "control leader must route to the placed primary");
+
+    f.leader.store(false, Ordering::SeqCst);
+    *f.service_owner.lock() = Some(true);
+    let hold = crate::cluster::hold::RequestHold::new(0, 8);
+    hold.freeze(0, std::time::Duration::from_millis(50)).await.unwrap();
+    *f.service_hold.lock() = Some(hold);
+    let response = router.oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(f.hops.lock().len(), 1, "placed primary must hold rather than proxy to the leader");
+}
+
+#[tokio::test]
+async fn data_and_queue_requests_follow_placement_even_on_control_leader() {
+    let f = fake(true, true, true);
+    *f.service_owner.lock() = Some(false);
+    let n = with_cluster(f.clone()).await;
+    let service = rt_types::ServiceId::new();
+    for (method, resource) in [
+        (Method::POST, "data/query"),
+        (Method::GET, "data/kv"),
+        (Method::POST, "queue"),
+        (Method::DELETE, "dlq"),
+        (Method::POST, "dlq/redrive"),
+    ] {
+        let (status, _, body) = n.call(method, &format!("/v1/services/{service}/{resource}"), None, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["forwarded"], true);
+    }
+    assert_eq!(f.hops.lock().len(), 5);
+}
+
+#[tokio::test]
+async fn frozen_primary_holds_data_and_queue_requests_without_executing() {
+    let f = fake(true, false, true);
+    *f.service_owner.lock() = Some(true);
+    let hold = crate::cluster::hold::RequestHold::new(0, 8);
+    hold.freeze(0, std::time::Duration::from_millis(50)).await.unwrap();
+    *f.service_hold.lock() = Some(hold.clone());
+    let n = with_cluster(f.clone()).await;
+    let service = rt_types::ServiceId::new();
+    for resource in ["data/query", "queue"] {
+        let (status, _, body) = n.call(Method::POST, &format!("/v1/services/{service}/{resource}"), None, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"]["code"], "service_fenced");
+    }
+    assert!(f.hops.lock().is_empty(), "a frozen primary must not forward back to the control leader");
+    hold.resume(0).unwrap();
 }
 
 // ---- readiness ----------------------------------------------------------------------------------

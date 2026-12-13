@@ -1,6 +1,6 @@
 //! Bounded service admission during migration. A timeout never authorizes an old owner to run.
 use parking_lot::Mutex;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -22,11 +22,14 @@ struct State {
     active: usize,
     waiting: usize,
 }
+type WaitObserver = Arc<dyn Fn(i64) + Send + Sync>;
+
 /// One service's routing barrier. The placement authority, not elapsed time, releases it.
 pub struct RequestHold {
     state: Mutex<State>,
     changed: watch::Sender<u64>,
     max_waiters: usize,
+    wait_observer: OnceLock<WaitObserver>,
 }
 impl RequestHold {
     pub fn new(generation: u64, max_waiters: usize) -> Arc<Self> {
@@ -40,8 +43,18 @@ impl RequestHold {
             }),
             changed,
             max_waiters,
+            wait_observer: OnceLock::new(),
         })
     }
+    pub fn set_wait_observer(&self, observer: WaitObserver) {
+        let _ = self.wait_observer.set(observer);
+    }
+
+    /// Background delivery must use the same admission state as HTTP.
+    pub fn is_running(&self) -> bool {
+        self.state.lock().mode == Mode::Running
+    }
+
     fn wake(&self) {
         self.changed
             .send_modify(|revision| *revision = revision.wrapping_add(1));
@@ -114,6 +127,9 @@ impl RequestHold {
                             return Err(AdmissionError::Full);
                         }
                         state.waiting += 1;
+                        if let Some(observer) = self.wait_observer.get() {
+                            observer(1);
+                        }
                         waiter = Some(Waiter(self.clone()));
                     }
                 }
@@ -136,6 +152,9 @@ struct Waiter(Arc<RequestHold>);
 impl Drop for Waiter {
     fn drop(&mut self) {
         self.0.state.lock().waiting -= 1;
+        if let Some(observer) = self.0.wait_observer.get() {
+            observer(-1);
+        }
     }
 }
 

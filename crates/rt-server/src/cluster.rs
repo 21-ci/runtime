@@ -14,6 +14,9 @@
 //! node, witness-only cluster) the barrier adds nothing. Invoke traffic is not covered: `data.db`
 //! changes replicate on the next pull, so a write acknowledged in that window can be lost on failover.
 
+#[path = "cluster_migration.rs"]
+pub(crate) mod migration;
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -89,6 +92,13 @@ pub struct ClusterAdapter {
     clustered: AtomicBool,
     /// Peer routes, set once the `ApiState` exists.
     extra: OnceLock<Router>,
+    pub(crate) migrations: OnceLock<Arc<migration::MigrationRuntime>>,
+    holds: DashMap<ServiceId, (Arc<rt_api::cluster::hold::RequestHold>, Duration)>,
+    pub(crate) metrics: OnceLock<Arc<rt_obs::Metrics>>,
+    pub(crate) is_warm: OnceLock<Arc<dyn Fn(ServiceId) -> bool + Send + Sync>>,
+    pub(crate) queue: OnceLock<Arc<rt_store::SqliteQueueStore>>,
+    pub(crate) services: OnceLock<Services>,
+    synced: DashMap<ServiceId, (Instant, u64)>,
 }
 
 impl ClusterAdapter {
@@ -100,7 +110,139 @@ impl ClusterAdapter {
             node,
             peer_listen: peer_listen.to_string(),
             extra: OnceLock::new(),
+            migrations: OnceLock::new(),
+            holds: DashMap::new(),
+            metrics: OnceLock::new(),
+            is_warm: OnceLock::new(),
+            queue: OnceLock::new(),
+            services: OnceLock::new(),
+            synced: DashMap::new(),
         }
+    }
+
+    pub(crate) fn dispatches_service(&self, service: ServiceId) -> bool {
+        self.owns_service(service) && self.holds.get(&service).is_none_or(|hold| hold.value().0.is_running())
+    }
+
+    fn service_hold(&self, service: ServiceId, generation: u64) -> (Arc<rt_api::cluster::hold::RequestHold>, Duration) {
+        self.holds.entry(service).or_insert_with(|| {
+            let hold = rt_api::cluster::hold::RequestHold::new(generation, 1024);
+            if let Some(metrics) = self.metrics.get() {
+                let metrics = metrics.clone();
+                hold.set_wait_observer(Arc::new(move |delta| metrics.migration_held_requests.add(delta)));
+            }
+            (hold, Duration::from_secs(2))
+        }).value().clone()
+    }
+
+    pub(crate) async fn migration_freeze(&self, service: ServiceId, generation: u64, drain: Duration, max_hold: Duration) -> Result<(), ClusterApiError> {
+        let (hold, _) = self.service_hold(service, generation);
+        self.holds.insert(service, (hold.clone(), max_hold));
+        if let Some(queue) = self.queue.get() {
+            queue.set_service_active(service, false);
+        }
+        hold.freeze(generation, drain).await.map_err(|_| ClusterApiError::new(503, "drain_timeout", "service did not drain"))
+    }
+
+    pub(crate) async fn migration_activate(&self, service: ServiceId, generation: u64) -> Result<(), ClusterApiError> {
+        let placement = self.node.migration_authority().placement(service);
+        if !placement.is_some_and(|p| p.primary == self.node_id && p.gen == generation) {
+            return Err(ClusterApiError::new(421, "not_primary", "activation requires committed placement"));
+        }
+        self.service_hold(service, generation).0.resume(generation)
+            .map_err(|_| ClusterApiError::new(503, "service_fenced", "cannot activate service"))?;
+        if let Some(queue) = self.queue.get() {
+            queue.set_service_active(service, true);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn migration_release(&self, service: ServiceId, generation: u64) -> Result<(), ClusterApiError> {
+        self.service_hold(service, generation).0.fence(generation)
+            .map_err(|_| ClusterApiError::new(503, "service_fenced", "cannot fence source"))
+    }
+
+    pub(crate) async fn migration_resume(&self, service: ServiceId, generation: u64) -> Result<(), ClusterApiError> {
+        let authority = self.node.migration_authority();
+        if authority.revoked(service, generation) || !self.owns_service(service) {
+            return Err(ClusterApiError::new(421, "not_primary", "abort has not authorized source resumption"));
+        }
+        self.service_hold(service, generation).0.resume(generation)
+            .map_err(|_| ClusterApiError::new(503, "service_fenced", "cannot resume service"))?;
+        if let Some(queue) = self.queue.get() {
+            queue.set_service_active(service, true);
+        }
+        Ok(())
+    }
+
+    fn local_placement_status(&self) -> Value {
+        let authority = self.node.migration_authority();
+        let active = authority.active_migrations();
+        let items: Vec<_> = self.services.get().map(|services| services.load().keys().copied().collect::<Vec<_>>()).unwrap_or_default()
+            .into_iter().filter_map(|service| {
+                let placement = authority.placement(service);
+                let primary = placement.as_ref().map(|p| p.primary.clone()).or_else(|| self.node.leader_id())?;
+                let generation = placement.as_ref().map_or(0, |p| p.gen);
+                let synced = self.synced.get(&service).filter(|at| at.value().1 == generation && at.value().0.elapsed() < Duration::from_secs(5));
+                let migrating = active.iter().any(|migration| migration.service == service);
+                let status = if migrating {
+                    Some("migrating")
+                } else if primary == self.node_id && self.dispatches_service(service) {
+                    Some("main_running")
+                } else if synced.is_some() {
+                    Some(if self.is_warm.get().is_some_and(|warm| warm(service)) { "cached_ready" } else { "data_synced_cold" })
+                } else {
+                    None
+                };
+                Some(json!({"service":service,"node":self.node_id,"gen":generation,"status":status,
+                    "lag_seconds":synced.as_ref().map(|at| at.value().0.elapsed().as_secs_f64()),
+                    "unverified_domains":["queue","blob"],
+                    "readiness_reason":if status.is_none() {Some("replica_not_verified")} else {None}}))
+            }).collect();
+        json!({"items":items})
+    }
+
+    pub(crate) fn data_plane_routes(self: &Arc<Self>) -> Router {
+        let adapter = Arc::downgrade(self);
+        Router::new().route("/peer/v1/placement-status", get(move |req: AxRequest| {
+            let adapter = adapter.clone();
+            async move {
+                if req.extensions().get::<PeerSan>().and_then(|san| san.0.as_ref()).is_none() {
+                    return StatusCode::FORBIDDEN.into_response();
+                }
+                match adapter.upgrade() {
+                    Some(adapter) => axum::Json(adapter.local_placement_status()).into_response(),
+                    None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                }
+            }
+        }))
+    }
+
+    pub(crate) async fn placement_status(&self) -> Result<Value, ClusterApiError> {
+        let authority = self.node.migration_authority();
+        let nodes = self.node.nodes().await.map_err(|e| self.api_err(e))?;
+        let mut reports = self.local_placement_status()["items"].as_array().cloned().unwrap_or_default();
+        if let Some(client) = self.node.peer_client() {
+            for node in nodes.iter().filter(|node| node.id != self.node_id && node.role != NodeRole::Witness) {
+                if let Ok(Ok(bytes)) = tokio::time::timeout(Duration::from_secs(1), client.get_bytes(&node.advertise_addr, "/peer/v1/placement-status")).await {
+                    if let Ok(report) = serde_json::from_slice::<Value>(&bytes) {
+                        if let Some(items) = report["items"].as_array() {
+                            reports.extend(items.iter().filter(|item| item["node"] == node.id).cloned());
+                        }
+                    }
+                }
+            }
+        }
+        let ids = self.services.get().map(|services| services.load().keys().copied().collect::<Vec<_>>()).unwrap_or_default();
+        let items: Vec<_> = ids.into_iter().filter_map(|service| {
+            let placement = authority.placement(service);
+            let primary = placement.as_ref().map(|p| p.primary.clone()).or_else(|| self.node.leader_id())?;
+            let generation = placement.as_ref().map_or(0, |p| p.gen);
+            let statuses: Vec<_> = reports.iter().filter(|report| report["service"] == service.to_string() && report["gen"] == generation).cloned().collect();
+            Some(json!({"service":service,"primary":primary,"gen":generation,
+                "standbys":placement.map(|p| p.standbys).unwrap_or_default(),"nodes":statuses}))
+        }).collect();
+        Ok(json!({"items":items}))
     }
 
     pub fn is_member(&self) -> bool {
@@ -143,6 +285,41 @@ impl ClusterAdapter {
 }
 
 impl ClusterControl for ClusterAdapter {
+    fn owns_service(&self, service: ServiceId) -> bool {
+        if !self.is_member() {
+            return true;
+        }
+        let authority = self.node.migration_authority();
+        match authority.placement(service) {
+            Some(placement) => placement.primary == self.node_id && !authority.revoked(service, placement.gen),
+            None => self.node.is_fenced_leader() && !authority.revoked(service, 0),
+        }
+    }
+
+    fn admit_service(&self, service: ServiceId) -> ClusterFuture<'_, Result<Option<rt_api::cluster::hold::AdmissionPermit>, ClusterApiError>> {
+        Box::pin(async move {
+            let generation = self.node.migration_authority().placement(service).map_or(0, |p| p.gen);
+            let (hold, timeout) = self.service_hold(service, generation);
+            let permit = hold.admit(generation, timeout).await.map_err(|_| ClusterApiError::new(503, "service_fenced", "service admission is held or fenced"))?;
+            if !self.owns_service(service) {
+                return Err(ClusterApiError::new(421, "not_primary", "service placement changed"));
+            }
+            Ok(Some(permit))
+        })
+    }
+
+    fn migration_locked(&self, service: Option<ServiceId>) -> bool {
+        let authority = self.node.migration_authority();
+        authority.active_migrations().iter().any(|m| service.is_none_or(|service| m.service == service))
+    }
+
+    fn migration(&self, service: Option<ServiceId>, action: rt_api::cluster::migration_api::MigrationAction) -> ClusterFuture<'_, Result<Value, ClusterApiError>> {
+        Box::pin(async move {
+            let runtime = self.migrations.get().ok_or_else(|| ClusterApiError::new(409, "cluster_not_enabled", "migration runtime is not available"))?;
+            runtime.control(service, action).await
+        })
+    }
+
     fn view(&self) -> ClusterFuture<'_, ClusterView> {
         Box::pin(std::future::ready(self.node.view()))
     }
@@ -249,7 +426,14 @@ impl ClusterControl for ClusterAdapter {
     fn forward(&self, req: AxRequest) -> ClusterFuture<'_, Result<Response<Body>, ClusterApiError>> {
         Box::pin(async move {
             let no_leader = || ClusterApiError::new(503, "not_leader", "no leader to forward to");
-            let addr = self.node.leader_addr().ok_or_else(no_leader)?;
+            let service = req.extensions().get::<ServiceId>().copied();
+            let primary = service.and_then(|service| self.node.migration_authority().placement(service)).map(|p| p.primary);
+            let addr = if let Some(primary) = primary {
+                self.node.nodes().await.map_err(|e| self.api_err(e))?.into_iter()
+                    .find(|node| node.id == primary).map(|node| node.advertise_addr).ok_or_else(no_leader)?
+            } else {
+                self.node.leader_addr().ok_or_else(no_leader)?
+            };
             let client = self.node.peer_client().ok_or_else(no_leader)?;
             // Bound connection establishment, not the lifetime of an SSE stream or download.
             let io = tokio::time::timeout(FORWARD_TIMEOUT, async {
@@ -774,12 +958,14 @@ async fn h_wal(State(c): State<Arc<PeerCtx>>, AxPath(db): AxPath<String>, req: A
     let Some(peer) = req.extensions().get::<PeerSan>().and_then(|s| s.0.clone()) else {
         return StatusCode::FORBIDDEN.into_response();
     };
-    if !c.node.is_leader() {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-    }
     let Ok(svc) = db.parse::<ServiceId>() else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let authority = c.node.migration_authority();
+    let owns = authority.placement(svc).map_or_else(|| c.node.is_fenced_leader(), |p| p.primary == c.node.view().node_id);
+    if !owns {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     let Ok(raw) = axum::body::to_bytes(req.into_body(), 4096).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
@@ -836,6 +1022,11 @@ fn sync_leadership(
     last: &mut Option<Option<Epoch>>,
 ) {
     let view = adapter.node.view();
+    if let (Some(queue), Some(services)) = (adapter.queue.get(), adapter.services.get()) {
+        for service in services.load().keys() {
+            queue.set_service_active(*service, adapter.dispatches_service(*service));
+        }
+    }
     adapter
         .clustered
         .store(view.mode == ClusterMode::Cluster, Ordering::Relaxed);
@@ -844,7 +1035,7 @@ fn sync_leadership(
         ClusterMode::Single => Some(Epoch(1)),
         ClusterMode::Cluster => {
             fence.observe(view.epoch);
-            adapter.node.is_leader().then(|| adapter.node.epoch())
+            Some(adapter.node.epoch())
         }
     };
     if *last == Some(want) {
@@ -939,6 +1130,7 @@ async fn pull_once(
     meta: &SqliteMetaStore,
     artifacts: &dyn ArtifactStore,
     on_catalog: &CatalogHook,
+    adapter: &ClusterAdapter,
 ) -> bool {
     let mut ok = true;
     let body = json!({ "nonce": st.catalog.map(|c| c.0), "changes": st.catalog.map(|c| c.1) })
@@ -978,13 +1170,32 @@ async fn pull_once(
     }
     ok &= st.missing.is_empty();
     let ids: Vec<ServiceId> = services.load().keys().copied().collect();
+    let authority = adapter.node.migration_authority();
+    let nodes = adapter.node.nodes().await.unwrap_or_default();
+    if let Some(metrics) = adapter.metrics.get() {
+        let lag = nodes.iter().filter_map(|node| node.repl_lag_secs).fold(0.0_f64, f64::max);
+        metrics.standby_lag_seconds.set(lag);
+    }
     for svc in ids {
+        if adapter.migrations.get().is_some_and(|runtime| runtime.manages(svc)) {
+            continue;
+        }
+        if adapter.owns_service(svc) {
+            if st.appliers.remove(&svc).is_some() {
+                data.set_replica(svc, false);
+                let d = data.clone();
+                let _ = tokio::task::spawn_blocking(move || d.release(svc)).await;
+            }
+            continue;
+        }
+        let source = authority.placement(svc).and_then(|p| nodes.iter().find(|n| n.id == p.primary))
+            .map_or(addr, |n| n.advertise_addr.as_str());
         let applied = st.appliers.get(&svc).map_or(Lsn::default(), |a| a.lock().applied_lsn());
         let body = json!({ "epoch": applied.epoch.0, "counter": applied.counter })
             .to_string()
             .into_bytes();
         let path = WAL_PATH.replace("{db}", &svc.to_string());
-        let bytes = match client.post_bytes(addr, &path, body, Duration::from_secs(30)).await {
+        let bytes = match client.post_bytes(source, &path, body, Duration::from_secs(30)).await {
             Ok(b) => b,
             Err(e) => {
                 tracing::debug!(service = %svc, error = %e, "replication pull failed");
@@ -1005,7 +1216,18 @@ async fn pull_once(
             .or_insert_with(|| Arc::new(Mutex::new(ReplicaApplier::new(data.clone(), svc))))
             .clone();
         match tokio::task::spawn_blocking(move || applier.lock().apply(seg)).await {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => {
+                adapter.synced.insert(svc, (Instant::now(), authority.placement(svc).map_or(0, |p| p.gen)));
+                if authority.placement(svc).is_some_and(|p| p.standbys.contains(&adapter.node_id))
+                    && !adapter.is_warm.get().is_some_and(|ready| ready(svc))
+                {
+                    if let Some(hooks) = adapter.migrations.get().and_then(|runtime| runtime.hooks.get()) {
+                        if let Err(error) = (hooks.warm)(svc).await {
+                            tracing::debug!(service = %svc, error = %error, "standby warm floor unavailable");
+                        }
+                    }
+                }
+            }
             // The next pull reports the stale position and the leader answers with a snapshot.
             Ok(Err(ReplicaError::Gap { .. })) => {
                 tracing::debug!(service = %svc, "replication gap, resyncing");
@@ -1040,7 +1262,7 @@ pub async fn run_replication(
     let mut tick = tokio::time::interval(REPLICATION_INTERVAL);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        if !adapter.is_member() || adapter.node.is_leader() {
+        if !adapter.is_member() {
             step_down(&data, &mut st.appliers).await;
             sync = None;
             unless_leadership_changes(&mut leadership, Box::pin(tick.tick())).await;
@@ -1071,6 +1293,7 @@ pub async fn run_replication(
             &meta,
             artifacts.as_ref(),
             &on_catalog,
+            &adapter,
         );
         let Some(ok) = unless_leadership_changes(&mut leadership, Box::pin(pull)).await else {
             continue;
@@ -1737,6 +1960,42 @@ mod tests {
         let cfg = rt_config::ClusterConfig::default();
         let node = ClusterNode::open(dir.path(), &cfg).await.unwrap();
         (ClusterAdapter::new(node, dir.path(), "127.0.0.1:0"), dir)
+    }
+
+    #[tokio::test]
+    async fn freezing_stops_real_queue_and_delayed_leases_until_authorized_resume() {
+        use rt_store::{DelayedStore, NewDelayed, NewMessage, QueueStore, SqliteQueueStore};
+        let (adapter, dir) = single().await;
+        let service = ServiceId::new();
+        let queue = SqliteQueueStore::open(&dir.path().join("queue.db"), 3).unwrap();
+        queue.enqueue(service, NewMessage::new(bytes::Bytes::from_static(b"queued"))).await.unwrap();
+        DelayedStore::put(&*queue, service, NewDelayed {
+            id: "migroute-test-due".into(), run_at_ms: 1, payload: bytes::Bytes::from_static(b"{}"),
+        }).await.unwrap();
+        adapter.queue.set(queue.clone()).ok().unwrap();
+        adapter.migration_freeze(service, 0, Duration::from_millis(50), Duration::from_millis(5)).await.unwrap();
+        assert!(!adapter.dispatches_service(service));
+        assert!(QueueStore::lease(&*queue, service, 1, Duration::from_secs(10)).await.unwrap().is_empty());
+        assert!(DelayedStore::lease(&*queue, 10, Duration::from_secs(10), 1).await.unwrap().is_empty());
+        adapter.migration_resume(service, 0).await.unwrap();
+        assert!(adapter.dispatches_service(service));
+        assert_eq!(QueueStore::lease(&*queue, service, 1, Duration::from_secs(10)).await.unwrap().len(), 1);
+        assert_eq!(DelayedStore::lease(&*queue, 10, Duration::from_secs(10), 1).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn migration_hold_blocks_admission_and_release_fences_old_generation() {
+        let (adapter, _dir) = single().await;
+        let service = ServiceId::new();
+        adapter.migration_freeze(service, 0, Duration::from_millis(100), Duration::from_millis(10)).await.unwrap();
+        let error = adapter.admit_service(service).await.err().expect("frozen admission must time out");
+        assert_eq!(error.status, 503);
+        adapter.migration_resume(service, 0).await.unwrap();
+        let permit = adapter.admit_service(service).await.unwrap();
+        drop(permit);
+        adapter.migration_release(service, 0).await.unwrap();
+        assert!(adapter.admit_service(service).await.is_err());
+        assert!(adapter.migration_resume(service, 0).await.is_err());
     }
 
     #[tokio::test]

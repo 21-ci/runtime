@@ -46,11 +46,12 @@ pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
         .route("/s/{slug}", any(invoke))
         .route("/s/{slug}/{*rest}", any(invoke))
         .fallback(invoke)
-        .layer(Extension(listener))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::cluster::invoke_gate,
         ))
+        // Placement resolution in the gate needs the listener before entering the handler.
+        .layer(Extension(listener))
         .with_state(state);
     with_http_metrics(router, metrics, label)
 }

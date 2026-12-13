@@ -28,6 +28,7 @@ use rt_types::cluster::{
     NodePatch, PromoteRequest, TransferRequest, HOP_HEADER, SERVED_BY_HEADER,
 };
 use rt_types::Listener;
+use rt_triggers::RouteResolver as _;
 use serde::Deserialize;
 use serde_json::json;
 
@@ -180,7 +181,19 @@ pub(crate) async fn control_gate(State(s): State<ApiState>, req: Request<Body>, 
 /// once, for any principal (the leader authenticates it), and answers `503 not_leader` when it
 /// cannot. Node-local (`/v1/node/*`) and `/v1/cluster*` routes are not gated here: the latter carry
 /// their own [`control_gate`] where the leader must apply them.
-pub(crate) async fn catalog_gate(State(s): State<ApiState>, req: Request<Body>, next: Next) -> Response {
+fn data_service(path: &str) -> Option<rt_types::ServiceId> {
+    let rest = path.strip_prefix("/v1/services/")?;
+    let (service, resource) = rest.split_once('/')?;
+    let resource = resource.split('/').next()?;
+    matches!(resource, "data" | "queue" | "dlq" | "invocations" | "objects" | "sockets")
+        .then(|| service.parse().ok()).flatten()
+}
+
+pub(crate) async fn catalog_gate(State(s): State<ApiState>, mut req: Request<Body>, next: Next) -> Response {
+    if let Some(service) = data_service(req.uri().path()) {
+        req.extensions_mut().insert(service);
+        return gate(&s, req, next, false).await;
+    }
     let path = req.uri().path();
     let mutating = matches!(
         *req.method(),
@@ -217,7 +230,42 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
         parts.headers.remove(HOP_HEADER);
     }
     let hopped = parts.headers.contains_key(HOP_HEADER);
-    if s.cluster.is_fenced_leader() {
+    let service = if control {
+        None
+    } else if let Some(service) = parts.extensions.get::<rt_types::ServiceId>() {
+        Some(*service)
+    } else {
+        let host = parts.headers.get(axum::http::header::HOST).and_then(|v| v.to_str().ok())
+            .or_else(|| parts.uri.authority().map(|a| a.as_str())).unwrap_or_default();
+        parts.extensions.get::<Listener>().and_then(|listener| {
+            s.routes.resolve(*listener, host, parts.uri.path()).map(|route| route.entry.service)
+        })
+    };
+    if let Some(service) = service {
+        parts.extensions.insert(service);
+    }
+    if service.map_or_else(|| s.cluster.is_fenced_leader(), |service| s.cluster.owns_service(service)) {
+        let _admission = if let Some(service) = service {
+            match s.cluster.admit_service(service).await {
+                Ok(permit) => permit,
+                Err(error) => {
+                    // No execution started: after a committed flip a held admission may safely
+                    // take its first hop to the new owner, never replay an executed mutation.
+                    if !hopped && !s.cluster.owns_service(service) {
+                        if let Some(id) = s.cluster.node_id().and_then(|id| HeaderValue::from_str(&id).ok()) {
+                            parts.headers.insert(HOP_HEADER, id);
+                        }
+                        return match s.cluster.forward(Request::from_parts(parts, body)).await {
+                            Ok(response) => response,
+                            Err(error) => cluster_error(s, error),
+                        };
+                    }
+                    return cluster_error(s, error);
+                }
+            }
+        } else {
+            None
+        };
         let mut resp = next.run(Request::from_parts(parts, body)).await;
         if let Some(id) = s.cluster.node_id() {
             if let Ok(v) = HeaderValue::from_str(&id) {

@@ -195,6 +195,13 @@ impl Default for MetricsOptions {
 /// All node metrics. Cheap to clone via `Arc`.
 pub struct Metrics {
     pub registry: Registry,
+    pub migration_pause_seconds: Histogram,
+    pub migration_phase_seconds: HistogramVec,
+    pub migration_total: IntCounterVec,
+    pub migration_bytes_copied: IntCounterVec,
+    pub migration_catchup_rounds: IntCounter,
+    pub migration_held_requests: IntGauge,
+    pub standby_lag_seconds: Gauge,
     // Tasks
     pub tasks_total: IntCounterVec,             // kind, trigger, outcome
     pub task_phase_seconds: HistogramVec,       // kind, phase=queue|wait_runtime|init|exec
@@ -611,7 +618,28 @@ impl Metrics {
             }
         }
 
+        let migration_pause_seconds = hist(&r, "rt_migration_pause_seconds", "Source freeze to target admission")?;
+        let migration_phase_seconds = hist_vec(&r, "rt_migration_phase_seconds", "Migration phase duration", &["phase"])?;
+        let migration_total = counter_vec(&r, "rt_migration_total", "Migration outcomes", &["result"])?;
+        let migration_bytes_copied = counter_vec(&r, "rt_migration_bytes_copied", "Migration copied bytes", &["kind"])?;
+        let migration_catchup_rounds = int_counter(&r, "rt_migration_catchup_rounds", "Migration catchup rounds")?;
+        let migration_held_requests = int_gauge(&r, "rt_migration_held_requests", "Requests waiting for service admission")?;
+        let standby_lag_seconds = Gauge::new("rt_standby_lag_seconds", "Largest observed standby replication lag")?;
+        r.register(Box::new(standby_lag_seconds.clone()))?;
+        for kind in ["data", "blob", "queue", "stream"] {
+            migration_bytes_copied.with_label_values(&[kind]).inc_by(0);
+        }
+        for result in ["committed", "aborted", "failed"] {
+            migration_total.with_label_values(&[result]).inc_by(0);
+        }
         Ok(Arc::new(Metrics {
+            migration_pause_seconds,
+            migration_phase_seconds,
+            migration_total,
+            migration_bytes_copied,
+            migration_catchup_rounds,
+            migration_held_requests,
+            standby_lag_seconds,
             registry: r,
             tasks_total,
             task_phase_seconds,

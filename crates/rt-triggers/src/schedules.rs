@@ -26,7 +26,7 @@ use parking_lot::Mutex;
 use rt_sched::{BoxFuture, Clock, Scheduler};
 use rt_sec::PlanSource;
 use rt_types::cluster::Epoch;
-use rt_types::{Schedule, ScheduleId, ScheduleKind, TenantId, TriggerKind, UnixMs};
+use rt_types::{Schedule, ScheduleId, ScheduleKind, ServiceId, TenantId, TriggerKind, UnixMs};
 use thiserror::Error;
 use tokio::sync::Notify;
 
@@ -187,6 +187,7 @@ pub struct ScheduleEngine {
     plans: Option<Arc<dyn PlanSource>>,
     fence: Option<Arc<rt_store::EpochFence>>,
     ledger: Option<Arc<dyn FireLedger>>,
+    service_gate: Option<Arc<dyn Fn(ServiceId) -> bool + Send + Sync>>,
     /// Armed leader epoch (`0` = disarmed; real epochs start at 1). A standalone engine (no fence
     /// or ledger) starts permanently armed (`u64::MAX`); cluster wiring starts it disarmed.
     armed: AtomicU64,
@@ -304,9 +305,16 @@ impl ScheduleEngine {
             plans: None,
             fence: None,
             ledger: None,
+            service_gate: None,
             armed: AtomicU64::new(u64::MAX),
             deduped: AtomicU64::new(0),
         }
+    }
+
+    /// Check service placement immediately before claiming a schedule slot.
+    pub fn with_service_gate(mut self, gate: Arc<dyn Fn(ServiceId) -> bool + Send + Sync>) -> Self {
+        self.service_gate = Some(gate);
+        self
     }
 
     /// Fence fires with the node's epoch fence: a stale armed epoch never fires.
@@ -518,7 +526,7 @@ impl ScheduleEngine {
         let may_fire = self.may_fire();
         for (schedule, sched_ms, running) in due {
             let id = schedule.id;
-            if !may_fire {
+            if !may_fire || self.service_gate.as_ref().is_some_and(|gate| !gate(schedule.service_id)) {
                 // Not the leader (or fenced): the tick passes without a fire or a claim.
             } else if running {
                 // The previous run is still going: this tick is skipped (no overlap).

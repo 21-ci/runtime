@@ -83,6 +83,32 @@ fn spawn_engine(engine: &Arc<ScheduleEngine>) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move { e.run().await })
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn service_placement_gate_skips_non_owner_and_resumes_on_primary() {
+    tokio::task::LocalSet::new().run_until(async {
+        let mut sim = new_sim();
+        let factory = RecordingScheduleFactory::new(sim.clock().clone(), 1);
+        let owner = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let gate = owner.clone();
+        let engine = Arc::new(
+            ScheduleEngine::new(dyn_clock(&sim), sim.scheduler().clone(), factory.clone())
+                .with_service_gate(Arc::new(move |service| service == ids::service(1) && gate.load(std::sync::atomic::Ordering::SeqCst))),
+        );
+        engine.upsert(interval_schedule(1)).unwrap();
+        let run = spawn_engine(&engine);
+        drive(&mut sim, Duration::from_secs(3), Duration::from_millis(50)).await;
+        assert_eq!(factory.count(), 0);
+        owner.store(true, std::sync::atomic::Ordering::SeqCst);
+        drive(&mut sim, Duration::from_secs(3), Duration::from_millis(50)).await;
+        assert!(factory.count() >= 2);
+        owner.store(false, std::sync::atomic::Ordering::SeqCst);
+        let count = factory.count();
+        drive(&mut sim, Duration::from_secs(3), Duration::from_millis(50)).await;
+        assert_eq!(factory.count(), count);
+        run.abort();
+    }).await;
+}
+
 #[test]
 fn fire_id_is_schedule_id_at_scheduled_seconds_and_uses_the_fire_header() {
     let id = ScheduleId::new();
