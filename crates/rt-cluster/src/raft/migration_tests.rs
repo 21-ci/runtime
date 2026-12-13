@@ -305,3 +305,85 @@ fn competing_migration_and_stale_revision_leave_state_unchanged() {
     transition(&mut a, MigrationState::Aborted).unwrap();
     assert!(transition(&mut a, MigrationState::Preparing).is_err());
 }
+
+fn configured(service: ServiceId, pinned: bool) -> MigrationAuthority {
+    let mut a = MigrationAuthority::default();
+    a.apply(
+        MigrationCommand::Configure {
+            placement: ServicePlacement {
+                service,
+                primary: "a".into(),
+                standbys: vec!["b".into(), "c".into()],
+                gen: 0,
+                pinned,
+            },
+            expected_generation: 0,
+        },
+        Some("a"),
+    )
+    .unwrap();
+    a
+}
+fn failover(service: ServiceId, generation: u64, from: &str, to: &str) -> MigrationCommand {
+    MigrationCommand::Failover {
+        service,
+        expected_generation: generation,
+        from: from.into(),
+        to: to.into(),
+    }
+}
+
+#[test]
+fn failover_promotes_standby_bumps_generation_and_fences_old_generation() {
+    let service = ServiceId::new();
+    let mut a = configured(service, false);
+    a.apply(failover(service, 0, "a", "b"), Some("a")).unwrap();
+    let p = a.placement(service).unwrap();
+    assert_eq!((p.primary.as_str(), p.gen), ("b", 1));
+    assert!(p.standbys.contains(&"a".to_owned()) && p.standbys.contains(&"c".to_owned()));
+    assert!(!p.standbys.contains(&"b".to_owned()));
+    assert!(a.revoked(service, 0));
+    // A replay against the old generation is rejected and changes nothing.
+    let before = a.clone();
+    assert!(a.apply(failover(service, 0, "a", "c"), Some("a")).is_err());
+    assert_eq!(a, before);
+}
+
+#[test]
+fn failover_rejects_invalid_targets() {
+    let service = ServiceId::new();
+    let mut a = configured(service, false);
+    let before = a.clone();
+    for (from, to) in [("a", "z"), ("a", "a"), ("b", "c")] {
+        assert!(matches!(
+            a.apply(failover(service, 0, from, to), Some("a")),
+            Err(ClusterError::Invalid(code)) if code == "placement_changed"
+        ));
+    }
+    assert!(a.apply(failover(ServiceId::new(), 0, "a", "b"), Some("a")).is_err());
+    assert_eq!(a, before);
+    let mut pinned = configured(service, true);
+    assert!(matches!(
+        pinned.apply(failover(service, 0, "a", "b"), Some("a")),
+        Err(ClusterError::Invalid(code)) if code == "service_pinned"
+    ));
+}
+
+#[test]
+fn failover_is_rejected_during_an_inflight_migration() {
+    let service = ServiceId::new();
+    let mut a = configured(service, false);
+    a.apply(
+        MigrationCommand::Start {
+            migration: pending(service),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    let before = a.clone();
+    assert!(matches!(
+        a.apply(failover(service, 0, "a", "b"), Some("a")),
+        Err(ClusterError::Invalid(code)) if code == "migration_in_progress"
+    ));
+    assert_eq!(a, before);
+}
