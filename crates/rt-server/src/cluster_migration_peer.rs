@@ -539,7 +539,13 @@ async fn handler(
     AxPath((mid, action)): AxPath<(String, String)>,
     req: AxRequest,
 ) -> axum::response::Response {
-    let Some(peer) = req.extensions().get::<PeerSan>().and_then(|s| s.0.clone()) else {
+    let Some(peer) = req
+        .extensions()
+        .get::<PeerSan>()
+        .and_then(|san| san.0.as_deref())
+        .and_then(|san| san.strip_prefix("node-")?.strip_suffix(".rt-cluster"))
+        .map(str::to_owned)
+    else {
         return StatusCode::FORBIDDEN.into_response();
     };
     let Ok(bytes) = axum::body::to_bytes(req.into_body(), 2 * CHUNK).await else {
