@@ -555,6 +555,19 @@ impl ClusterApiError {
 /// The node's cluster facade as the control API sees it; `rt-server` implements it over
 /// `rt_cluster::ClusterNode`. Mutations on a follower answer `not_leader`.
 pub trait ClusterControl: Send + Sync {
+    /// Pin service revisions and backend configuration while a migration owns their snapshot.
+    fn migration_locked(&self, _service: Option<rt_types::ServiceId>) -> bool {
+        false
+    }
+
+    /// Migration management remains on the control leader; single nodes refuse it.
+    fn migration(
+        &self,
+        _service: Option<rt_types::ServiceId>,
+        _action: crate::cluster::migration_api::MigrationAction,
+    ) -> ClusterFuture<'_, Result<serde_json::Value, ClusterApiError>> {
+        Box::pin(std::future::ready(Err(ClusterApiError::not_enabled())))
+    }
     fn view(&self) -> ClusterFuture<'_, rt_types::cluster::ClusterView>;
     /// True when this node owns the services (always true outside a cluster).
     fn is_leader(&self) -> bool;

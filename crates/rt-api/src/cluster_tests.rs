@@ -319,6 +319,29 @@ async fn non_operator_is_refused_on_every_cluster_route() {
             Some(json!({"node_id": "n-2", "confirm": "PROMOTE n-2"})),
         ),
         (Method::GET, "/v1/cluster/events?limit=5", None),
+        (Method::GET, "/v1/cluster/placements", None),
+        (Method::GET, "/v1/services/svc_test/cluster/migrations", None),
+        (
+            Method::POST,
+            "/v1/services/svc_test/cluster/migrations",
+            Some(json!({"to":"n-2"})),
+        ),
+        (Method::GET, "/v1/services/svc_test/cluster/migrations/mig-test", None),
+        (
+            Method::POST,
+            "/v1/services/svc_test/cluster/migrations/mig-test/abort",
+            None,
+        ),
+        (
+            Method::POST,
+            "/v1/services/svc_test/cluster/migrations/mig-test/rollback",
+            None,
+        ),
+        (
+            Method::PUT,
+            "/v1/services/svc_test/placement",
+            Some(json!({"pinned":true})),
+        ),
     ];
     for (m, uri, body) in routes {
         let (s, _, b) = n.call(m.clone(), uri, None, body).await;
@@ -683,7 +706,12 @@ async fn follower_forwards_catalog_writes_and_never_applies_them_locally() {
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["forwarded"], true, "the leader's answer is returned to the caller");
     let (s, _, _) = n
-        .call(Method::POST, "/v1/services/web/versions?activate=1", Some(t), Some(json!({})))
+        .call(
+            Method::POST,
+            "/v1/services/web/versions?activate=1",
+            Some(t),
+            Some(json!({})),
+        )
         .await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(*f.hops.lock(), vec![Some(NODE.to_string()); 2]);

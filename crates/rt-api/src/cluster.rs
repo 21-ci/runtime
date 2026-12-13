@@ -8,6 +8,8 @@
 
 #[path = "cluster_hold.rs"]
 pub mod hold;
+#[path = "cluster_migration.rs"]
+pub mod migration_api;
 
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
@@ -160,6 +162,7 @@ pub fn routes(state: &ApiState) -> Router<ApiState> {
         .route("/v1/cluster/events", get(events_list))
         .route("/v1/cluster/heartbeat", get(heartbeat))
         .merge(leader_only)
+        .merge(migration_api::routes(state))
 }
 
 // ---- forwarding ---------------------------------------------------------------------------------
@@ -183,6 +186,16 @@ pub(crate) async fn catalog_gate(State(s): State<ApiState>, req: Request<Body>, 
         *req.method(),
         Method::POST | Method::PUT | Method::PATCH | Method::DELETE
     );
+    if mutating {
+        let service = path.strip_prefix("/v1/services/").and_then(|rest| rest.split('/').next()).and_then(|id| id.parse().ok());
+        let migration_route = path.contains("/migrations");
+        if !migration_route && service.is_some() && s.cluster.migration_locked(service) {
+            return cluster_error(&s, ClusterApiError::new(409, "migration_in_progress", "service revisions are pinned during migration"));
+        }
+        if path == "/v1/cluster/settings" && s.cluster.migration_locked(None) {
+            return cluster_error(&s, ClusterApiError::new(409, "migration_in_progress", "cluster settings are pinned during migration"));
+        }
+    }
     if !mutating || path.starts_with("/v1/node/") || path == "/v1/cluster" || path.starts_with("/v1/cluster/") {
         return next.run(req).await;
     }
