@@ -3,6 +3,9 @@ use super::*;
 use base64::Engine as _;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 const CHUNK: usize = 1024 * 1024;
+#[cfg(test)]
+#[path = "cluster_migration_tests.rs"]
+mod tests;
 impl MigrationRuntime {
     pub fn routes(self: &Arc<Self>) -> Router {
         Router::new()

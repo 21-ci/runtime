@@ -224,7 +224,16 @@ node_test! {
 
         // `after` resumes past an id
         let after = op(&node, &format!("/v1/node/events?after={}&limit=1000", ids[0])).await;
-        assert_eq!(after.items().len(), items.len() - 1);
+        // Audit writes may arrive between reads. Check the exact previously observed prefix,
+        // rather than treating a later event as a pagination failure.
+        let resumed = after.items();
+        let last = *ids.last().unwrap();
+        let observed: Vec<_> = resumed.iter()
+            .filter_map(|event| event["id"].as_str())
+            .filter(|id| *id <= last)
+            .collect();
+        assert_eq!(observed, ids[1..]);
+        assert!(resumed.iter().all(|event| event["id"].as_str().unwrap() > ids[0]));
         // paging
         let page = op(&node, "/v1/node/events?limit=1").await;
         assert_eq!(page.items().len(), 1);
