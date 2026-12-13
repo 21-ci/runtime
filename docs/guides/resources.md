@@ -43,9 +43,9 @@ When use reaches `memory.high` (0.70 / 0.80 / 0.90 of `B` by profile) the node s
 the high watermark under normal load is undersized for its workload.
 
 !!! warning "The WASM concurrency ceiling is set by `B` and your largest plan memory limit"
-    The WASM pooling allocator is sized at startup. Slots = `(B / 4) / max(128 MB, largest limits_max.memory_mb of any plan)`,
+    The WASM pooling allocator is sized at startup. Slots = `(B / 4) / 8 MiB` (per-slot footprint; plan memory maxima only reserve address space, growth is charged to task memory reservations),
     at most 10,000. Every running **or idle** WASM instance holds a slot, and the metric `rt_wasm_pool_slots` shows the
-    count. A 2 GiB container has `B` = 1,740 MB, so with a 128 MB plan maximum there are 3 slots: only three WASM
+    count. A 2 GiB container has `B` = 1,740 MB, so there are 54 slots: at most 54 WASM
     instances can exist at once. To run more concurrent WASM instances, raise the memory limit or keep plan memory
     maxima tight. This is the single most surprising sizing rule, so check it before you size a WASM-heavy node.
 

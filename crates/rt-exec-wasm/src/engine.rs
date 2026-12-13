@@ -21,6 +21,12 @@ use wasmtime::{Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllo
 /// Upper bound on pool slots regardless of budget.
 pub const MAX_POOL_SLOTS: u64 = 10_000;
 
+/// Resident memory one pool slot is budgeted for: a small instance's state plus what stays
+/// resident after release. A slot only reserves *address space* for the plan-maximum memory;
+/// what a running instance actually grows is charged to its task's memory reservation
+/// (`GovernorLimiter`), so memory admission, not the slot count, protects the node.
+pub const SLOT_FOOTPRINT_BYTES: u64 = 8 * 1024 * 1024;
+
 /// Core instances / tables one pool slot may hold: a component is several core instances (the
 /// guest module plus `wit-component` shim and fixup modules) and each module brings its own
 /// table, but only the guest owns a linear memory, so memories alone bound the concurrency.
@@ -34,7 +40,8 @@ pub const EPOCH_TICK: Duration = Duration::from_millis(1);
 /// Pooling allocator dimensions derived from the budget.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PoolSizing {
-    /// `total_memories = wasm_budget / max_memory_size`, clamped to `1..=MAX_POOL_SLOTS`.
+    /// `wasm_budget / per-slot footprint`, clamped to `1..=MAX_POOL_SLOTS`; the footprint is
+    /// [`SLOT_FOOTPRINT_BYTES`] (or `keep_resident` if larger), at most the plan maximum.
     pub slots: u32,
     /// Plan-maximum linear memory per instance, bytes.
     pub max_memory_bytes: usize,
@@ -51,7 +58,10 @@ const DEFAULT_WARM_SLOTS: u32 = 100;
 
 impl PoolSizing {
     pub fn from_budget(wasm_budget_bytes: u64, max_memory_bytes: u64, keep_resident: u64) -> Self {
-        let per = max_memory_bytes.max(1);
+        let per = SLOT_FOOTPRINT_BYTES
+            .max(keep_resident)
+            .min(max_memory_bytes)
+            .max(1);
         let slots = (wasm_budget_bytes / per).clamp(1, MAX_POOL_SLOTS) as u32;
         Self {
             slots,

@@ -166,9 +166,10 @@ async fn concurrent_invocations_queue_instead_of_exhausting_the_pool() {
 
 #[test]
 fn ac_wsm_19_the_node_budget_is_half_the_pool() {
-    let sizing = rt_exec_wasm::PoolSizing::from_budget(32 * 128 * 1024 * 1024, 128 * 1024 * 1024, 0);
+    let slot = rt_exec_wasm::SLOT_FOOTPRINT_BYTES;
+    let sizing = rt_exec_wasm::PoolSizing::from_budget(32 * slot, 128 * 1024 * 1024, 0);
     assert_eq!(IdleSlots::for_pool(&sizing).cap(), 16);
-    let tiny = rt_exec_wasm::PoolSizing::from_budget(3 * 128 * 1024 * 1024, 128 * 1024 * 1024, 0);
+    let tiny = rt_exec_wasm::PoolSizing::from_budget(3 * slot, 128 * 1024 * 1024, 0);
     assert_eq!(
         IdleSlots::for_pool(&tiny).cap(),
         1,

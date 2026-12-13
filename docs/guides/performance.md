@@ -234,9 +234,9 @@ memory limit). Two watermarks, as fractions of the budget, drive a pressure ladd
 earlier and keep headroom for latency; higher ones (`max_density`) use more of the budget before shedding.
 
 !!! note "WASM pool size"
-    The WASM pooling allocator is sized at startup: slots = (memory budget ÷ 4) ÷ the largest
-    `limits_max.memory_mb` of any plan (at least 128 MB), at most 10,000. Every running or idle WASM instance holds a
-    slot, and `rt_wasm_pool_slots` shows the count. On a 2 GiB container that is (1,740 MB ÷ 4) ÷ 128 MB = 3 slots.
+    The WASM pooling allocator is sized at startup: slots = (memory budget ÷ 4) ÷ 8 MiB (the per-slot
+    footprint; a running instance's growth is charged to its task memory reservation), at most 10,000. Every running or idle WASM instance holds a
+    slot, and `rt_wasm_pool_slots` shows the count. On a 2 GiB container that is (1,740 MB ÷ 4) ÷ 8 MiB = 54 slots.
     If WASM services keep many requests in flight on a small node, give it more memory or keep plan memory maxima
     tight.
 

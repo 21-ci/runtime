@@ -3,6 +3,7 @@
 
 use rt_exec_wasm::{
     build_engine, engine_fingerprint, publish_pool_slots, PoolSizing, WasmEngineConfig, MAX_POOL_SLOTS,
+    SLOT_FOOTPRINT_BYTES,
 };
 use rt_obs::{Metrics, MetricsOptions};
 
@@ -23,9 +24,9 @@ fn ac_wsm_09_container_2g_pool_slots_derive_from_the_budget() {
     assert_eq!(budget / MIB, 1740);
 
     let sizing = PoolSizing::from_budget(budget, 128 * MIB, 0);
-    // total_memories = wasm_budget / max_memory_size
-    assert_eq!(u64::from(sizing.slots), budget / (128 * MIB));
-    assert_eq!(sizing.slots, 13);
+    // slots = wasm budget / per-slot footprint; the plan maximum only sizes each slot's reservation
+    assert_eq!(u64::from(sizing.slots), budget / SLOT_FOOTPRINT_BYTES);
+    assert_eq!(sizing.slots, 217);
     assert_eq!(sizing.max_memory_bytes as u64, 128 * MIB);
     assert_ne!(sizing.slots, 8192, "the pool must never use a fixed 8192 slots");
 }
@@ -33,14 +34,32 @@ fn ac_wsm_09_container_2g_pool_slots_derive_from_the_budget() {
 #[test]
 fn ac_wsm_09_slots_scale_with_budget_and_plan_maximum() {
     let slots = |budget: u64, max_mem: u64| PoolSizing::from_budget(budget, max_mem, 0).slots;
-    assert_eq!(slots(GIB, 128 * MIB), 8);
-    assert_eq!(slots(4 * GIB, 128 * MIB), 32);
-    assert_eq!(slots(4 * GIB, 64 * MIB), 64, "a smaller plan maximum fits more slots");
-    assert_eq!(slots(4 * GIB, 256 * MIB), 16);
+    assert_eq!(slots(GIB, 128 * MIB), 128);
+    assert_eq!(slots(4 * GIB, 128 * MIB), 512);
+    assert_eq!(slots(4 * GIB, 256 * MIB), 512, "the plan maximum does not shrink the pool");
+    assert_eq!(slots(4 * GIB, 4 * MIB), 1024, "a plan maximum below the footprint is the footprint");
+    assert_eq!(
+        PoolSizing::from_budget(4 * GIB, 128 * MIB, 16 * MIB).slots,
+        256,
+        "memory kept resident per released slot is budgeted"
+    );
     // never zero, never above the cap
     assert_eq!(slots(MIB, 128 * MIB), 1);
     assert_eq!(slots(0, 128 * MIB), 1);
     assert_eq!(u64::from(slots(1 << 50, MIB)), MAX_POOL_SLOTS);
+}
+
+/// A 1 GB box (OCI E2.1.Micro): with slots sized by the 128 MB plan maximum the budget gave one
+/// slot and every service past the first few queued until `queue_timeout`. Sized by footprint it
+/// holds tens of small instances, and an engine with that pool starts.
+#[test]
+fn ac_wsm_09_a_1gb_box_gets_tens_of_slots() {
+    let budget = rt_mem::budget_from_limit(GIB);
+    let sizing = PoolSizing::from_budget(budget / 4, 128 * MIB, 0);
+    assert_eq!(u64::from(sizing.slots), budget / 4 / SLOT_FOOTPRINT_BYTES);
+    assert!(sizing.slots >= 20, "{} slots on a 1 GB box", sizing.slots);
+    assert!(rt_exec_wasm::IdleSlots::for_pool(&sizing).cap() >= 10);
+    build_engine(&cfg(sizing)).expect("engine with a small-budget pool");
 }
 
 #[test]
@@ -96,7 +115,7 @@ fn ac_wsm_17_async_stacks_follow_the_slot_count_not_the_wasmtime_default() {
     // Every running task holds one pool slot and at most one async stack, so the stack pool is
     // sized like the slot pool: not wasmtime's fixed 1000 (too many for a small box, too few
     // for a big one).
-    let small = PoolSizing::from_budget(GIB, 128 * MIB, 0);
+    let small = PoolSizing::from_budget(64 * MIB, 128 * MIB, 0);
     assert_eq!((small.slots, small.total_stacks()), (8, 8));
     let big = PoolSizing::from_budget(1 << 50, MIB, 0);
     assert_eq!(u64::from(big.total_stacks()), MAX_POOL_SLOTS);
