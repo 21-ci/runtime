@@ -4505,6 +4505,11 @@ pub fn control_router(state: ApiState) -> Router {
         .merge(crate::assets::routes())
         .merge(crate::apply::routes())
         .route("/v1/openapi.json", get(openapi_json))
+        // A follower forwards catalog writes to the leader instead of applying them locally.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::cluster::catalog_gate,
+        ))
         .fallback(not_found_fallback)
         // JSON bodies are capped by `ApiJson`, uploads by `read_upload`; anything else stays small.
         .layer(DefaultBodyLimit::max(crate::extract::MAX_JSON_BODY));

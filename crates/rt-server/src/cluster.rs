@@ -334,17 +334,33 @@ fn pack_forward(req: &mut AxRequest, _addr: &str) -> Result<(), ClusterApiError>
     Ok(())
 }
 
-fn unpack_forward(mut req: AxRequest) -> Option<AxRequest> {
+/// The request for the inner router. Its extensions start empty except for the connection facts
+/// (peer address, peer certificate, pending upgrade): the `/forward/{*path}` match left axum's
+/// path parameters on the request, and the inner router would append its own to them, so every
+/// `Path` extractor behind a forward failed (`Wrong number of path arguments`).
+fn unpack_forward(req: AxRequest) -> Option<AxRequest> {
     let path = req.uri().path_and_query()?.as_str().strip_prefix(FORWARD_PATH)?;
     if !path.starts_with('/') {
         return None;
     }
-    let uri = path.parse().ok()?;
-    *req.uri_mut() = uri;
-    let upgrade = websocket(req.headers());
-    strip_hop_headers(req.headers_mut(), upgrade);
-    req.extensions_mut().insert(PeerChannel);
-    Some(req)
+    let uri: Uri = path.parse().ok()?;
+    let (mut parts, body) = req.into_parts();
+    let mut ext = axum::http::Extensions::new();
+    if let Some(v) = parts.extensions.remove::<axum::extract::ConnectInfo<SocketAddr>>() {
+        ext.insert(v);
+    }
+    if let Some(v) = parts.extensions.remove::<PeerSan>() {
+        ext.insert(v);
+    }
+    if let Some(v) = parts.extensions.remove::<hyper::upgrade::OnUpgrade>() {
+        ext.insert(v);
+    }
+    ext.insert(PeerChannel);
+    parts.extensions = ext;
+    parts.uri = uri;
+    let upgrade = websocket(&parts.headers);
+    strip_hop_headers(&mut parts.headers, upgrade);
+    Some(AxRequest::from_parts(parts, body))
 }
 
 async fn forward_connection<I>(io: I, addr: &str, mut req: AxRequest) -> Result<Response<Body>, ClusterApiError>
@@ -1563,10 +1579,14 @@ mod tests {
     async fn test_forwarder(leader: Router) -> (SocketAddr, tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>) {
         let peer = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let peer_addr = peer.local_addr().unwrap();
-        let peer_app = Router::new().fallback(move |req: AxRequest| {
-            let leader = leader.clone();
-            async move { leader.oneshot(unpack_forward(req).unwrap()).await.unwrap() }
-        });
+        // The same wildcard route as `peer_routes`, so the leader sees what `h_forward` hands it.
+        let peer_app = Router::new().route(
+            &format!("{FORWARD_PATH}/{{*path}}"),
+            any(move |req: AxRequest| {
+                let leader = leader.clone();
+                async move { leader.oneshot(unpack_forward(req).unwrap()).await.unwrap() }
+            }),
+        );
         let peer_task = tokio::spawn(async move {
             axum::serve(peer, peer_app).await.unwrap();
         });
@@ -1580,6 +1600,27 @@ mod tests {
             axum::serve(follower, app).await.unwrap();
         });
         (addr, peer_task, follower_task)
+    }
+
+    /// Regression (OCI bench): a version upload forwarded by a follower hit the leader with the
+    /// forward route's `{*path}` parameter still attached and failed with a 500 in `Path`.
+    #[tokio::test]
+    async fn forwarded_request_extracts_only_the_leader_routes_path_params() {
+        let leader = Router::new().route(
+            "/v1/services/{id}/versions",
+            post(|AxPath(id): AxPath<String>| async move { id }),
+        );
+        let (addr, peer, follower) = test_forwarder(leader).await;
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/v1/services/svc_1/versions?activate=1"))
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.text().await.unwrap(), "svc_1");
+        peer.abort();
+        follower.abort();
     }
 
     #[tokio::test]

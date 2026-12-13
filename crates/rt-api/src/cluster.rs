@@ -11,7 +11,7 @@ use std::sync::{Arc, LazyLock};
 
 use axum::body::Body;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
@@ -166,6 +166,24 @@ pub fn routes(state: &ApiState) -> Router<ApiState> {
 /// replaced when the caller is the operator and refused (`503 not_leader`) otherwise.
 pub(crate) async fn control_gate(State(s): State<ApiState>, req: Request<Body>, next: Next) -> Response {
     gate(&s, req, next, true).await
+}
+
+/// Gate of every other control mutation (services, versions, tenants, keys, data, ...): the catalog
+/// lives on the leader and a follower's copy is replaced by the leader's on the next pull, so a
+/// follower must never apply one locally and acknowledge it. It proxies the request to the leader
+/// once, for any principal (the leader authenticates it), and answers `503 not_leader` when it
+/// cannot. Node-local (`/v1/node/*`) and `/v1/cluster*` routes are not gated here: the latter carry
+/// their own [`control_gate`] where the leader must apply them.
+pub(crate) async fn catalog_gate(State(s): State<ApiState>, req: Request<Body>, next: Next) -> Response {
+    let path = req.uri().path();
+    let mutating = matches!(
+        *req.method(),
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE
+    );
+    if !mutating || path.starts_with("/v1/node/") || path == "/v1/cluster" || path.starts_with("/v1/cluster/") {
+        return next.run(req).await;
+    }
+    gate(&s, req, next, false).await
 }
 
 /// Gate of the invoke ingress: a follower proxies stateful traffic to the leader once; the leader

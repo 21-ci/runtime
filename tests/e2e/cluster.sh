@@ -140,6 +140,24 @@ v="$(inv "$FOLLOWER" "/?key=hits&action=increment" | jq -r .value)"
 [[ "$v" == 4 ]] || fail "write via follower -> '$v' (HTTP $(cat "$WORK/icode")) $(cat "$WORK/ibody")"
 ok "write via follower forwarded: counter = 4"
 
+step "deploy through the follower ($FOLLOWER) -> served on both nodes"
+# Regression: a follower used to apply create + version to its own catalog, answer 2xx, and lose
+# both on the next pull from the leader (404 everywhere).
+RT_API="http://127.0.0.1:${CTL[$FOLLOWER]}" RT_INVOKE="http://127.0.0.1:${INV[$FOLLOWER]}" RT_KEY="$TKEY" RT_COMPILE=eager \
+  bash "$ROOT/sample/scripts/deploy.sh" "$ROOT/sample/deno/kv-counter" e2e-fwd >"$WORK/deploy3.out" 2>&1 \
+  || { cat "$WORK/deploy3.out" >&2; fail "deploy e2e-fwd through the follower"; }
+sleep 4  # two catalog pulls: a local-only write would be gone by now
+for n in "$LEADER" "$FOLLOWER"; do
+  deadline=$((SECONDS + 30))
+  until code="$(curl -sS -o "$WORK/fbody" -w '%{http_code}' --max-time 15 "http://127.0.0.1:${INV[$n]}/s/e2e-fwd/?key=hits&action=get" 2>/dev/null)" && [[ "$code" == 200 ]]; do
+    ((SECONDS < deadline)) || fail "e2e-fwd (deployed via $FOLLOWER) on $n -> HTTP $code $(cat "$WORK/fbody")"
+    sleep 1
+  done
+done
+api "$LEADER" GET /v1/services | jq -e '[.. | .slug? // empty] | index("e2e-fwd")' >/dev/null 2>&1 \
+  || fail "e2e-fwd missing from the leader's catalog: $(cat "$WORK/body")"
+ok "e2e-fwd deployed via $FOLLOWER answers 200 on $LEADER and $FOLLOWER"
+
 # Invoke writes replicate asynchronously (data.db is pulled every 2s): give them two pulls.
 sleep 4
 

@@ -210,6 +210,9 @@ impl ClusterControl for Fake {
             .map(str::to_string);
         self.hops.lock().push(hop);
         self.calls.lock().push("forward");
+        if let Some(code) = *self.fail.lock() {
+            return done(Err(fail_err(code)));
+        }
         let resp = Response::builder()
             .status(StatusCode::OK)
             .body(Body::from(r#"{"forwarded":true}"#))
@@ -656,6 +659,53 @@ async fn follower_proxies_a_mutation_once_with_its_own_hop_header() {
         f.calls().iter().all(|c| *c != "issue_token"),
         "a follower must not mint tokens itself"
     );
+}
+
+/// Regression (OCI bench): a follower applied `POST /v1/services` and the version upload to its own
+/// catalog, answered 2xx, and the leader's next catalog pull erased them. Catalog writes from any
+/// principal go to the leader; an unreachable leader is a loud 503, never a local write.
+#[tokio::test]
+async fn follower_forwards_catalog_writes_and_never_applies_them_locally() {
+    let f = fake(true, true, true);
+    let mut n = with_cluster(f.clone()).await;
+    let t = tenant(&n, "acme").await;
+    f.leader.store(false, Ordering::SeqCst);
+    let root = std::mem::replace(&mut n.state.auth, Arc::new(TenantAuth(t)));
+
+    let (s, _, b) = n
+        .call(
+            Method::POST,
+            "/v1/services",
+            Some(t),
+            Some(json!({"slug": "web", "runtime": "deno"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(b["forwarded"], true, "the leader's answer is returned to the caller");
+    let (s, _, _) = n
+        .call(Method::POST, "/v1/services/web/versions?activate=1", Some(t), Some(json!({})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(*f.hops.lock(), vec![Some(NODE.to_string()); 2]);
+
+    *f.fail.lock() = Some("not_leader");
+    let (s, _, b) = n
+        .call(
+            Method::POST,
+            "/v1/services",
+            Some(t),
+            Some(json!({"slug": "api", "runtime": "deno"})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{b}");
+    assert_eq!(b["error"]["code"], "not_leader");
+
+    // Reads stay local and the follower's catalog holds nothing it acknowledged.
+    n.state.auth = root;
+    let (s, _, b) = n.call(Method::GET, "/v1/services", Some(t), None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert!(!b.to_string().contains("\"slug\""), "follower wrote locally: {b}");
+    assert_eq!(f.hops.lock().len(), 3, "a read must not be forwarded");
 }
 
 #[tokio::test]
