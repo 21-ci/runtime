@@ -324,6 +324,9 @@ scenario_cs-switch() {
     for mode in blocks alternate mix; do run_load "cs-switch/$mode" "$c" switch "$mode"; done
   done
 }
+scenario_migrate() {
+  OUT="$OUT/migrate" REPS="$REPS" bash "$HERE/migrate.sh"
+}
 for s in $SCENARIOS; do "scenario_$s"; done
 
 # ------------------------------------------------------------------ markdown summary
