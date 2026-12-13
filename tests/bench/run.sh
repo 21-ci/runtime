@@ -67,7 +67,16 @@ fi
 RT_BIN="${RT_BIN:-$REPO/target/release/rt}"
 export RT_BIN
 for b in jq curl python3 iptables openssl "$RT_BIN"; do command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; done
-lb() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$LOAD" "$@"; }
+lb() {
+  if [[ "$LOAD" == local ]]; then bash -c "$*"
+  else ssh -o BatchMode=yes -o ConnectTimeout=10 "$LOAD" "$@"
+  fi
+}
+fetch() {
+  if [[ "$LOAD" == local ]]; then cp -r "$1" "$2"
+  else scp -q -r "$LOAD:$1" "$2"
+  fi
+}
 lb true || { echo "cannot ssh $LOAD (run with ssh -A)" >&2; exit 1; }
 
 mkdir -p "$OUT/raw"
@@ -185,9 +194,9 @@ run_load() {  # run_load SCENARIO CONC KIND(oha|cs) ARGS... ; KIND oha: URL ; KI
   echo "$status" >"$raw.exit"
   curl -fsS "$MET/metrics" >"$raw.metrics-after"
   python3 "$HERE/shares.py" "$raw.metrics-before" "$raw.metrics-after" >"$raw.shares.json"
-  scp -q -r "$LOAD:$LB/$tag.raw" "$OUT/raw/"
+  fetch "$LB/$tag.raw" "$OUT/raw/"
   for suffix in stdout.err stdout.cpu stdout.exit; do
-    scp -q "$LOAD:$LB/$tag.$suffix" "$raw.$suffix"
+    fetch "$LB/$tag.$suffix" "$raw.$suffix"
   done
   kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null || true
   cpu="$(grep '^@@CPU' <<<"$resp" | tail -1)"
@@ -242,7 +251,7 @@ cs_deploy_to() {  # deploy cs-<CS_DEPLOYED..N-1> (lazy: the first request builds
   # cold from scratch: every new service's first-ever request (build + T1 load + new isolate)
   local resp
   resp="$(lb "$LB/loadrun.sh $LB/first-$from-$n.stdout python3 $LB/csload.py --host $SUT_IP --port $P --prefix cs- --n $n --start $from --conc 8 --mode first --reps 1 --secs 3600 --out $LB/first-$from-$n.json")"
-  scp -q -r "$LOAD:$LB/first-$from-$n.raw" "$OUT/raw/"
+  fetch "$LB/first-$from-$n.raw" "$OUT/raw/"
   grep -v '^@@CPU' <<<"$resp" >"$OUT/raw/cs-first-$from-$n.json"
   echo "cold_scratch cs-$from..$((n - 1)): $(jq -c '{rps, status, classes}' "$OUT/raw/cs-first-$from-$n.json")"
   CS_DEPLOYED=$n
