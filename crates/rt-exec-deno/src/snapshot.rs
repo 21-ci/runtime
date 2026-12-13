@@ -7,7 +7,7 @@
 
 use std::sync::OnceLock;
 
-use deno_core::{JsRuntime, RuntimeOptions};
+use deno_core::{Extension, JsRuntime, RuntimeOptions};
 
 use crate::exts::guest_extensions;
 
@@ -61,11 +61,13 @@ fn check_ops(live: &[(&str, bool, u8)], recorded: &[(&str, bool, u8)]) -> Result
 }
 
 /// `RuntimeOptions` of every guest isolate: the guest extensions on top of the embedded snapshot.
-/// Callers add their module loader and V8 create params, create the runtime and [`seal`] it.
-pub(crate) fn base_runtime_options() -> Result<RuntimeOptions, String> {
+/// Callers supply their extension set, add their module loader and V8 create params, create the
+/// runtime and [`seal`] it. Accepting the set here avoids constructing and discarding a second
+/// complete set when task isolates install their accounted blob store.
+pub(crate) fn base_runtime_options(extensions: Vec<Extension>) -> Result<RuntimeOptions, String> {
     verify()?;
     Ok(RuntimeOptions {
-        extensions: guest_extensions(),
+        extensions,
         startup_snapshot: Some(SNAPSHOT),
         // The snapshot already holds the op bindings (their native side is resolved through the
         // external reference table by position, checked in `verify`); binding them again on every

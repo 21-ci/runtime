@@ -472,6 +472,12 @@ pub(crate) fn prewarm_job(
             .env_shared(svc.service, SecretsVersion::default())
             .await
             .ok()?;
+        // Warming must not steal capacity from queued requests or wait for a busy pool.
+        // Keep the permit until instantiation completes (also across epoch yields).
+        let _permit = match crate::engine::admission(&engine) {
+            Some(admission) => Some(admission.try_acquire_owned().ok()?),
+            None => None,
+        };
         let handle = host.detached_handle(svc);
         let clock = FrozenClock::new();
         let logs = GuestLogs::new();

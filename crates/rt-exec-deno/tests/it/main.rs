@@ -21,6 +21,7 @@ mod idle_hooks;
 mod keep_alive;
 mod limits_streaming;
 mod loader_glue;
+mod migration;
 mod perf;
 mod sandbox;
 mod sdk_kv_cas_expire;

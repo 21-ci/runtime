@@ -23,6 +23,23 @@ pub use stats::{
 };
 pub use tracing_init::{init_tracing, TracingOptions};
 
+thread_local! {
+    static LAST_DISPATCH_RUNTIME: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Record executor-entry order on the current Machine thread, not global HTTP request order.
+pub fn observe_dispatch(metrics: Option<&Metrics>, runtime: &'static str) {
+    LAST_DISPATCH_RUNTIME.with(|last| {
+        if let Some(from) = last.replace(Some(runtime)) {
+            if from != runtime {
+                if let Some(m) = metrics {
+                    m.dispatch_runtime_switch_total.with_label_values(&[from, runtime]).inc();
+                }
+            }
+        }
+    });
+}
+
 #[derive(Debug, Error)]
 pub enum ObsError {
     #[error("io error: {0}")]

@@ -4208,7 +4208,19 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         description = "Self-hosted functions runtime: management API."),
     paths(
         node_status, node_config_get, node_config_put, node_drain, node_scheduler, node_cache,
-        node_series, node_stats, node_events,
+        node_series, node_stats, node_events, crate::health::node_ready,
+        crate::cluster::cluster_get, crate::cluster::cluster_create, crate::cluster::cluster_join,
+        crate::cluster::cluster_leave, crate::cluster::nodes_list, crate::cluster::nodes_patch,
+        crate::cluster::nodes_delete, crate::cluster::tokens_issue, crate::cluster::settings_put,
+        crate::cluster::leader_transfer, crate::cluster::cluster_promote, crate::cluster::events_list,
+        crate::cluster::heartbeat,
+        crate::cluster::migration_api::migrations_create,
+        crate::cluster::migration_api::migrations_list,
+        crate::cluster::migration_api::migrations_get,
+        crate::cluster::migration_api::migrations_abort,
+        crate::cluster::migration_api::migrations_rollback,
+        crate::cluster::migration_api::placements_list,
+        crate::cluster::migration_api::placement_put,
         crate::backups::backups_create, crate::backups::backups_list, crate::backups::backups_status,
         crate::backups::backups_get, crate::backups::backups_archive, crate::backups::backups_delete,
         version_get, me_get, plans_list, crate::limits::limits_get, crate::limits::usage_get,
@@ -4254,6 +4266,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
     )),
     tags(
         (name = "meta", description = "Who am I, versions"),
+        (name = "cluster", description = "Multi-node cluster membership, failover and the public heartbeat (operator)"),
         (name = "node", description = "Node status, config, drain, scheduler, cache (operator)"),
         (name = "tenants", description = "Tenants (operator)"),
         (name = "keys", description = "API keys; self-service tokens of a tenant (scope keys:write)"),
@@ -4364,6 +4377,7 @@ pub fn control_router(state: ApiState) -> Router {
         .route("/v1/node/status", get(node_status))
         .route("/v1/node/config", get(node_config_get).put(node_config_put))
         .route("/v1/node/drain", post(node_drain))
+        .route("/v1/node/ready", get(crate::health::node_ready))
         .route("/v1/node/scheduler", get(node_scheduler))
         .route("/v1/node/cache", get(node_cache))
         .route("/v1/node/series", get(node_series))
@@ -4483,6 +4497,7 @@ pub fn control_router(state: ApiState) -> Router {
             get(crate::sdks::grants_list).put(crate::sdks::grants_put),
         )
         // event modules (feature stubs until their owners fill them in)
+        .merge(crate::cluster::routes(&state))
         .merge(crate::data_browse::routes())
         .merge(crate::topics::routes())
         .merge(crate::consumers::routes())
@@ -4497,6 +4512,11 @@ pub fn control_router(state: ApiState) -> Router {
         .merge(crate::assets::routes())
         .merge(crate::apply::routes())
         .route("/v1/openapi.json", get(openapi_json))
+        // A follower forwards catalog writes to the leader instead of applying them locally.
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::cluster::catalog_gate,
+        ))
         .fallback(not_found_fallback)
         // JSON bodies are capped by `ApiJson`, uploads by `read_upload`; anything else stays small.
         .layer(DefaultBodyLimit::max(crate::extract::MAX_JSON_BODY));

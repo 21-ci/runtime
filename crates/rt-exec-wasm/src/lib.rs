@@ -27,7 +27,7 @@ pub(crate) mod warm;
 pub use clock::FrozenClock;
 pub use engine::{
     build_engine, engine_fingerprint, publish_pool_slots, EpochTicker, PoolSizing, WasmEngineConfig, EPOCH_TICK,
-    MAX_POOL_SLOTS,
+    MAX_POOL_SLOTS, SLOT_FOOTPRINT_BYTES,
 };
 pub use executor::WasmExecutor;
 pub use interrupt::WasmInterrupter;

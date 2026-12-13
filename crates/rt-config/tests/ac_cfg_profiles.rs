@@ -75,7 +75,7 @@ fn doc_node(p: Profile) -> NodeRow {
             memory_critical: 0.92,
             memory_purge_min_interval: s(30),
             cache_t1_share: 0.20,
-            wasm_keep_resident_bytes: MIB,
+            wasm_keep_resident_bytes: 8 * MIB,
         },
         Profile::MinLatency => NodeRow {
             spin_us: 50,
@@ -90,7 +90,7 @@ fn doc_node(p: Profile) -> NodeRow {
             memory_critical: 0.88,
             memory_purge_min_interval: s(120),
             cache_t1_share: 0.35,
-            wasm_keep_resident_bytes: 8 * MIB,
+            wasm_keep_resident_bytes: 32 * MIB,
         },
     }
 }

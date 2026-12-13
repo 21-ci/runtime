@@ -30,6 +30,12 @@
 
 ---
 
+## Start here
+
+[Run a node and deploy your first service](#quickstart). Then read the
+[cluster quick start](docs/deploy.md#multi-node-cluster) for active-passive failover.
+Start with one node; a cluster is optional.
+
 ## Why
 
 Running other people's code usually means one container or microVM per service: hundreds of megabytes and a
@@ -265,7 +271,8 @@ results and notes: [bench/RESULTS.md](bench/RESULTS.md). The design target for d
 ## Status
 
 Pre-1.0: the API and config may still change between minor releases (the [changelog](CHANGELOG.md) says when). One
-node, one process: there is no clustering yet. Known gaps (prebuilt V8 without its sandbox, local-disk storage only,
+process per node, with optional active-passive clustering and replicated state. Failover is not a zero-data-loss
+guarantee; see [cluster operations](docs/deploy.md#multi-node-cluster). Known gaps (prebuilt V8 without its sandbox, local-disk storage only,
 no seccomp profile beyond the basics, no OTLP export) are listed in
 [SECURITY.md, "Known limitations"](SECURITY.md#known-limitations).
 
@@ -279,6 +286,11 @@ make test         # WASM fixtures + every crate's tests
 ```
 
 `make help` lists every target. Images: `docker compose up -d --build` (development stack, secrets from `.env`).
+
+For a focused check, use `scripts/test.sh --fast -- -p rt-config` (substitute the crate you changed).
+Cluster checks live in `rt-cluster`; streaming-forwarding checks live in `rt-server`.
+`make bench` lists load scenarios; `scripts/bench.sh prf-01` runs one with `oha`.
+Do not treat the historical laptop figures above as cluster capacity or failover measurements.
 
 ## Documentation
 

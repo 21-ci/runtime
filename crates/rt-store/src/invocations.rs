@@ -522,7 +522,17 @@ impl InvocationStore for SqliteQueueStore {
         max: usize,
         visibility: Duration,
     ) -> Result<Vec<LeasedInvocation>> {
-        let (out, evicted) = self.db.call(move |c| lease_tx(c, service, max, visibility)).await?;
+        let inactive = self.inactive.clone();
+        let (out, evicted) = self
+            .db
+            .call(move |c| {
+                let held = inactive.lock();
+                if held.contains(&service) {
+                    return Ok((Vec::new(), 0));
+                }
+                lease_tx(c, service, max, visibility)
+            })
+            .await?;
         self.evicted.fetch_add(evicted, Ordering::Relaxed);
         Ok(out)
     }
@@ -683,6 +693,7 @@ impl InvocationStore for SqliteQueueStore {
     }
 
     async fn services_with_invocations(&self) -> Result<Vec<ServiceId>> {
+        let inactive = self.inactive.clone();
         self.db
             .read(move |c| {
                 let rows: Vec<String> = c
@@ -692,7 +703,11 @@ impl InvocationStore for SqliteQueueStore {
                     )?
                     .query_map([now_ms()], |r| r.get(0))?
                     .collect::<rusqlite::Result<_>>()?;
-                rows.iter().map(|s| parse_col(s, 0).map_err(StoreError::from)).collect()
+                let held = inactive.lock();
+                rows.iter()
+                    .map(|s| parse_col(s, 0).map_err(StoreError::from))
+                    .filter(|s| s.as_ref().map_or(true, |s| !held.contains(s)))
+                    .collect()
             })
             .await
     }

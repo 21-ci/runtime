@@ -420,6 +420,26 @@ async fn the_schedule_fires_when_due_and_defers_under_pressure() {
     assert_eq!(wait_done(&m, &row.id).await.state, "ok");
 }
 
+/// Cluster mode: a follower never takes the scheduled backup; the leader does, once it is one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_schedule_skips_a_node_that_is_not_the_leader() {
+    let n = Node::seeded().await;
+    let out = tempfile::tempdir().expect("dir");
+    let mut cfg = config(out.path());
+    cfg.schedule = "* * * * *".into();
+    let m = manager(&n, cfg);
+    let leader = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = leader.clone();
+    m.set_leader_gate(Arc::new(move || flag.load(std::sync::atomic::Ordering::SeqCst)));
+    let t0 = chrono::Utc::now().timestamp_millis();
+    assert!(m.tick(t0, false).await.is_none());
+    assert!(m.tick(t0 + 61_000, false).await.is_none(), "follower skips");
+    assert!(m.status().await.expect("status").running_id.is_none());
+    leader.store(true, std::sync::atomic::Ordering::SeqCst);
+    let row = m.tick(t0 + 62_000, false).await.expect("leader fires");
+    assert_eq!(row.trigger, "schedule");
+}
+
 /// A scheduled refusal is visible in status; an unscheduled manager never fires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_scheduled_refusal_leaves_a_failed_row() {

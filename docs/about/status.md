@@ -11,7 +11,8 @@ developers who want to know what to expect.
 
 !!! info "Release state"
     The current version is **0.1.1**, the first public release (tag `v0.1.1`). The [changelog](changelog.md) lists
-    the changes of each version. The runtime is a single node.
+    the changes of each version. This branch also includes optional active-passive clustering;
+    see [cluster operations](../deploy.md#multi-node-cluster) for its safety limits.
 
 ## What works in this release
 
@@ -58,7 +59,7 @@ the last column.
 | Streamed bodies for WASM blob and call APIs <span class="rt-badge rt-badge--planned">planned</span> | `std:host/blob` and `std:host/call` bodies are buffered | Keep those bodies small; HTTP responses already stream |
 | Per-service V8 snapshots <span class="rt-badge rt-badge--planned">planned</span> | Not built: top-level code runs on every fresh isolate | Turn on `deno.reuse_isolates` to run top-level code once per isolate |
 | Weighted traffic split and canaries <span class="rt-badge rt-badge--planned">planned</span> | One live version per service | Test on a separate staging service, then make the new version live; rolling back is one call |
-| Multi-node, clustering, high availability | Not in v1 (see [non-goals](#non-goals-for-v1)) | Restart policy, health checks and backups on one node |
+| Execution scale-out | Clusters are active-passive: the leader runs services | Use failover for availability, not extra execution capacity; keep backups |
 
 ## Known limitations
 
@@ -118,7 +119,7 @@ These are out of scope for the first version by design, not missing work.
 
 | Non-goal | Note |
 |---|---|
-| Hosted SaaS, multi-region, multi-node clustering, high availability | One node; the data layout keeps a later cluster possible |
+| Hosted SaaS and multi-region execution | Self-hosted active-passive clustering is available; this is not a managed public cloud |
 | Web console | Not in this repository. [Runtime Web](https://github.com/21-ci/runtime-web) is a separate, free self-hosted console (Apache-2.0). The REST API, OpenAPI and the `21ci` CLI are the interfaces here |
 | Full Node.js compatibility, native addons | npm through esm.sh builds only |
 | Email triggers | Not a trigger kind |

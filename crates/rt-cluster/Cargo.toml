@@ -1,0 +1,49 @@
+[package]
+name = "rt-cluster"
+description = "Multi-node cluster: membership, join tokens, peer mTLS, raft control plane, leader epochs, failure detection (L3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rt-types.workspace = true
+rt-config.workspace = true
+rt-store.workspace = true
+rt-sec.workspace = true
+openraft.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+tower.workspace = true
+x509-parser = { workspace = true, features = ["verify"] }
+axum.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", "tokio", "server"] }
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+sha2.workspace = true
+ulid.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio = { workspace = true, features = ["rt", "sync", "time", "net", "macros"] }
+arc-swap.workspace = true
+futures-util.workspace = true
+rand.workspace = true
+aes-gcm.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "test-util"] }

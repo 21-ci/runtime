@@ -1,0 +1,7 @@
+{
+  "workerd": "v1.20261210.1",
+  "openworkers_image": "ghcr.io/openworkers/openworkers-runner@sha256:8cb9f8e18104393eb9a8bea49e7a0e8cee9a9fdf70e0c985f1e5478c6a1e28ee",
+  "postgres_image": "postgres@sha256:4ea94de574c17f0372722806c949757050fbb1cd7648410fe45d6bba275cc00e",
+  "rt": "rt 0.1.1",
+  "ow_cli": "ow 0.5.1"
+}

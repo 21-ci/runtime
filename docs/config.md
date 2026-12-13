@@ -1,6 +1,7 @@
 # Configuration Guide
 
-This guide explains how to configure the Rust runtime, including available profiles, configuration tools, and common tuning scenarios.
+Start with a profile, change only what you need, then print the resolved config before starting the node.
+Node settings belong in `rt.toml`; service settings belong in the control API.
 
 ## Quick Start
 
@@ -51,6 +52,45 @@ make oldconfig
 make savedefconfig
 ```
 
+## Cluster settings
+
+A cluster is optional. Create or join it through the [control API](api.md#cluster-op);
+membership is persisted under the node's data directory, not by rewriting `rt.toml`.
+Keep peer port 7946 private and reachable between members.
+
+```toml
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""             # Reachable host:port; supply when creating/joining
+region = ""
+zone = ""
+priority = 50                  # 0–100; higher prefers leadership
+role = "voter"                  # voter, replica, witness
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false         # Development only; permits otherwise blocked peer addresses
+```
+
+Heartbeats must be 100–10000 ms. The election timeout must be at least four heartbeats
+and at most 60000 ms. After cluster creation, change shared timing through
+`PUT /v1/cluster/settings`, not independently on each node.
+See [cluster operations](deploy.md#multi-node-cluster) for quorum, certificates and failover limits.
+
+### Resident code and warm isolates
+
+`scaling.keep_resident` is a **service** setting, not a node section. Its profile default is
+`false` in all three profiles, including `min_latency`. The API accepts it, but service-level
+pinning is not wired into the cache yet. It is not durable application state or an
+always-running handler. It is separate from
+`cache.preload`, `deno.reuse_isolates`, and `wasm.linear_memory_keep_resident`.
+
+`deno.reuse_isolates` defaults to `false` in `max_density` and `balanced`, and `true` in
+`min_latency`. A service override wins over the node default and profile. Reused isolates
+retain module globals between requests of the same version: never store user-specific
+data there. Reuse is a cache, not persistence; errors, idle eviction and memory pressure
+can discard it.
+
 ## Profiles
 
 Profiles bundle a set of knobs optimized for different workload characteristics. The node knows three
@@ -92,7 +132,7 @@ config block `"wasm": {"reuse_instances": true}`; `effective.reuse_instances.sou
 | `memory.critical` | 0.97 | 0.92 | 0.88 |
 | `memory.purge_min_interval` | 5s | 30s | 120s |
 | `cache.t1_share` | 10% | 20% | 35% |
-| `wasm.linear_memory_keep_resident` | 0 | 1 MB | 8 MB |
+| `wasm.linear_memory_keep_resident` | 0 | 8 MB | 32 MB |
 | `wasm.max_unused_warm_slots` | 0 | 100 | 1000 |
 
 **Caching and Service Lifecycle:**
@@ -321,9 +361,9 @@ reuse_isolates = false          # Keep an isolate with the evaluated module for 
                                  # request of the same service version (module state persists).
                                  # Service-scoped default:
                                  # max_density=false, min_latency=true
-reuse_max_idle = 4              # Kept isolates per service version per machine when the
+reuse_max_idle = 32             # Kept isolates per service version per machine when the
                                  # scheduler publishes no warm target (0 = keep none)
-reuse_max_idle_total = 16       # Kept isolates per machine, all services (oldest go first)
+reuse_max_idle_total = 0        # Kept isolates per machine, all services (oldest go first); 0 = budget/4 ÷ 4 MB ÷ machines, 16–1024
 reuse_idle_ttl = "60s"          # A kept isolate unused this long is disposed (not the published warm target's worth)
 reuse_max_uses = 1000           # Requests one kept isolate serves before it is replaced
 ```
@@ -339,7 +379,7 @@ fuel = false                    # Enable WASM fuel metering
 
 reuse_max_idle = 8              # Maximum idle reused instances
 
-linear_memory_keep_resident = 1 # Keep N MB of linear memory resident
+linear_memory_keep_resident = 8 # Keep N MB of linear memory resident
                                  # Profile-scoped: max_density=0, min_latency=8
 
 reuse_instances = false         # Reuse WASM instances across tasks
@@ -351,7 +391,7 @@ max_unused_warm_slots = 100     # Pool slots kept warm (affine to their module) 
                                  # Profile-scoped: max_density=0, min_latency=1000
 ```
 
-The pooling allocator is sized at startup: `slots = wasm budget / plan max memory` (at most 10,000)
+The pooling allocator is sized at startup: `slots = wasm budget / 8 MiB per-slot footprint` (or `linear_memory_keep_resident` if larger; at most 254, so the pool reserves no more than ~1 TiB of address space at 4 GiB + 32 MiB per slot)
 component instances, memories and async stacks (`total_stacks = slots`: each running task holds one slot
 and at most one stack). `max_unused_warm_slots` and `linear_memory_keep_resident` decide how much of a
 released slot stays warm: more for `min_latency` (faster re-instantiation, more RSS), none for

@@ -170,6 +170,12 @@ impl InProcControlPlane {
         self.env.remove(&service);
     }
 
+    /// Forget every cached env bundle: a follower applied the leader's catalog, so any service's
+    /// env or secrets may have changed.
+    pub fn invalidate_all_env(&self) {
+        self.env.clear();
+    }
+
     /// Drop the cached bundles (decrypted secrets) of services without a task start for
     /// `max_idle`; the next task start reloads. Returns how many were dropped.
     pub fn evict_idle_env(&self, now_ms: i64, max_idle: std::time::Duration) -> usize {
@@ -652,6 +658,17 @@ mod tests {
         // A rotated secret is served once the change is announced (`SecretsChanged`).
         p.put_secret("TOKEN", "two").await;
         p.cp.invalidate_env(p.service);
+        assert_eq!(p.env(SecretsVersion::default()).await.secrets[0].1, "two");
+    }
+
+    #[tokio::test]
+    async fn invalidating_all_env_reloads_every_bundle() {
+        let p = plane().await;
+        p.put_secret("TOKEN", "one").await;
+        assert_eq!(p.env(SecretsVersion::default()).await.secrets[0].1, "one");
+        p.put_secret("TOKEN", "two").await;
+        assert_eq!(p.env(SecretsVersion::default()).await.secrets[0].1, "one", "cached");
+        p.cp.invalidate_all_env();
         assert_eq!(p.env(SecretsVersion::default()).await.secrets[0].1, "two");
     }
 

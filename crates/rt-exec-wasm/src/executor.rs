@@ -34,6 +34,32 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::{Bytes, BytesMut};
+
+/// Buffers a gated response body; a body that arrives in one frame is passed through uncopied.
+#[derive(Default)]
+struct BodyAcc {
+    first: Option<Bytes>,
+    rest: BytesMut,
+}
+
+impl BodyAcc {
+    fn len(&self) -> usize {
+        self.first.as_ref().map_or(0, Bytes::len) + self.rest.len()
+    }
+    fn push(&mut self, data: Bytes) {
+        if self.first.is_none() && self.rest.is_empty() {
+            self.first = Some(data);
+            return;
+        }
+        if let Some(first) = self.first.take() {
+            self.rest.extend_from_slice(&first);
+        }
+        self.rest.extend_from_slice(&data);
+    }
+    fn finish(self) -> Bytes {
+        self.first.unwrap_or_else(|| self.rest.freeze())
+    }
+}
 use futures_util::future::poll_immediate;
 use futures_util::task::noop_waker_ref;
 use futures_util::StreamExt;
@@ -714,6 +740,9 @@ fn failure(store: &Store<WasmState>, switch: &KillSwitch, e: &wasmtime::Error) -
     if matches!(e.downcast_ref::<wasmtime::Trap>(), Some(wasmtime::Trap::OutOfFuel)) {
         return Outcome::Killed(KillReason::CpuLimit);
     }
+    if pool_exhausted(e) {
+        return Outcome::Rejected(rt_types::RejectReason::Overloaded);
+    }
     Outcome::GuestError
 }
 
@@ -813,6 +842,8 @@ async fn run_task(a: Args) -> Outcome {
         cpu_budget,
         ..
     } = cx;
+    let dispatch_entered = Instant::now();
+    rt_obs::observe_dispatch(metrics.as_deref(), "wasm");
     let switch = interrupter.register(task);
     let unregister = Unregister {
         interrupter: interrupter.clone(),
@@ -850,6 +881,29 @@ async fn run_task(a: Args) -> Outcome {
     let acc = Arc::new(CpuAcc::new());
 
     let t_init = Instant::now();
+    // Keep admission through the driver's cleanup, including streamed response tails.
+    // Idle instances are evicted on allocator contention below; they do not consume admission.
+    // A free permit is taken without queueing: an expired deadline is then the guest's wall
+    // timeout, not overload. Only a request that actually waited past its bound is Overloaded.
+    let permit = if let Some(admission) = crate::engine::admission(&engine) {
+        if let Ok(permit) = admission.clone().try_acquire_owned() {
+            Some(permit)
+        } else {
+            let until = deadline.min(t_init.checked_add(queue_timeout).unwrap_or(deadline));
+            tokio::select! {
+                biased;
+                _ = switch.notify.notified() => return Outcome::Killed(switch.reason().unwrap_or(KillReason::Shutdown)),
+                result = tokio::time::timeout_at(tokio::time::Instant::from_std(until), admission.acquire_owned()) => {
+                    match result {
+                        Ok(Ok(permit)) if Instant::now() < until => Some(permit),
+                        _ => return Outcome::Rejected(rt_types::RejectReason::Overloaded),
+                    }
+                }
+            }
+        }
+    } else {
+        None
+    };
     let mut reservation = Some(reservation);
 
     // 1. An idle instance of this service on this P: a warm one, or a used one with reuse on.
@@ -955,7 +1009,12 @@ async fn run_task(a: Args) -> Outcome {
                             continue;
                         }
                         let outcome = failure(&store, &switch, &e);
-                        handle.log_system(LogLevel::Error, format!("instantiation failed: {e:#}"));
+                        match &outcome {
+                            Outcome::Killed(reason) => {
+                                handle.log_system(LogLevel::Warn, format!("task killed: {}", reason.reason()))
+                            }
+                            _ => handle.log_system(LogLevel::Error, format!("instantiation failed: {e:#}")),
+                        }
                         store.data().logs.detach();
                         return outcome;
                     }
@@ -964,6 +1023,11 @@ async fn run_task(a: Args) -> Outcome {
         }
     };
     let mut store = store;
+    if let Some(m) = metrics.as_deref() {
+        m.dispatch_to_start_seconds
+            .with_label_values(&["wasm", if uses > 1 { "reuse" } else { "fresh" }])
+            .observe(dispatch_entered.elapsed().as_secs_f64());
+    }
     let init = t_init.elapsed();
     if let Some(m) = &metrics {
         m.wasm_instantiate_seconds.observe(init.as_secs_f64());
@@ -1001,6 +1065,7 @@ async fn run_task(a: Args) -> Outcome {
     let head_cpu = Arc::new(AtomicU64::new(u64::MAX));
     let t_exec = Instant::now();
     let driver = Driver {
+        permit,
         store,
         guest,
         uses,
@@ -1148,7 +1213,8 @@ async fn forward<E>(
 /// returned (and what it wrote is forwarded) or a frame failed. `run` is polled first each round,
 /// so a guest that completes in one run takes the buffered path. After the guest returned, its
 /// body must have ended: one still open (never finished nor dropped) is
-/// [`StreamError::Unfinished`].
+/// [`StreamError::Unfinished`]. Those final drains run `unconstrained`: once the task's tokio
+/// coop budget is spent, a ready body channel would read as pending, i.e. falsely unfinished.
 ///
 /// `gate` (a request to a durable object, the output gate): `run` ends with the storage
 /// commit, and nothing of the response may leave before it. The head and the frames written so
@@ -1169,7 +1235,7 @@ where
     let mut stream: Option<HyperOutgoingBody> = None;
     let mut streamed = 0u64;
     // Gated: the head and the body so far, held until the run (and its commit) finished.
-    let mut held: Option<(http::response::Parts, BytesMut)> = None;
+    let mut held: Option<(http::response::Parts, BodyAcc)> = None;
 
     loop {
         tokio::select! {
@@ -1182,13 +1248,13 @@ where
                 if let Some((parts, mut buf)) = held.take() {
                     if let Some(body) = stream.as_mut() {
                         loop {
-                            match poll_immediate(body.frame()).await {
+                            match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                                 Some(Some(Ok(frame))) => {
                                     if let Ok(data) = frame.into_data() {
                                         if (buf.len() + data.len()) as u64 > cap {
                                             return Streamed { run: r, head, error: Some(StreamError::TooLarge) };
                                         }
-                                        buf.extend_from_slice(&data);
+                                        buf.push(data);
                                     }
                                 }
                                 Some(Some(Err(_))) => return Streamed { run: r, head, error: Some(StreamError::Body) },
@@ -1197,7 +1263,7 @@ where
                             }
                         }
                     }
-                    return Streamed { run: r, head: HeadState::Buffered(parts, buf.freeze()), error: None };
+                    return Streamed { run: r, head: HeadState::Buffered(parts, buf.finish()), error: None };
                 }
                 // The guest returned: the head may still sit in the channel, and whatever the
                 // body pipe holds now is all there will ever be.
@@ -1205,15 +1271,15 @@ where
                     match resp {
                         Ok(resp) => {
                             let (parts, mut body) = resp.into_parts();
-                            let mut buf = BytesMut::new();
+                            let mut buf = BodyAcc::default();
                             loop {
-                                match poll_immediate(body.frame()).await {
+                                match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                                     Some(Some(Ok(frame))) => {
                                         if let Ok(data) = frame.into_data() {
                                             if (buf.len() + data.len()) as u64 > cap {
                                                 return Streamed { run: r, head, error: Some(StreamError::TooLarge) };
                                             }
-                                            buf.extend_from_slice(&data);
+                                            buf.push(data);
                                         }
                                     }
                                     Some(Some(Err(_))) => return Streamed { run: r, head, error: Some(StreamError::Body) },
@@ -1221,13 +1287,13 @@ where
                                     None => return Streamed { run: r, head, error: Some(StreamError::Unfinished) },
                                 }
                             }
-                            head = HeadState::Buffered(parts, buf.freeze());
+                            head = HeadState::Buffered(parts, buf.finish());
                         }
                         Err(code) => head = HeadState::Error(code),
                     }
                 } else if let Some(body) = stream.as_mut() {
                     loop {
-                        match poll_immediate(body.frame()).await {
+                        match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                             Some(Some(frame)) => {
                                 if let Err(e) = forward(frame, cap, &mut streamed, sender).await {
                                     return Streamed { run: r, head, error: Some(e) };
@@ -1245,7 +1311,7 @@ where
                 match h {
                     Ok(Ok(resp)) if gate => {
                         let (parts, body) = resp.into_parts();
-                        held = Some((parts, BytesMut::new()));
+                        held = Some((parts, BodyAcc::default()));
                         stream = Some(body);
                     }
                     Ok(Ok(resp)) => {
@@ -1274,7 +1340,7 @@ where
                                 let run = Err(wasmtime::Error::msg("response stream failed"));
                                 return Streamed { run, head, error: Some(StreamError::TooLarge) };
                             }
-                            buf.extend_from_slice(&data);
+                            buf.push(data);
                         }
                     }
                     Some(frame) => {
@@ -1314,6 +1380,7 @@ enum Entry {
 /// Owns the instance of one task from the guest call to cleanup.
 struct Driver {
     store: Store<WasmState>,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
     guest: GuestExports,
     uses: u32,
     entry: Entry,
@@ -1349,6 +1416,7 @@ struct Driver {
 impl Driver {
     async fn run(self) {
         let Driver {
+            permit,
             mut store,
             guest,
             uses,
@@ -1470,7 +1538,12 @@ impl Driver {
                 ..
             }) => {
                 handle.log_system(LogLevel::Error, "response exceeds the size limit".to_string());
-                Some((Outcome::GuestError, BodyError::TooLarge { limit: cap }))
+                let mut reply = Reply::new(http::StatusCode::BAD_GATEWAY, Body::empty());
+                reply.headers.insert(
+                    HeaderName::from_static("x-rt-reason"),
+                    HeaderValue::from_static("response_too_large"),
+                );
+                Some((Outcome::Ok(reply), BodyError::TooLarge { limit: cap }))
             }
             Ok(Streamed {
                 error: Some(StreamError::Body),
@@ -1576,6 +1649,7 @@ impl Driver {
         // The task's host handle goes now: its usage (egress, tail CPU) is recorded here.
         drop(handle);
         drop(unregister);
+        drop(permit);
 
         // Last: tell the client. Ending the body only now means the instance is already back on
         // its idle list when the response completes.

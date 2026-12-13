@@ -361,7 +361,8 @@ section! {
         /// Kept isolates per service version on one Machine when the scheduler publishes no
         /// warm target for it.
         pub reuse_max_idle: u32,
-        /// Kept isolates per Machine across services (the oldest go first).
+        /// Kept isolates per Machine across services (the oldest go first). 0 = derived from the
+        /// memory budget: a quarter of it over a few MB per kept isolate, split across Machines.
         pub reuse_max_idle_total: u32,
         /// A kept isolate unused this long is disposed.
         #[serde(with = "serde_duration")]
@@ -380,8 +381,8 @@ impl Default for DenoConfig {
             max_bound_per_m: None,
             isolate_pool_per_p: None,
             reuse_isolates: None,
-            reuse_max_idle: 4,
-            reuse_max_idle_total: 16,
+            reuse_max_idle: 32,
+            reuse_max_idle_total: 0,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
         }
@@ -1178,6 +1179,41 @@ pub fn telemetry_url_with(
 /// [`telemetry_url_with`] over the process environment and this binary's build-time URL.
 pub fn telemetry_url(cfg: &TelemetryConfig) -> Option<String> {
     telemetry_url_with(cfg, &|k| std::env::var(k).ok(), option_env!("RT_TELEMETRY_URL"))
+}
+
+section! {
+    /// `[cluster]` (multi-node, see docs/design/multi-node.md). `enabled` is flipped by create/join
+    /// and persisted in `<data_dir>/cluster/state.json`, not by rewriting `rt.toml`.
+    pub struct ClusterConfig {
+        pub enabled: bool,
+        pub peer_listen: String,
+        /// `host:port` peers use to reach this node (IP or DNS name).
+        pub advertise_addr: String,
+        pub region: String,
+        pub zone: String,
+        pub priority: u8,
+        pub role: rt_types::cluster::NodeRole,
+        pub heartbeat_ms: u32,
+        pub election_timeout_ms: u32,
+        /// Dial loopback, link-local and cloud-metadata peer addresses (development and tests only).
+        pub allow_loopback: bool,
+    }
+}
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_listen: "0.0.0.0:7946".into(),
+            advertise_addr: String::new(),
+            region: String::new(),
+            zone: String::new(),
+            priority: rt_types::cluster::PRIORITY_DEFAULT,
+            role: rt_types::cluster::NodeRole::Voter,
+            heartbeat_ms: 500,
+            election_timeout_ms: 4000,
+            allow_loopback: false,
+        }
+    }
 }
 
 /// Plans by name (`[plans.<name>]`). A `free` plan always exists.

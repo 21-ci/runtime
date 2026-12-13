@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "retrieved_utc": "2026-12-13T05:44:05Z",
+  "hostname": "21ci-fsn1-x86-worker-1",
+  "kernel": "7.0.0-38-generic",
+  "arch": "x86_64",
+  "cpu": "AMD EPYC-Rome Processor",
+  "vcpus": 2,
+  "ram_bytes": 3999993856,
+  "available_ram_bytes": 3346194432,
+  "disk_total_bytes": 39956590592,
+  "disk_free_bytes": 16105902080,
+  "kind": null,
+  "rss_bytes": null,
+  "instance_rss_bytes": null,
+  "per_service_disk_bytes": null,
+  "suggested_level_cap": null,
+  "notes": [
+    "Cap unavailable until measured RSS/disk deltas are supplied; do not infer capacity from idle inventory."
+  ]
+}

@@ -197,6 +197,8 @@ nav:
           - Production deployment: guides/production.md
           - Resource requirements: guides/resources.md
           - Performance tuning: guides/performance.md
+          - Benchmark methodology: guides/benchmark-method.md
+          - Service migration: guides/migration.md
       - For providers:
           - Operator SDKs and bindings: guides/operator-sdks.md
   - Tutorials:

@@ -88,15 +88,15 @@ v8_flags = ["--single-threaded-gc"]
 max_bound_per_m = 64
 isolate_pool_per_p = 1
 reuse_isolates = false
-reuse_max_idle = 4
-reuse_max_idle_total = 16
+reuse_max_idle = 32
+reuse_max_idle_total = 0
 reuse_idle_ttl = "60s"
 reuse_max_uses = 1000
 
 [wasm]
 fuel = false
 reuse_max_idle = 8
-linear_memory_keep_resident = 1
+linear_memory_keep_resident = 8
 reuse_instances = false
 max_unused_warm_slots = 100
 
@@ -270,3 +270,15 @@ per_service_top_n = 100
 [otel]
 endpoint = ""
 sample_ratio = 0.01
+
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""
+region = ""
+zone = ""
+priority = 50
+role = "voter"
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false

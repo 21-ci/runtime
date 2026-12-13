@@ -133,8 +133,7 @@ pub fn create_isolate(cfg: &DenoExecutorConfig, reservation: Option<Reservation>
     let options = RuntimeOptions {
         module_loader: Some(Rc::new(SharedLoader(loader.clone()))),
         create_params: Some(params),
-        extensions: guest_extensions_with(CountedBlobStore::shared(mem.clone())),
-        ..base_runtime_options()?
+        ..base_runtime_options(guest_extensions_with(CountedBlobStore::shared(mem.clone())))?
     };
     let mut runtime = JsRuntime::try_new(options).map_err(|e| format!("cannot create isolate: {e}"))?;
     // SAFETY: only used as an opaque identity for enter/exit of the isolate `runtime` owns.
@@ -199,5 +198,81 @@ impl Isolate {
 
     pub fn oom(&self) -> bool {
         self.mem.0.oom()
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_bench {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn fresh_snapshot_has_no_request_state() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let _entered = runtime.enter();
+        let cfg = DenoExecutorConfig::default();
+        for _ in 0..2 {
+            let mut isolate = create_isolate(&cfg, None).unwrap();
+            let _entered = isolate.enter();
+            isolate
+                .runtime
+                .execute_script(
+                    "snapshot_isolation",
+                    r#"
+                if (Object.hasOwn(globalThis, "__snapshot_request_state")) throw Error("leaked request");
+                if (Object.hasOwn(globalThis, "__rt_seal")) throw Error("unsealed");
+                if (Object.hasOwn(globalThis, "__rt_warmup")) throw Error("leaked warmup");
+                if (Headers.prototype.__snapshot_request_state) throw Error("leaked prototype");
+                if (new Headers().has("x-rt-warmup")) throw Error("leaked headers");
+                if (new Response().body !== null) throw Error("leaked body");
+                globalThis.__snapshot_request_state = new Request("https://tenant.invalid/");
+                Headers.prototype.__snapshot_request_state = true;
+            "#,
+                )
+                .unwrap();
+            isolate
+                .runtime
+                .execute_script(
+                    "prototype_isolation",
+                    r#"
+                if (!Headers.prototype.__snapshot_request_state) throw Error("missing mutation");
+            "#,
+                )
+                .unwrap();
+        }
+    }
+
+    /// Fresh isolates only: includes snapshot restore, sealing and disposal, never warm reuse.
+    /// Run with `cargo test -p rt-exec-deno --release --lib fresh_isolate_lifecycle -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "perf"]
+    fn fresh_isolate_lifecycle() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("benchmark runtime");
+        let _entered = runtime.enter();
+        let cfg = DenoExecutorConfig::default();
+        drop(create_isolate(&cfg, None).expect("warm V8 initialization"));
+        let started = Instant::now();
+        let mut created = Duration::ZERO;
+        let mut disposed = Duration::ZERO;
+        for _ in 0..200 {
+            let at = Instant::now();
+            let isolate = create_isolate(&cfg, None).expect("fresh isolate");
+            created += at.elapsed();
+            let at = Instant::now();
+            drop(isolate);
+            disposed += at.elapsed();
+        }
+        eprintln!(
+            "fresh_isolate_lifecycle n=200 create_us={} dispose_us={} total_us={}",
+            created.as_micros() / 200,
+            disposed.as_micros() / 200,
+            started.elapsed().as_micros() / 200,
+        );
     }
 }

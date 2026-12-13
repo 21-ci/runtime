@@ -1,0 +1,27 @@
+# Node config for tests/bench/run.sh: one node, Deno isolates reused (`deno.reuse_isolates`), and a
+# `pro` plan wide enough that the runs measure the executor and the stores, not tenant admission
+# limits. Everything else (profile `balanced`, memory budget, cache tiers) stays at the defaults so
+# the context-switch N_max derived from them holds for a stock node.
+[deno]
+reuse_isolates = true
+
+[ingress]
+max_conns_per_ip = 2048       # every load connection comes from the one load box
+
+[plans.pro]
+max_services         = 100_000
+max_concurrency      = 4000
+max_instances        = 0
+rps                  = 1_000_000
+invocations_per_day  = 1_000_000_000
+storage_mb           = 200_000
+egress_mb_per_day    = 10_000_000
+max_schedules        = 10
+min_schedule_seconds = 10
+max_queue_depth      = 10_000
+max_pinned_mb        = 0
+allowed_triggers     = ["http", "interval", "cron", "queue", "call"]
+limits_max           = { wall_ms = 60_000, cpu_ms = 5_000, memory_mb = 256 }
+builds_per_hour      = 1_000_000
+custom_host_suffixes = []
+blocking_share       = 0.5

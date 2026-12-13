@@ -5,7 +5,7 @@
 //! services (OBS-07); the rest aggregate into `service="_other"`.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
 use prometheus::{
@@ -95,6 +95,8 @@ pub mod names {
     pub const ASYNC_FINISHED_TOTAL: &str = "rt_async_finished_total";
     pub const ASYNC_FAILED_EVICTED_TOTAL: &str = "rt_async_failed_evicted_total";
     pub const INSTANCE_KEEPALIVE_TOTAL: &str = "rt_instance_keepalive_total";
+    pub const DISPATCH_RUNTIME_SWITCH_TOTAL: &str = "rt_dispatch_runtime_switch_total";
+    pub const DISPATCH_TO_START_SECONDS: &str = "rt_dispatch_to_start_seconds";
 
     // Opt-in (`metrics.per_service`).
     pub const SERVICE_REQUESTS_TOTAL: &str = "rt_service_requests_total";
@@ -168,6 +170,8 @@ pub const NODE_METRIC_NAMES: &[&str] = &[
     names::ASYNC_FINISHED_TOTAL,
     names::ASYNC_FAILED_EVICTED_TOTAL,
     names::INSTANCE_KEEPALIVE_TOTAL,
+    names::DISPATCH_RUNTIME_SWITCH_TOTAL,
+    names::DISPATCH_TO_START_SECONDS,
 ];
 
 /// Registration options.
@@ -191,6 +195,13 @@ impl Default for MetricsOptions {
 /// All node metrics. Cheap to clone via `Arc`.
 pub struct Metrics {
     pub registry: Registry,
+    pub migration_pause_seconds: Histogram,
+    pub migration_phase_seconds: HistogramVec,
+    pub migration_total: IntCounterVec,
+    pub migration_bytes_copied: IntCounterVec,
+    pub migration_catchup_rounds: IntCounter,
+    pub migration_held_requests: IntGauge,
+    pub standby_lag_seconds: Gauge,
     // Tasks
     pub tasks_total: IntCounterVec,             // kind, trigger, outcome
     pub task_phase_seconds: HistogramVec,       // kind, phase=queue|wait_runtime|init|exec
@@ -269,7 +280,9 @@ pub struct Metrics {
     pub async_throttled_total: IntCounter,
     pub async_finished_total: IntCounterVec, // condition = success|retries_exhausted|event_age_exceeded|unreadable
     pub async_failed_evicted_total: IntCounter,
-    pub instance_keepalive_total: IntCounterVec, // kind = deno|wasm, outcome = kept|handoff|disposed|reused|expired|shed
+    pub instance_keepalive_total: IntCounterVec, // kind = deno|wasm, outcome = kept|handoff|disposed|reused|expired|shed|evicted|pooled|refused_<reason>
+    pub dispatch_runtime_switch_total: IntCounterVec, // from, to; consecutive executor entries on one Machine thread
+    pub dispatch_to_start_seconds: HistogramVec, // runtime, source=fresh|reuse; executor entry to instance ready
     // Opt-in per-service
     pub service_requests_total: Option<IntCounterVec>, // service, status_class
     pub service_duration_seconds: Option<HistogramVec>, // service
@@ -277,6 +290,9 @@ pub struct Metrics {
     opts: MetricsOptions,
     /// Per-service request counts and the services that own a label (first come, up to top-N).
     service_traffic: Mutex<ServiceTraffic>,
+    /// Resolved `task_phase_seconds` children (kind idx x phase), filled on first use so a hot
+    /// task completion skips label hashing without creating series early.
+    phase_hists: [[OnceLock<Histogram>; 4]; TaskKind::COUNT],
     /// Scheduler counters seen at the previous `observe_sched` (per kind: steals, preemptions).
     sched_seen: Mutex<[(u64, u64); 3]>,
 }
@@ -492,6 +508,18 @@ impl Metrics {
             &["kind", "outcome"],
         )?;
 
+        let dispatch_runtime_switch_total = counter_vec(
+            &r,
+            DISPATCH_RUNTIME_SWITCH_TOTAL,
+            "Runtime changes between consecutive executor entries on the same Machine thread; not OS context switches",
+            &["from", "to"],
+        )?;
+        let dispatch_to_start_seconds = hist_vec(
+            &r,
+            DISPATCH_TO_START_SECONDS,
+            "Executor entry to acquired instance ready; excludes scheduler queueing",
+            &["runtime", "source"],
+        )?;
         let (service_requests_total, service_duration_seconds) = if opts.per_service {
             (
                 Some(counter_vec(
@@ -579,12 +607,39 @@ impl Metrics {
             async_finished_total.with_label_values(&[condition]).inc_by(0);
         }
         for kind in ["deno", "wasm"] {
+            for source in ["fresh", "reuse"] {
+                dispatch_to_start_seconds.with_label_values(&[kind, source]);
+            }
+            dispatch_runtime_switch_total
+                .with_label_values(&[kind, if kind == "deno" { "wasm" } else { "deno" }])
+                .inc_by(0);
             for outcome in ["kept", "handoff", "disposed", "reused", "expired", "shed"] {
                 instance_keepalive_total.with_label_values(&[kind, outcome]).inc_by(0);
             }
         }
 
+        let migration_pause_seconds = hist(&r, "rt_migration_pause_seconds", "Source freeze to target admission")?;
+        let migration_phase_seconds = hist_vec(&r, "rt_migration_phase_seconds", "Migration phase duration", &["phase"])?;
+        let migration_total = counter_vec(&r, "rt_migration_total", "Migration outcomes", &["result"])?;
+        let migration_bytes_copied = counter_vec(&r, "rt_migration_bytes_copied", "Migration copied bytes", &["kind"])?;
+        let migration_catchup_rounds = int_counter(&r, "rt_migration_catchup_rounds", "Migration catchup rounds")?;
+        let migration_held_requests = int_gauge(&r, "rt_migration_held_requests", "Requests waiting for service admission")?;
+        let standby_lag_seconds = Gauge::new("rt_standby_lag_seconds", "Largest observed standby replication lag")?;
+        r.register(Box::new(standby_lag_seconds.clone()))?;
+        for kind in ["data", "blob", "queue", "stream"] {
+            migration_bytes_copied.with_label_values(&[kind]).inc_by(0);
+        }
+        for result in ["committed", "aborted", "failed"] {
+            migration_total.with_label_values(&[result]).inc_by(0);
+        }
         Ok(Arc::new(Metrics {
+            migration_pause_seconds,
+            migration_phase_seconds,
+            migration_total,
+            migration_bytes_copied,
+            migration_catchup_rounds,
+            migration_held_requests,
+            standby_lag_seconds,
             registry: r,
             tasks_total,
             task_phase_seconds,
@@ -651,11 +706,14 @@ impl Metrics {
             async_finished_total,
             async_failed_evicted_total,
             instance_keepalive_total,
+            dispatch_runtime_switch_total,
+            dispatch_to_start_seconds,
             service_requests_total,
             service_duration_seconds,
             _gauge_vec: None,
             opts,
             service_traffic: Mutex::new(ServiceTraffic::default()),
+            phase_hists: Default::default(),
             sched_seen: Mutex::new([(0, 0); 3]),
         }))
     }
@@ -686,14 +744,13 @@ impl Metrics {
         if let Outcome::Rejected(reason) = outcome {
             self.admission_rejects_total.with_label_values(&[reason.reason()]).inc();
         }
-        for (phase, d) in [
-            ("queue", timings.queue),
-            ("wait_runtime", timings.wait_runtime),
-            ("init", timings.init),
-            ("exec", timings.exec),
-        ] {
-            self.task_phase_seconds
-                .with_label_values(&[k, phase])
+        let hists = &self.phase_hists[kind.idx()];
+        for (i, d) in [timings.queue, timings.wait_runtime, timings.init, timings.exec]
+            .into_iter()
+            .enumerate()
+        {
+            hists[i]
+                .get_or_init(|| self.task_phase_seconds.with_label_values(&[k, PHASES[i]]))
                 .observe(d.as_secs_f64());
         }
         if let (Some(requests), Some(durations)) = (&self.service_requests_total, &self.service_duration_seconds) {

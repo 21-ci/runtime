@@ -154,15 +154,23 @@ impl DelayedStore for SqliteQueueStore {
 
     async fn lease(&self, now_ms: i64, lease: Duration, max: usize) -> Result<Vec<(ServiceId, DelayedItem)>> {
         let until = now_ms + lease.as_millis() as i64;
+        let inactive = self.inactive.clone();
         self.db
             .call(move |c| {
+                let held = inactive.lock();
                 let tx = c.transaction_with_behavior(TransactionBehavior::Immediate)?;
                 let due: Vec<(String, String, i64, i64, i64, Vec<u8>)> = {
-                    let mut stmt = tx.prepare_cached(
+                    let excluded = vec!["?"; held.len()].join(",");
+                    let sql = format!(
                         "SELECT service_id, id, gen, run_at, attempts, payload FROM delayed \
-                         WHERE run_at <= ?1 AND leased_until <= ?1 ORDER BY run_at LIMIT ?2",
-                    )?;
-                    let rows = stmt.query_map(params![now_ms, max as i64], |r| {
+                         WHERE run_at <= ? AND leased_until <= ? AND service_id NOT IN ({excluded}) \
+                         ORDER BY run_at LIMIT ?"
+                    );
+                    let mut values = vec![rusqlite::types::Value::Integer(now_ms); 2];
+                    values.extend(held.iter().map(|s| rusqlite::types::Value::Text(s.to_string())));
+                    values.push(rusqlite::types::Value::Integer(i64::try_from(max).unwrap_or(i64::MAX)));
+                    let mut stmt = tx.prepare(&sql)?;
+                    let rows = stmt.query_map(rusqlite::params_from_iter(values), |r| {
                         Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
                     })?;
                     rows.collect::<rusqlite::Result<_>>()?

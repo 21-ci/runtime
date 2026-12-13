@@ -1,0 +1,65 @@
+# 3-node cluster E2E (tests/e2e/cluster.sh): n1 + n2 voters, n3 witness, on a fixed-IP bridge.
+# Image: tests/e2e/cluster.Dockerfile, built from target/release/{rt,21ci} (cluster.sh does the build).
+# Ports are published on loopback only: n<i> control 1808<i>, invoke 1809<i>.
+name: rt-cluster-e2e
+
+x-node: &node
+  image: ${RT_CLUSTER_IMAGE:-rt-cluster-e2e:dev}
+  init: true
+  environment: &env
+    RT_ROOT_TOKEN: ${RT_ROOT_TOKEN:?set RT_ROOT_TOKEN}
+    RT_MASTER_KEY: ${RT_MASTER_KEY:?set RT_MASTER_KEY}
+    RT_LOG: ${RT_LOG:-info}
+    RT__NODE__DATA_DIR: /data
+    RT__LISTENERS__PUBLIC: 0.0.0.0:8080
+    RT__LISTENERS__INTERNAL: unix:/data/rt.sock
+    RT__LISTENERS__CONTROL: 0.0.0.0:8081
+    RT__LISTENERS__METRICS: 0.0.0.0:9090
+    RT__SECURITY__REQUIRE_V8_SANDBOX: "false"
+    RT__CLUSTER__PEER_LISTEN: 0.0.0.0:7946
+    RT__CLUSTER__HEARTBEAT_MS: ${RT_HEARTBEAT_MS:-500}
+    RT__CLUSTER__ELECTION_TIMEOUT_MS: ${RT_ELECTION_TIMEOUT_MS:-4000}
+    RT_API: http://127.0.0.1:8081
+    RT_KEY: ${RT_ROOT_TOKEN}
+  volumes:
+    - ./rt.e2e.toml:/etc/rt/rt.toml:ro
+  stop_grace_period: 10s
+
+services:
+  n1:
+    <<: *node
+    hostname: n1
+    environment:
+      <<: *env
+      RT__CLUSTER__ADVERTISE_ADDR: 172.30.0.11:7946
+    volumes: [./rt.e2e.toml:/etc/rt/rt.toml:ro, n1-data:/data]
+    ports: ["127.0.0.1:18081:8081", "127.0.0.1:18091:8080"]
+    networks: { rtc: { ipv4_address: 172.30.0.11 } }
+  n2:
+    <<: *node
+    hostname: n2
+    environment:
+      <<: *env
+      RT__CLUSTER__ADVERTISE_ADDR: 172.30.0.12:7946
+    volumes: [./rt.e2e.toml:/etc/rt/rt.toml:ro, n2-data:/data]
+    ports: ["127.0.0.1:18082:8081", "127.0.0.1:18092:8080"]
+    networks: { rtc: { ipv4_address: 172.30.0.12 } }
+  n3:
+    <<: *node
+    hostname: n3
+    environment:
+      <<: *env
+      RT__CLUSTER__ADVERTISE_ADDR: 172.30.0.13:7946
+    volumes: [./rt.e2e.toml:/etc/rt/rt.toml:ro, n3-data:/data]
+    ports: ["127.0.0.1:18083:8081", "127.0.0.1:18093:8080"]
+    networks: { rtc: { ipv4_address: 172.30.0.13 } }
+
+networks:
+  rtc:
+    ipam:
+      config: [{ subnet: 172.30.0.0/24 }]
+
+volumes:
+  n1-data:
+  n2-data:
+  n3-data:
