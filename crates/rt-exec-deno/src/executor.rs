@@ -939,6 +939,8 @@ async fn run_task_as(
         warmup,
     } = run;
 
+    let dispatch_entered = Instant::now();
+    rt_obs::observe_dispatch(metrics.as_deref(), "deno");
     // 1. context (before the isolate: a kept isolate is checked against the current env)
     let host_cfg = host.config_for(&spec).await;
     let slug = spec.slug.clone();
@@ -968,6 +970,11 @@ async fn run_task_as(
         Some(id) if !warmup => take_kept(&cfg, &shared, metrics.as_deref(), id, &handle, limit_bytes).await,
         _ => None,
     };
+    let instance_source = if kept.as_ref().is_some_and(|i| i.reuse.uses > 0) {
+        "reuse"
+    } else {
+        "fresh"
+    };
     let mut iso = match kept {
         Some(i) => i,
         None => match fresh_isolate(&cfg, &shared, metrics.as_deref()) {
@@ -987,6 +994,13 @@ async fn run_task_as(
         return Outcome::Killed(KillReason::Oom);
     }
     iso.loader.attach(prepared.clone());
+    if !warmup {
+        if let Some(m) = metrics.as_deref() {
+            m.dispatch_to_start_seconds
+                .with_label_values(&["deno", instance_source])
+                .observe(dispatch_entered.elapsed().as_secs_f64());
+        }
+    }
     if !warmup {
         iso.reuse.uses += 1;
     }

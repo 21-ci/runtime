@@ -16,7 +16,10 @@ samples="$out.cpu"; : >"$samples"
 ) &
 sampler=$!
 "$@" >"$out" 2>"$out.err"
+status=$?
+echo "$status" >"$out.exit"
 kill "$sampler" 2>/dev/null; wait "$sampler" 2>/dev/null
 cat "$out"
 echo
 awk 'BEGIN{n=0;s=0;m=0} {n++; s+=$1; if ($1>m) m=$1} END{printf "@@CPU %d %d\n", n ? s/n : 0, m}' "$samples"
+exit "$status"

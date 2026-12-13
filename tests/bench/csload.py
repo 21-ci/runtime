@@ -1,105 +1,101 @@
 #!/usr/bin/env python3
-"""Context-switch load client (tests/bench/run.sh), stdlib only, runs on the load box.
-
-Each request goes to a uniformly random service `/s/<prefix><i>/` (i in 0..n-1) over a pool of
-keep-alive HTTP/1.1 connections, and is classified from the node's `server-timing` header:
-
-  cold_disk   wait_runtime > 0: the prepared runtime was not in T1 (RAM), the task waited for the
-              T2 (disk) load. In the `random` mode every artifact was already built by the warm pass.
-  hot_fresh   wait_runtime = 0, init >= --init-ms: T1 hit, a new isolate evaluated the module.
-  hot_reuse   wait_runtime = 0, init <  --init-ms: T1 hit on a kept (reused) isolate.
-  cold_scratch  `--mode first`: every service hit exactly once, in random order, right after a lazy
-              deploy: the request waits for the build (T3 -> T2 -> T1).
-
-Usage:
-  csload.py --host H --port P --prefix cs- --n 1000 --conc 50 --secs 30 --mode random --out f.json
-  csload.py ... --mode first          # one request per service (cold from scratch)
-Prints and writes a JSON summary: rps, status counts, errors, per-class latency percentiles (ms),
-wait_runtime / init percentiles per class, and the client's own CPU seconds.
-"""
+"""Closed-loop service churn / logical Deno-WASM switching. Raw failures are retained."""
 import argparse
 import asyncio
 import json
 import random
-import re
-import resource
+import statistics
 import time
-
-TIMING = re.compile(r"(queue|wait_runtime|init|exec);dur=([0-9.]+)")
+from pathlib import Path
+from analysis import summarize
+from manifest import capture
+from hdrlog import write_sample
 
 
 def pct(xs, p):
-    if not xs:
-        return None
-    xs = sorted(xs)
-    return round(xs[min(len(xs) - 1, int(p / 100.0 * len(xs)))], 3)
+    return sorted(xs)[min(len(xs)-1, int(p * len(xs)))] if xs else None
 
 
 async def request(conn, host, port, path, timeout):
     reader, writer = conn
     writer.write(f"GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: rt-bench-cs\r\n\r\n".encode())
+    await writer.drain()
     head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout)
     lines = head.decode("latin-1").split("\r\n")
-    status = int(lines[0].split(" ", 2)[1])
-    hdr = {}
-    for line in lines[1:]:
-        if ":" in line:
-            k, v = line.split(":", 1)
-            hdr[k.strip().lower()] = v.strip()
+    status = int(lines[0].split()[1])
+    hdr = dict((k.strip().lower(), v.strip()) for k, v in (line.split(":", 1) for line in lines[1:] if ":" in line))
     if "content-length" in hdr:
-        await asyncio.wait_for(reader.readexactly(int(hdr["content-length"])), timeout)
+        body = await asyncio.wait_for(reader.readexactly(int(hdr["content-length"])), timeout)
     elif hdr.get("transfer-encoding", "").lower() == "chunked":
+        chunks = []
         while True:
             size = int((await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout)).split(b";")[0], 16)
-            await asyncio.wait_for(reader.readexactly(size + 2), timeout)
-            if size == 0:
+            if not size:
+                while await asyncio.wait_for(reader.readuntil(b"\r\n"), timeout) != b"\r\n":
+                    pass
                 break
+            chunks.append(await asyncio.wait_for(reader.readexactly(size), timeout))
+            await asyncio.wait_for(reader.readexactly(2), timeout)
+        body = b"".join(chunks)
     else:
         raise ConnectionError("response without length")
-    return status, hdr, hdr.get("connection", "").lower() == "close"
+    return status, hdr, body
 
 
-async def worker(a, paths, deadline, rec):
-    conn = None
-    while True:
-        if a.mode == "first":
-            if not paths:
-                return
-            path = paths.pop()
-        else:
-            if time.monotonic() >= deadline:
-                break
-            path = f"/s/{a.prefix}{random.randrange(a.n)}/"
-        t0 = time.perf_counter()
-        try:
-            if conn is None:
-                conn = await asyncio.wait_for(asyncio.open_connection(a.host, a.port), a.timeout)
-            status, hdr, close = await request(conn, a.host, a.port, path, a.timeout)
-            ms = (time.perf_counter() - t0) * 1000
-            st = dict((k, float(v)) for k, v in TIMING.findall(hdr.get("server-timing", "")))
-            rec.append((ms, status, st.get("wait_runtime"), st.get("init")))
-            if close:
-                conn[1].close()
+async def worker(a, lane, repeat, deadline, paths, raw, hdrlog, origin_ns):
+    rng = random.Random(a.seed + repeat * 1000003 + lane)
+    conn, previous, previous_end, seq = None, None, None, 0
+    cell = f"{a.mode}-{a.same_runtime}" if a.mode == "same" else a.mode
+    rows = []
+    try:
+        while time.monotonic() < deadline:
+            if a.mode == "first":
+                if not paths:
+                    break
+                path, kind = paths.pop(), "deno"
+            elif a.mode in ("alternate", "blocks", "mix", "same"):
+                kind = ("deno" if (seq // a.block_size) % 2 == 0 else "wasm") if a.mode == "blocks" else ("deno" if seq % 2 == 0 else "wasm")
+                if a.mode == "mix":
+                    kind = "wasm" if rng.random() < a.mix_p else "deno"
+                if a.mode == "same":
+                    kind = a.same_runtime
+                path = f"/s/{a.wasm_prefix if kind == 'wasm' else a.prefix}{rng.randrange(a.n)}/"
+            else:
+                kind, path = "deno", f"/s/{a.prefix}{rng.randrange(a.n)}/"
+            if a.path:
+                path = a.path
+            begin = time.perf_counter_ns()
+            status, error, headers = None, None, {}
+            try:
+                if conn is None:
+                    conn = await asyncio.wait_for(asyncio.open_connection(a.host, a.port), a.timeout)
+                status, headers, body = await request(conn, a.host, a.port, path, a.timeout)
+                if a.validate_body and body != b"ok\n":
+                    error = "body_mismatch"
+                if headers.get("connection", "").lower() == "close":
+                    conn[1].close()
+                    conn = None
+            except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError) as exc:
+                error = type(exc).__name__
+                if conn:
+                    conn[1].close()
                 conn = None
-        except Exception as e:  # noqa: BLE001 -- every failure is counted, the run goes on
-            rec.append(((time.perf_counter() - t0) * 1000, type(e).__name__, None, None))
-            if conn is not None:
-                conn[1].close()
-            conn = None
-    if conn is not None:
-        conn[1].close()
-
-
-def classify(a, ms, status, wr, init):
-    if not isinstance(status, int):
-        return "error"
-    if a.mode == "first":
-        return "cold_scratch"
-    if wr is None:
-        return "no_timing"  # non-2xx outcomes carry no server-timing
-    if wr > 0:
-        return "cold_disk"
-    return "hot_fresh" if init is not None and init >= a.init_ms else "hot_reuse"
+            end = time.perf_counter_ns()
+            row = {"schema": 1, "repeat": repeat, "lane": lane, "request": f"{cell}:{repeat}:{lane}:{seq}",
+                   "predecessor": f"{cell}:{repeat}:{lane}:{seq-1}" if seq else None, "pair": f"{cell}:{repeat}:{lane}:{seq // 2}",
+                   "runtime": kind, "cell": cell, "from_kind": previous, "switch": previous is not None and previous != kind,
+                   "path": path, "send_ns": begin, "body_end_ns": end, "duration_ns": end-begin,
+                   "client_gap_ns": begin-previous_end if previous_end else None,
+                   "status": status, "error": error, "task": headers.get("x-rt-task-id"),
+                   "server_timing": headers.get("server-timing"), "instance_source": "unknown"}
+            raw.write(json.dumps(row) + "\n")
+            write_sample(hdrlog, begin, end-begin, origin_ns)
+            rows.append(row)
+            previous, previous_end, seq = kind, end, seq+1
+    finally:
+        if conn:
+            conn[1].close()
+    return rows
 
 
 async def main():
@@ -107,56 +103,84 @@ async def main():
     p.add_argument("--host", required=True)
     p.add_argument("--port", type=int, required=True)
     p.add_argument("--prefix", default="cs-")
+    p.add_argument("--path", help="fixed invocation path for data/control cells")
+    p.add_argument("--wasm-prefix", default="cs-wasm-")
     p.add_argument("--n", type=int, required=True)
-    p.add_argument("--start", type=int, default=0, help="--mode first: services start..n-1 only")
+    p.add_argument("--start", type=int, default=0)
     p.add_argument("--conc", type=int, default=10)
     p.add_argument("--secs", type=float, default=30)
-    p.add_argument("--mode", choices=["random", "first"], default="random")
-    p.add_argument("--init-ms", type=float, default=0.5, help="init below this = reused isolate")
+    p.add_argument("--reps", type=int, default=3)
+    p.add_argument("--seed", type=int, default=1729)
+    p.add_argument("--mode", choices=["random", "first", "alternate", "blocks", "mix", "same"], default="random")
+    p.add_argument("--same-runtime", choices=["deno", "wasm"], default="deno")
+    p.add_argument("--block-size", type=int, default=8)
+    p.add_argument("--mix-p", type=float, default=0.5)
+    p.add_argument("--init-ms", type=float, default=0.5, help="compatibility only; timing never proves reuse")
     p.add_argument("--timeout", type=float, default=60)
-    p.add_argument("--out")
+    p.add_argument("--validate-body", action="store_true")
+    p.add_argument("--controls", action="store_true", help="paired D-only/W-only control windows before each mixed repetition")
+    p.add_argument("--out", default="csload.json")
     a = p.parse_args()
+    if min(a.n, a.conc, a.secs, a.reps, a.block_size) <= 0 or not 0 <= a.mix_p <= 1:
+        p.error("positive n/conc/secs/reps/block-size and 0 <= mix-p <= 1 required")
+    out = Path(a.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    rawdir = out.with_suffix(".raw")
+    rawdir.mkdir(exist_ok=False)
+    (rawdir / "manifest.json").write_text(json.dumps(capture(vars(a)), indent=2))
+    runs = []
+    for repeat in range(a.reps):
+        paths = [f"/s/{a.prefix}{i}/" for i in range(a.start, a.n)]
+        random.Random(a.seed+repeat).shuffle(paths)
+        controls = {}
+        if a.controls:
+            from copy import copy
+            for runtime in ("deno", "wasm"):
+                control = copy(a)
+                control.mode, control.same_runtime = "same", runtime
+                control_begin = time.monotonic()
+                control_origin = time.perf_counter_ns()
+                with (rawdir / f"control-{runtime}-{repeat}.jsonl").open("w") as raw, (rawdir / f"control-{runtime}-{repeat}.hlog").open("w") as hdr:
+                    hdr.write('#[Histogram log format version 1.3]\n"StartTimestamp","Interval_Length","Interval_Max","Interval_Compressed_Histogram"\n')
+                    control_lanes = await asyncio.gather(*(worker(control, lane, repeat, control_begin+a.secs, [], raw, hdr, control_origin) for lane in range(a.conc)))
+                latencies = [r["duration_ns"]/1e6 for lane in control_lanes for r in lane if r["status"] == 200 and r["error"] is None]
+                controls[runtime] = {"p50_ms": pct(latencies, .5), "successful": len(latencies)}
+        begin = time.monotonic()
+        origin_ns = time.perf_counter_ns()
+        with (rawdir / f"requests-{repeat}.jsonl").open("w") as raw, (rawdir / f"latency-{repeat}.hlog").open("w") as hdr:
+            hdr.write('#[Histogram log format version 1.3]\n"StartTimestamp","Interval_Length","Interval_Max","Interval_Compressed_Histogram"\n')
+            lanes = await asyncio.gather(*(worker(a, lane, repeat, begin+a.secs, paths, raw, hdr, origin_ns) for lane in range(a.conc)))
+        wall = time.monotonic()-begin
+        rows = [r for lane in lanes for r in lane]
+        ok = [r for r in rows if r["status"] is not None and 200 <= r["status"] < 300 and r["error"] is None]
+        ms = [r["duration_ns"]/1e6 for r in ok]
+        switched = [r["duration_ns"]/1e6 for r in ok if r["switch"]]
+        same = [r["duration_ns"]/1e6 for r in ok if r["from_kind"] == r["runtime"]]
+        statuses = {}
+        for r in rows:
+            key = r["error"] or str(r["status"])
+            statuses[key] = statuses.get(key, 0)+1
+        paired_deltas = [r["duration_ns"]/1e6-controls[r["runtime"]]["p50_ms"] for r in ok if r["switch"] and controls.get(r["runtime"], {}).get("p50_ms") is not None]
+        run = {"repeat": repeat, "requests": len(rows), "successful": len(ok), "status": statuses,
+               "wall_s": wall, "rps": len(rows)/wall, "goodput": len(ok)/wall,
+               "p50_ms": pct(ms, .5), "p99_ms": pct(ms, .99),
+               "switch_delta_ms": statistics.median(paired_deltas) if paired_deltas else (statistics.median(switched)-statistics.median(same) if switched and same else None),
+               "controls": controls,
+               "logical_switches_per_second": sum(r["switch"] for r in ok)/wall,
+               "directions": {direction: {"n": len(values), "p50_ms": pct(values, .5)} for direction in ("deno->wasm", "wasm->deno") for values in [[r["duration_ns"]/1e6 for r in ok if f'{r["from_kind"]}->{r["runtime"]}' == direction]]},
+               "logical_switches_offered": sum(r["switch"] for r in rows),
+               "logical_switches_completed": sum(r["switch"] for r in ok),
+               "instance_source": {"unknown": len(rows)},
+               "all": {"p50": pct(ms, .5), "p90": pct(ms, .9), "p99": pct(ms, .99), "p999": pct(ms, .999)}}
+        (rawdir / f"run-{repeat}.json").write_text(json.dumps(run, indent=2))
+        runs.append(run)
+    stats = summarize(runs)
+    result = {**runs[-1], "mode": a.mode, "n": a.n, "conc": a.conc, "classes": {}, "runs": runs, "statistics": stats,
+              "rps": stats["rps"]["median"],
+              "all": {key: statistics.median([r["all"][key] for r in runs if r["all"][key] is not None]) if any(r["all"][key] is not None for r in runs) else None for key in ("p50", "p90", "p99", "p999")}}
+    out.write_text(json.dumps(result, indent=2))
+    print(json.dumps(result, indent=2))
 
-    paths = [f"/s/{a.prefix}{i}/" for i in range(a.start, a.n)]
-    random.shuffle(paths)
-    rec = []
-    t0 = time.monotonic()
-    ru0 = resource.getrusage(resource.RUSAGE_SELF)
-    await asyncio.gather(*(worker(a, paths, t0 + a.secs, rec) for _ in range(a.conc)))
-    wall = time.monotonic() - t0
-    ru1 = resource.getrusage(resource.RUSAGE_SELF)
-    cpu = (ru1.ru_utime - ru0.ru_utime) + (ru1.ru_stime - ru0.ru_stime)
 
-    statuses, classes = {}, {}
-    for ms, status, wr, init in rec:
-        statuses[str(status)] = statuses.get(str(status), 0) + 1
-        c = classes.setdefault(classify(a, ms, status, wr, init), {"ms": [], "wr": [], "init": []})
-        c["ms"].append(ms)
-        if wr is not None:
-            c["wr"].append(wr)
-        if init is not None:
-            c["init"].append(init)
-    allms = [r[0] for r in rec if isinstance(r[1], int)]
-    out = {
-        "mode": a.mode, "n": a.n, "conc": a.conc, "wall_s": round(wall, 2), "requests": len(rec),
-        "rps": round(len(rec) / wall, 1) if wall else 0, "status": statuses,
-        "client_cpu_pct": round(100 * cpu / wall, 1) if wall else 0,
-        "all": {k: pct(allms, q) for k, q in (("p50", 50), ("p90", 90), ("p99", 99), ("p999", 99.9))},
-        "classes": {
-            k: {
-                "count": len(v["ms"]), "share_pct": round(100 * len(v["ms"]) / len(rec), 2),
-                **{q: pct(v["ms"], x) for q, x in (("p50", 50), ("p90", 90), ("p99", 99), ("p999", 99.9))},
-                "wait_runtime_p50": pct(v["wr"], 50), "wait_runtime_p99": pct(v["wr"], 99),
-                "init_p50": pct(v["init"], 50), "init_p99": pct(v["init"], 99),
-            }
-            for k, v in sorted(classes.items())
-        },
-    }
-    s = json.dumps(out, indent=1)
-    if a.out:
-        with open(a.out, "w") as f:
-            f.write(s)
-    print(s)
-
-
-asyncio.run(main())
+if __name__ == "__main__":
+    asyncio.run(main())

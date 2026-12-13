@@ -36,6 +36,14 @@ export PATH="$HOME/.cargo/bin:$PATH"
 if [[ "${SMOKE:-0}" == 1 ]]; then
   CONCS="${CONCS:-2}" SECS="${SECS:-3}" CS_CAL="${CS_CAL:-20}" CS_LEVELS="${CS_LEVELS:-20 40}"
 fi
+REPS="${REPS:-3}"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --reps) REPS="$2"; shift 2 ;;
+    *) echo "unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+[[ "$REPS" =~ ^[1-9][0-9]*$ ]] || { echo "--reps must be positive" >&2; exit 2; }
 SCENARIOS="${SCENARIOS:-data cs}"
 CATS="${CATS:-read write rw}"
 COMBOS="${COMBOS:-sql kv blob sql+kv sql+blob blob+kv sql+kv+blob}"
@@ -49,21 +57,22 @@ LOAD_IP="${LOAD_IP:-195.201.39.153}"
 SUT_IP="${SUT_IP:-2.29.181.252}"
 P="${PORT:-39080}"
 OUT="${OUT:-/root/bench-results/$(date +%F)/run-$(date +%H%M%S)}"
-NODE_DIR="/root/bench-node"
-OHA=/root/bench-bin/oha
-LB=/root/bench
+NODE_DIR="$(mktemp -d /root/bench-node-XXXXXXXX)"
+LB="/root/bench-$(basename "$NODE_DIR")"
 
 if [[ "${BUILD:-0}" == 1 ]]; then
   (cd "$REPO" && CARGO_TARGET_DIR=/root/tgt-bench cargo build --release -j4 -p rt-server --bin rt)
   RT_BIN="${RT_BIN:-/root/tgt-bench/release/rt}"
 fi
 RT_BIN="${RT_BIN:-$REPO/target/release/rt}"
+export RT_BIN
 for b in jq curl python3 iptables openssl "$RT_BIN"; do command -v "$b" >/dev/null || { echo "missing $b" >&2; exit 1; }; done
 lb() { ssh -o BatchMode=yes -o ConnectTimeout=10 "$LOAD" "$@"; }
 lb true || { echo "cannot ssh $LOAD (run with ssh -A)" >&2; exit 1; }
 
 mkdir -p "$OUT/raw"
-rm -rf "$NODE_DIR"; mkdir -p "$NODE_DIR/data" "$NODE_DIR/etc"
+mkdir -p "$NODE_DIR/data" "$NODE_DIR/etc"
+python3 "$HERE/manifest.py" --reps "$REPS" >"$OUT/manifest.json"
 cp "$HERE/rt.bench.toml" "$NODE_DIR/etc/rt.toml"
 cp "$HERE/rt.bench.toml" "$OUT/rt.toml"
 TOKEN="$(openssl rand -hex 32)"
@@ -80,7 +89,7 @@ teardown() {
   iptables -D "${FW_DROP[@]}" 2>/dev/null
   if [[ -n "$NODE" ]]; then kill "$NODE" 2>/dev/null; wait "$NODE" 2>/dev/null; fi
   [[ -f "$NODE_DIR/node.log" ]] && cp "$NODE_DIR/node.log" "$OUT/node.log"
-  rm -rf "$NODE_DIR"
+  # Keep run-owned state for failed-run forensics; never clear a shared fixed directory.
   echo "teardown: firewall rules removed, node stopped; results in $OUT"
 }
 trap teardown EXIT
@@ -111,12 +120,12 @@ export API TKEY
 deploy() {  # deploy SLUG FILE COMPILE(lazy|eager)
   local id
   id="$(curl -sS --max-time 60 -H "Authorization: Bearer $TKEY" -X POST "$API/v1/services" -H 'Content-Type: application/json' \
-        -d "{\"slug\":\"$1\",\"runtime\":\"deno\",\"limits\":{\"cpu_ms\":5000,\"wall_ms\":60000,\"memory_mb\":128}}" | jq -r .id)"
+        -d "{\"slug\":\"$1\",\"runtime\":\"${4:-deno}\",\"limits\":{\"cpu_ms\":5000,\"wall_ms\":60000,\"memory_mb\":128}}" | jq -r .id)"
   [[ "$id" == svc_* ]] || { echo "create $1 failed: $id" >&2; return 1; }
   local r try
   for try in $(seq 50); do  # the node caps concurrent uploads (429 rate_limited): back off and retry
     r="$(curl -sS --max-time 300 -w ' %{http_code}' -H "Authorization: Bearer $TKEY" \
-      -X POST "$API/v1/services/$id/versions?activate=1&compile=$3" -H 'Content-Type: application/typescript' \
+      -X POST "$API/v1/services/$id/versions?activate=1&compile=$3" -H "Content-Type: ${5:-application/typescript}" \
       --data-binary "@$2")"
     [[ "$r" =~ \ 429$ ]] || break
     sleep "0.$((RANDOM % 9 + 1))"
@@ -134,9 +143,11 @@ wait200() {  # wait200 PATH
   echo "$1 never answered 200 (last $code)" >&2; curl -s -D - --max-time 20 "$INV$1" >&2; tail -20 "$NODE_DIR/node.log" >&2; return 1
 }
 
-# Load-box files (only /root/bench and /root/bench-bin are used there).
-lb "mkdir -p $LB && test -x $OHA" || { echo "load box: $OHA missing" >&2; exit 1; }
+# Each run owns a unique directory on the load box.
+lb "mkdir -p $LB"
 lb "cat > $LB/csload.py" <"$HERE/csload.py"
+for module in manifest.py analysis.py hdrlog.py; do lb "cat > $LB/$module" <"$HERE/$module"; done
+lb "python3 $LB/manifest.py" >"$OUT/load-manifest.json"
 lb "cat > $LB/loadrun.sh && chmod +x $LB/loadrun.sh" <"$HERE/loadrun.sh"
 
 # ------------------------------------------------------------------ measured run
@@ -162,11 +173,22 @@ run_load() {  # run_load SCENARIO CONC KIND(oha|cs) ARGS... ; KIND oha: URL ; KI
   local tag="${name//[^a-zA-Z0-9_+-]/_}-c$c" raw resp cpu
   raw="$OUT/raw/$tag"
   sampler_start "$raw.sut"
+  local args="--n $1 --mode random"
   if [[ "$kind" == oha ]]; then
-    resp="$(lb "$LB/loadrun.sh $LB/out.json $OHA --no-tui --output-format json -z ${SECS}s -c $c -t 60s '$1'")" || true
-  else
-    resp="$(lb "$LB/loadrun.sh $LB/out.json python3 $LB/csload.py --host $SUT_IP --port $P --n $1 --conc $c --secs $SECS --mode random --init-ms $CS_INIT_MS")" || true
+    args="--n 1 --mode random --path '${1#"$PUB"}'"
+  elif [[ "$kind" == switch ]]; then
+    args="--n ${CS_SWITCH_N:-1} --prefix cs-switch- --wasm-prefix cs-wasm- --mode $1 --controls --validate-body --block-size ${CS_BLOCK_SIZE:-8} --mix-p ${CS_MIX_P:-0.5}"
   fi
+  local status=0
+  curl -fsS "$MET/metrics" >"$raw.metrics-before"
+  resp="$(lb "$LB/loadrun.sh $LB/$tag.stdout python3 $LB/csload.py --host $SUT_IP --port $P $args --conc $c --secs $SECS --reps $REPS --out $LB/$tag.json")" || status=$?
+  echo "$status" >"$raw.exit"
+  curl -fsS "$MET/metrics" >"$raw.metrics-after"
+  python3 "$HERE/shares.py" "$raw.metrics-before" "$raw.metrics-after" >"$raw.shares.json"
+  scp -q -r "$LOAD:$LB/$tag.raw" "$OUT/raw/"
+  for suffix in stdout.err stdout.cpu stdout.exit; do
+    scp -q "$LOAD:$LB/$tag.$suffix" "$raw.$suffix"
+  done
   kill "$SAMPLER" 2>/dev/null; wait "$SAMPLER" 2>/dev/null || true
   cpu="$(grep '^@@CPU' <<<"$resp" | tail -1)"
   grep -v '^@@CPU' <<<"$resp" >"$raw.json"
@@ -174,18 +196,6 @@ run_load() {  # run_load SCENARIO CONC KIND(oha|cs) ARGS... ; KIND oha: URL ; KI
   read -r savg speak srss < <(awk '{n++; s+=$2; if ($2>m) m=$2; if ($3>r) r=$3} END {printf "%d %d %d\n", n ? s/n : 0, m, r}' "$raw.sut")
   local bound=no; [[ "$lpeak" =~ ^[0-9]+$ && "$lpeak" -gt 90 ]] && bound=yes
   local row
-  if [[ "$kind" == oha ]]; then
-    row="$(jq -r --arg s "$name" --arg c "$c" --arg secs "$SECS" '
-      def ms: if . == null then "" else (. * 1000 * 100 | round / 100 | tostring) end;
-      ((.statusCodeDistribution // {}) | to_entries) as $sc
-      | ((.errorDistribution // {}) | to_entries | map(select(.key != "aborted due to deadline"))) as $er
-      | [$s, $c, $secs, (.summary.requestsPerSec * 10 | round / 10 | tostring),
-         (.latencyPercentiles.p50 | ms), (.latencyPercentiles.p90 | ms), (.latencyPercentiles.p99 | ms), (.latencyPercentiles["p99.9"] | ms),
-         (([$sc[].value] | add // 0) + ([$er[].value] | add // 0) | tostring),
-         ([$sc[] | select(.key | startswith("2") | not) | "\(.key)x\(.value)"] + [$er[] | "\(.key[0:40] | gsub("[,;]"; " "))x\(.value)"] | join(" ") | if . == "" then "0" else . end)]
-      | join(",")' "$raw.json" 2>/dev/null)" || row="$name,$c,$SECS,,,,,,,unparsable oha output"
-    row="$row,$savg,$speak,$srss,${lavg},${lpeak},$bound,"
-  else
     row="$(jq -r --arg s "$name" --arg c "$c" --arg secs "$SECS" '
       [$s, $c, $secs, (.rps | tostring), (.all.p50 | tostring), (.all.p90 | tostring), (.all.p99 | tostring), (.all.p999 | tostring),
        (.requests | tostring),
@@ -194,7 +204,6 @@ run_load() {  # run_load SCENARIO CONC KIND(oha|cs) ARGS... ; KIND oha: URL ; KI
     local classes
     classes="$(jq -r '[.classes | to_entries[] | "\(.key) \(.value.share_pct)% p50=\(.value.p50) p99=\(.value.p99) wr_p50=\(.value.wait_runtime_p50) init_p50=\(.value.init_p50)"] | join(" | ")' "$raw.json" 2>/dev/null || true)"
     row="$row,$savg,$speak,$srss,${lavg},${lpeak},$bound,\"$classes\""
-  fi
   echo "$row" >>"$CSV"
   echo "$row"
 }
@@ -232,7 +241,8 @@ cs_deploy_to() {  # deploy cs-<CS_DEPLOYED..N-1> (lazy: the first request builds
   echo "deployed cs-$from..cs-$((n - 1)) in $((SECONDS - t0)) s"
   # cold from scratch: every new service's first-ever request (build + T1 load + new isolate)
   local resp
-  resp="$(lb "$LB/loadrun.sh $LB/out.json python3 $LB/csload.py --host $SUT_IP --port $P --prefix cs- --n $n --start $from --conc 8 --mode first")"
+  resp="$(lb "$LB/loadrun.sh $LB/first-$from-$n.stdout python3 $LB/csload.py --host $SUT_IP --port $P --prefix cs- --n $n --start $from --conc 8 --mode first --reps 1 --secs 3600 --out $LB/first-$from-$n.json")"
+  scp -q -r "$LOAD:$LB/first-$from-$n.raw" "$OUT/raw/"
   grep -v '^@@CPU' <<<"$resp" >"$OUT/raw/cs-first-$from-$n.json"
   echo "cold_scratch cs-$from..$((n - 1)): $(jq -c '{rps, status, classes}' "$OUT/raw/cs-first-$from-$n.json")"
   CS_DEPLOYED=$n
@@ -300,6 +310,20 @@ PY
   done
 }
 
+scenario_cs-switch() {
+  local fixture="$HERE/svc/cs-switch-wasm"
+  CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/root/tgt-BenchRes}" cargo build --manifest-path "$fixture/Cargo.toml" --target wasm32-wasip2 --release -j4
+  local wasm="${CARGO_TARGET_DIR:-/root/tgt-BenchRes}/wasm32-wasip2/release/rt_bench_switch_wasm.wasm"
+  for i in $(seq 0 $((${CS_SWITCH_N:-1} - 1))); do
+    deploy "cs-switch-$i" "$HERE/svc/cs-switch.ts" eager
+    deploy "cs-wasm-$i" "$wasm" eager wasm application/wasm
+    wait200 "/s/cs-switch-$i/"
+    wait200 "/s/cs-wasm-$i/"
+  done
+  for c in $CONCS; do
+    for mode in blocks alternate mix; do run_load "cs-switch/$mode" "$c" switch "$mode"; done
+  done
+}
 for s in $SCENARIOS; do "scenario_$s"; done
 
 # ------------------------------------------------------------------ markdown summary

@@ -842,6 +842,8 @@ async fn run_task(a: Args) -> Outcome {
         cpu_budget,
         ..
     } = cx;
+    let dispatch_entered = Instant::now();
+    rt_obs::observe_dispatch(metrics.as_deref(), "wasm");
     let switch = interrupter.register(task);
     let unregister = Unregister {
         interrupter: interrupter.clone(),
@@ -1021,6 +1023,11 @@ async fn run_task(a: Args) -> Outcome {
         }
     };
     let mut store = store;
+    if let Some(m) = metrics.as_deref() {
+        m.dispatch_to_start_seconds
+            .with_label_values(&["wasm", if uses > 1 { "reuse" } else { "fresh" }])
+            .observe(dispatch_entered.elapsed().as_secs_f64());
+    }
     let init = t_init.elapsed();
     if let Some(m) = &metrics {
         m.wasm_instantiate_seconds.observe(init.as_secs_f64());

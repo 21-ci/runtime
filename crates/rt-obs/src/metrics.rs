@@ -95,6 +95,8 @@ pub mod names {
     pub const ASYNC_FINISHED_TOTAL: &str = "rt_async_finished_total";
     pub const ASYNC_FAILED_EVICTED_TOTAL: &str = "rt_async_failed_evicted_total";
     pub const INSTANCE_KEEPALIVE_TOTAL: &str = "rt_instance_keepalive_total";
+    pub const DISPATCH_RUNTIME_SWITCH_TOTAL: &str = "rt_dispatch_runtime_switch_total";
+    pub const DISPATCH_TO_START_SECONDS: &str = "rt_dispatch_to_start_seconds";
 
     // Opt-in (`metrics.per_service`).
     pub const SERVICE_REQUESTS_TOTAL: &str = "rt_service_requests_total";
@@ -168,6 +170,8 @@ pub const NODE_METRIC_NAMES: &[&str] = &[
     names::ASYNC_FINISHED_TOTAL,
     names::ASYNC_FAILED_EVICTED_TOTAL,
     names::INSTANCE_KEEPALIVE_TOTAL,
+    names::DISPATCH_RUNTIME_SWITCH_TOTAL,
+    names::DISPATCH_TO_START_SECONDS,
 ];
 
 /// Registration options.
@@ -270,6 +274,8 @@ pub struct Metrics {
     pub async_finished_total: IntCounterVec, // condition = success|retries_exhausted|event_age_exceeded|unreadable
     pub async_failed_evicted_total: IntCounter,
     pub instance_keepalive_total: IntCounterVec, // kind = deno|wasm, outcome = kept|handoff|disposed|reused|expired|shed|evicted|pooled|refused_<reason>
+    pub dispatch_runtime_switch_total: IntCounterVec, // from, to; consecutive executor entries on one Machine thread
+    pub dispatch_to_start_seconds: HistogramVec, // runtime, source=fresh|reuse; executor entry to instance ready
     // Opt-in per-service
     pub service_requests_total: Option<IntCounterVec>, // service, status_class
     pub service_duration_seconds: Option<HistogramVec>, // service
@@ -495,6 +501,18 @@ impl Metrics {
             &["kind", "outcome"],
         )?;
 
+        let dispatch_runtime_switch_total = counter_vec(
+            &r,
+            DISPATCH_RUNTIME_SWITCH_TOTAL,
+            "Runtime changes between consecutive executor entries on the same Machine thread; not OS context switches",
+            &["from", "to"],
+        )?;
+        let dispatch_to_start_seconds = hist_vec(
+            &r,
+            DISPATCH_TO_START_SECONDS,
+            "Executor entry to acquired instance ready; excludes scheduler queueing",
+            &["runtime", "source"],
+        )?;
         let (service_requests_total, service_duration_seconds) = if opts.per_service {
             (
                 Some(counter_vec(
@@ -582,6 +600,12 @@ impl Metrics {
             async_finished_total.with_label_values(&[condition]).inc_by(0);
         }
         for kind in ["deno", "wasm"] {
+            for source in ["fresh", "reuse"] {
+                dispatch_to_start_seconds.with_label_values(&[kind, source]);
+            }
+            dispatch_runtime_switch_total
+                .with_label_values(&[kind, if kind == "deno" { "wasm" } else { "deno" }])
+                .inc_by(0);
             for outcome in ["kept", "handoff", "disposed", "reused", "expired", "shed"] {
                 instance_keepalive_total.with_label_values(&[kind, outcome]).inc_by(0);
             }
@@ -654,6 +678,8 @@ impl Metrics {
             async_finished_total,
             async_failed_evicted_total,
             instance_keepalive_total,
+            dispatch_runtime_switch_total,
+            dispatch_to_start_seconds,
             service_requests_total,
             service_duration_seconds,
             _gauge_vec: None,
