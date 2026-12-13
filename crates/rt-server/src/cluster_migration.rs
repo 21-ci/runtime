@@ -386,7 +386,7 @@ impl MigrationRuntime {
         tokio::spawn(async move {
             let result = this.drive(&id, recovery).await;
             if let Err(e) = result {
-                tracing::warn!(migration=%id,code=e.code,"migration coordinator failed");
+                tracing::warn!(migration=%id,code=e.code,error=%e.message,"migration coordinator failed");
                 if this.node.is_fenced_leader() {
                     if let Some(m) = this.node.migration_authority().migration(&id) {
                         if m.state.can_abort()

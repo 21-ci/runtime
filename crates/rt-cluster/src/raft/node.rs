@@ -136,8 +136,15 @@ impl RaftNode {
 
     /// Replicate a command; resolves once it is committed and applied locally on the leader.
     pub async fn propose(&self, cmd: RaftCommand) -> Result<(), ClusterError> {
+        let migration = matches!(&cmd, RaftCommand::Migration { .. });
         let resp = self.raft.client_write(cmd).await.map_err(write_err)?;
-        resp.data.into_result()
+        resp.data.into_result()?;
+        if migration {
+            // Peer operations consume committed ownership immediately; do not leave
+            // their followers waiting for the periodic commit-index heartbeat.
+            self.raft.trigger().heartbeat().await.map_err(internal)?;
+        }
+        Ok(())
     }
 
     /// Leader only: bring `node` in as a raft member (voters and witnesses vote, replicas only learn) and

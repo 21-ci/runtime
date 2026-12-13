@@ -562,7 +562,20 @@ async fn handler(
     else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let known = runtime.node.migration_authority().migration(&mid);
+    // A successful leader proposal guarantees local application, not application
+    // on this peer. Never execute an operation against an older ownership revision.
+    let known = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let known = runtime.node.migration_authority().migration(&mid);
+            if known.as_ref().is_some_and(|m| m.revision >= requested.revision) {
+                return known;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten();
     let Some(m) = known else {
         return (
             StatusCode::CONFLICT,
