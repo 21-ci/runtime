@@ -57,6 +57,62 @@ fn add(sm: &mut StateMachine, id: &str, role: NodeRole, priority: u8) {
     .expect("add node must succeed");
 }
 
+#[test]
+fn placement_targets_require_live_non_witness_members_and_survive_snapshot() {
+    use rt_cluster::raft::migration::MigrationCommand;
+    use rt_types::migration::ServicePlacement;
+    use rt_types::ServiceId;
+
+    let mut sm = StateMachine::default();
+    add(&mut sm, "a", NodeRole::Voter, 50);
+    add(&mut sm, "b", NodeRole::Voter, 50);
+    add(&mut sm, "witness", NodeRole::Witness, 50);
+    for (id, state) in [("draining", NodeState::Draining), ("left", NodeState::Left)] {
+        let mut member = node(id, NodeRole::Voter, 50);
+        member.state = state;
+        sm.apply(RaftCommand::AddNode { node: member }).unwrap();
+    }
+    sm.apply(RaftCommand::BumpEpoch { leader: "a".into() }).unwrap();
+    let service = ServiceId::new();
+    let placement = ServicePlacement {
+        service,
+        primary: "a".into(),
+        standbys: vec!["b".into()],
+        gen: 0,
+        pinned: false,
+    };
+    for target in ["missing", "witness", "draining", "left"] {
+        let mut rejected = placement.clone();
+        rejected.standbys.push(target.into());
+        let before = sm.clone();
+        let error = sm
+            .apply(RaftCommand::Migration {
+                change: MigrationCommand::Configure {
+                    placement: rejected,
+                    expected_generation: 0,
+                },
+            })
+            .unwrap_err();
+        if target == "missing" {
+            assert!(matches!(error, ClusterError::UnknownNode(id) if id == target));
+        } else {
+            assert!(matches!(error, ClusterError::Invalid(code) if code == "invalid_target"));
+        }
+        assert_eq!(sm, before);
+    }
+    sm.apply(RaftCommand::Migration {
+        change: MigrationCommand::Configure {
+            placement: placement.clone(),
+            expected_generation: 0,
+        },
+    })
+    .unwrap();
+    assert_eq!(sm.migrations().placement(service), Some(placement.clone()));
+    let restored = StateMachine::restore(&sm.snapshot()).unwrap();
+    assert_eq!(restored.migrations().placement(service), Some(placement));
+    assert_eq!(restored, sm);
+}
+
 // ---------- membership ----------
 
 #[test]

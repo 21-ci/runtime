@@ -142,6 +142,137 @@ fn source_resumption_requires_quorum_abort_authorization() {
 }
 
 #[test]
+fn placement_configuration_fences_changes_and_pinned_migrations() {
+    let service = ServiceId::new();
+    let mut a = MigrationAuthority::default();
+    let mut placement = ServicePlacement {
+        service,
+        primary: "a".into(),
+        standbys: vec!["b".into(), "c".into()],
+        gen: 0,
+        pinned: true,
+    };
+    let configure = |placement: ServicePlacement, expected_generation| MigrationCommand::Configure {
+        placement,
+        expected_generation,
+    };
+    a.apply(configure(placement.clone(), 0), Some("a")).unwrap();
+    assert_eq!(a.placements(), [placement.clone()]);
+    let before = a.clone();
+    assert!(matches!(
+        a.apply(MigrationCommand::Start { migration: pending(service) }, Some("a")),
+        Err(ClusterError::Invalid(code)) if code == "service_pinned"
+    ));
+    assert!(a.apply(configure(placement.clone(), 1), Some("a")).is_err());
+    let mut stale = placement.clone();
+    stale.gen = 1;
+    assert!(a.apply(configure(stale, 0), Some("a")).is_err());
+    let mut wrong_owner = placement.clone();
+    wrong_owner.primary = "b".into();
+    assert!(a.apply(configure(wrong_owner, 0), Some("a")).is_err());
+    assert_eq!(a, before);
+
+    placement.pinned = false;
+    a.apply(configure(placement.clone(), 0), Some("a")).unwrap();
+    a.apply(
+        MigrationCommand::Start {
+            migration: pending(service),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    let before = a.clone();
+    assert!(matches!(
+        a.apply(configure(placement, 0), Some("a")),
+        Err(ClusterError::Invalid(code)) if code == "migration_in_progress"
+    ));
+    assert_eq!(a, before);
+}
+
+#[test]
+fn progress_is_revisioned_and_terminal_migrations_reject_updates() {
+    let service = ServiceId::new();
+    let mut a = MigrationAuthority::default();
+    a.apply(
+        MigrationCommand::Start {
+            migration: pending(service),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    let progress = MigrationProgress {
+        bytes_copied: 256,
+        bytes_total: 1024,
+        lag_bytes: 32,
+        lag_ms: 5,
+    };
+    let update = |expected_revision| MigrationCommand::Progress {
+        id: "migration-test".into(),
+        expected_revision,
+        progress: progress.clone(),
+        now_ms: 10,
+    };
+    a.apply(update(0), Some("a")).unwrap();
+    let m = a.migration("migration-test").unwrap();
+    assert_eq!(m.progress, progress);
+    assert_eq!((m.revision, m.updated_at), (1, 10));
+    let before = a.clone();
+    assert!(a.apply(update(0), Some("a")).is_err());
+    assert_eq!(a, before);
+    a.apply(
+        MigrationCommand::Transition {
+            id: m.id,
+            expected_revision: m.revision,
+            state: MigrationState::Failed,
+            now_ms: 11,
+            pause_ms: Some(17),
+            error: Some("copy failed".into()),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    let m = a.migration("migration-test").unwrap();
+    assert_eq!(m.pause_ms, Some(17));
+    assert_eq!(m.error.as_deref(), Some("copy failed"));
+    assert_eq!((m.revision, m.updated_at), (2, 11));
+    assert!(a.active_migrations().is_empty());
+    let before = a.clone();
+    assert!(a.apply(update(2), Some("a")).is_err());
+    assert_eq!(a, before);
+    assert_eq!(a.migrations(service), [m]);
+    assert!(a.migrations(ServiceId::new()).is_empty());
+}
+
+#[test]
+fn migration_history_keeps_the_twenty_newest_in_deterministic_order() {
+    let service = ServiceId::new();
+    let mut a = MigrationAuthority::default();
+    for index in 0..23 {
+        let mut m = pending(service);
+        m.id = format!("migration-{index:02}");
+        m.started_at = index / 2;
+        a.apply(MigrationCommand::Start { migration: m.clone() }, Some("a"))
+            .unwrap();
+        a.apply(
+            MigrationCommand::Transition {
+                id: m.id,
+                expected_revision: 0,
+                state: MigrationState::Failed,
+                now_ms: 20,
+                pause_ms: None,
+                error: None,
+            },
+            Some("a"),
+        )
+        .unwrap();
+    }
+    let ids: Vec<_> = a.migrations(service).into_iter().map(|m| m.id).collect();
+    let expected: Vec<_> = (3..23).rev().map(|index| format!("migration-{index:02}")).collect();
+    assert_eq!(ids, expected);
+    assert!(a.active_migrations().is_empty());
+}
+
+#[test]
 fn competing_migration_and_stale_revision_leave_state_unchanged() {
     let service = ServiceId::new();
     let mut a = MigrationAuthority::default();
