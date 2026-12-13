@@ -164,7 +164,7 @@ async fn pair() -> (Host, Host) {
                 .await
                 .unwrap()
                 .iter()
-                .any(|node| node.id == b.adapter.node_id)
+                .any(|node| node.id == b.adapter.node_id && node.state == rt_types::cluster::NodeState::Up)
                 && b.runtime.node.leader_id().is_some()
             {
                 break;
@@ -221,6 +221,12 @@ async fn coordinator_copies_data_queue_and_handoff_then_fences_source() {
     let (a, b) = pair().await;
     let service = a.service().await;
     a.runtime.data.pragma(service, "user_version").await.unwrap();
+    let objects = a.runtime.data.blob_objects_dir(service);
+    tokio::fs::create_dir_all(&objects).await.unwrap();
+    let blob_name = "a-b-c";
+    tokio::fs::write(objects.join(&blob_name), b"migration blob")
+        .await
+        .unwrap();
     a.runtime
         .queue
         .enqueue(service, NewMessage::new(bytes::Bytes::from_static(b"queued")))
@@ -277,7 +283,97 @@ async fn coordinator_copies_data_queue_and_handoff_then_fences_source() {
         "committed"
     );
     assert_eq!(a.adapter.placement_status().await.unwrap()["items"][0]["gen"], 1);
+    assert_eq!(
+        tokio::fs::read(b.runtime.data.blob_objects_dir(service).join(&blob_name))
+            .await
+            .unwrap(),
+        b"migration blob"
+    );
+    let rollback = a
+        .runtime
+        .control(Some(service), MigrationAction::Rollback(m.id.clone()))
+        .await
+        .unwrap();
+    let rollback_id = rollback["id"].as_str().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let record = a.runtime.record(service, rollback_id).unwrap();
+            if record.state.terminal() {
+                assert_eq!(record.state, MigrationState::Committed, "{record:?}");
+                break;
+            }
+            a.runtime.spawn(rollback_id.to_owned(), true);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        a.runtime.node.migration_authority().placement(service).unwrap().primary,
+        m.from
+    );
+    assert!(a.adapter.admit_service(service).await.is_ok());
+    assert!(b.adapter.admit_service(service).await.is_err());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn follower_replication_reports_only_verified_generations() {
+    let (a, b) = pair().await;
+    let service = a.service().await;
+    a.runtime.data.pragma(service, "user_version").await.unwrap();
+    let svc = a
+        .runtime
+        .meta
+        .get_service(TenantScope::Operator, service)
+        .await
+        .unwrap()
+        .unwrap();
+    let services = Arc::new(ArcSwap::from_pointee(HashMap::from([(service, Arc::new(svc))])));
+    b.adapter.services.set(services.clone()).ok().unwrap();
+    let task = tokio::spawn(run_replication(
+        b.adapter.clone(),
+        b.runtime.data.clone(),
+        services,
+        b.runtime.meta.clone(),
+        b.runtime.artifacts.clone(),
+        Arc::new(|| Box::pin(async {})),
+    ));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let reports = a.adapter.placement_status().await.unwrap();
+            if reports["items"][0]["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["node"] == b.adapter.node_id && item["status"] == "data_synced_cold")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        b.runtime
+            .meta
+            .get_service(TenantScope::Operator, service)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    b.adapter.is_warm.set(Arc::new(|_| true)).ok().unwrap();
+    let reports = a.adapter.placement_status().await.unwrap();
+    assert!(
+        reports["items"][0]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["node"] == b.adapter.node_id && item["status"] == "cached_ready")
+    );
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_aborts_before_flip_and_restores_admission() {
     let (a, b) = pair().await;
@@ -391,11 +487,13 @@ async fn placement_configuration_and_dry_run_validate_without_starting() {
         .control(Some(service), request(b.adapter.node_id.clone()))
         .await
         .unwrap();
-    assert!(check["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|check| check["ok"] == true));
+    assert!(
+        check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|check| check["ok"] == true)
+    );
     assert_eq!(
         runtime.control(Some(service), MigrationAction::List).await.unwrap()["items"],
         json!([])
@@ -468,6 +566,50 @@ async fn peer_authorization_and_transfer_errors() {
             .await
             .status(),
         StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        b.runtime
+            .operation(
+                &m,
+                "handoff",
+                &json!({"state":base64::engine::general_purpose::STANDARD.encode(b"wrong")})
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "migration_handoff_failed"
+    );
+    assert_eq!(
+        b.runtime
+            .operation(
+                &m,
+                "handoff",
+                &json!({"state":base64::engine::general_purpose::STANDARD.encode(vec![0; CHUNK + 1])})
+            )
+            .await
+            .unwrap_err()
+            .code,
+        "migration_handoff_oversize"
+    );
+    assert_eq!(
+        b.runtime
+            .operation(&m, "handoff", &json!({"state":"!"}))
+            .await
+            .unwrap_err()
+            .code,
+        "migration_store_error"
+    );
+    assert_eq!(
+        b.runtime
+            .operation(&m, "unrecognized", &json!({}))
+            .await
+            .unwrap_err()
+            .code,
+        "migration_peer_route_not_found"
+    );
+    assert_eq!(
+        a.runtime.operation(&m, "release", &json!({})).await.unwrap_err().code,
+        "placement_changed"
     );
     assert_eq!(
         b.runtime.operation(&m, "activate", &json!({})).await.unwrap_err().code,
