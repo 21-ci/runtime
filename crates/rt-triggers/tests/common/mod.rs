@@ -478,6 +478,7 @@ impl rt_triggers::ScheduleTaskFactory for RecordingScheduleFactory {
                     schedule_id: schedule.id,
                     scheduled_time_ms,
                     payload: schedule.payload.clone(),
+                    cron: None,
                 }))
                 .finish(),
         )

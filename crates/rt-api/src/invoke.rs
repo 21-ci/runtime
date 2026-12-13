@@ -774,6 +774,10 @@ async fn invoke(
     // 5. header hygiene
     let mut headers = guest_headers(&parts.headers, internal, strip_authorization, &route.base_path, client);
     keep_guest_authorization(&mut headers, |v| is_key_bearer(v) || is_root_bearer(v, &*s.auth));
+    // The guest sees the public host (its `req.url` and `Host`), not a placeholder.
+    if let Ok(v) = HeaderValue::from_str(&host) {
+        headers.insert(header::HOST, v);
+    }
     if upgrade {
         // The guest decides on the upgrade: it must see that one was offered.
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));

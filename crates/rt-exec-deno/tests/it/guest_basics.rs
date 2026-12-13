@@ -131,6 +131,7 @@ fn scheduled_spec(trigger: Trigger, id: ScheduleId, payload: serde_json::Value) 
             schedule_id: id,
             scheduled_time_ms: 1_700_000_000_000,
             payload,
+            cron: None,
         }))
         .finish()
 }

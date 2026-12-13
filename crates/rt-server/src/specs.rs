@@ -334,6 +334,10 @@ impl ScheduleTaskFactory for Specs {
             schedule_id: schedule.id,
             scheduled_time_ms,
             payload: schedule.payload.clone(),
+            cron: match &schedule.kind {
+                ScheduleKind::Cron { expr, .. } => Some(expr.clone()),
+                ScheduleKind::Interval { .. } => None,
+            },
         });
         Some(self.spec(&entry, &svc, trigger, payload, None))
     }

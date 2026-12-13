@@ -530,9 +530,7 @@ impl DenoExecutor {
                 let migration_floor = s.migration_services.get(&t.id.service).copied().unwrap_or(0);
                 let missing = target_of(&self.cfg, &t.id).max(migration_floor)
                     > s.warm.len_of(&t.id) + s.warming.get(key).copied().unwrap_or(0);
-                ((migration_floor > 0 || t.floor_eligible && t.knobs.reuse_isolates)
-                    && missing
-                    && now >= t.retry_at)
+                ((migration_floor > 0 || t.floor_eligible && t.knobs.reuse_isolates) && missing && now >= t.retry_at)
                     .then(|| (*key, t.id, t.prepared.clone(), t.limits, t.knobs, t.slug.clone()))
             })
         };
@@ -724,7 +722,11 @@ fn build_payload(
                 req.uri.to_string()
             } else {
                 let pq = req.uri.path_and_query().map_or("/", |p| p.as_str());
-                format!("http://{host}{pq}")
+                let scheme = match req.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+                    Some("https") => "https",
+                    _ => "http",
+                };
+                format!("{scheme}://{host}{pq}")
             };
             let has_body = !matches!(req.method, http::Method::GET | http::Method::HEAD);
             let headers = header_pairs(&req.headers);
@@ -744,6 +746,7 @@ fn build_payload(
                 "scheduleId": ev.schedule_id.to_string(),
                 "scheduledTime": ev.scheduled_time_ms,
                 "payload": ev.payload,
+                "cron": ev.cron,
             });
         }
         Payload::Delayed(ev) => {

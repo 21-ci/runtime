@@ -138,6 +138,64 @@ impl Checker<'_> {
     }
 }
 
+/// Config files that are JSONC by convention (comments and trailing commas allowed).
+fn is_jsonc_config(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name == "tsconfig.json" || name == "jsconfig.json" || name.ends_with(".jsonc") || {
+        name.starts_with("tsconfig.") && name.ends_with(".json")
+    }
+}
+
+/// JSONC -> JSON: drop `//` and `/* */` comments and trailing commas outside strings. Comments
+/// become spaces so error positions stay put.
+fn strip_jsonc(src: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(src.len());
+    let (mut i, mut in_str) = (0, false);
+    while i < src.len() {
+        let c = src[i];
+        if in_str {
+            out.push(c);
+            if c == b'\\' && i + 1 < src.len() {
+                out.push(src[i + 1]);
+                i += 1;
+            } else if c == b'"' {
+                in_str = false;
+            }
+        } else if c == b'"' {
+            in_str = true;
+            out.push(c);
+        } else if c == b'/' && src.get(i + 1) == Some(&b'/') {
+            while i < src.len() && src[i] != b'\n' {
+                out.push(b' ');
+                i += 1;
+            }
+            continue;
+        } else if c == b'/' && src.get(i + 1) == Some(&b'*') {
+            out.extend_from_slice(b"  ");
+            i += 2;
+            while i < src.len() && !(src[i] == b'*' && src.get(i + 1) == Some(&b'/')) {
+                out.push(if src[i] == b'\n' { b'\n' } else { b' ' });
+                i += 1;
+            }
+            out.extend_from_slice(b"  ");
+            i += 2;
+            continue;
+        } else if c == b'}' || c == b']' {
+            // a trailing comma: the last non-space byte written is `,`
+            if let Some(pos) = out.iter().rposition(|b| !b.is_ascii_whitespace()) {
+                if out[pos] == b',' {
+                    out[pos] = b' ';
+                }
+            }
+            out.push(c);
+        } else {
+            out.push(c);
+        }
+        i += 1;
+    }
+    out
+}
+
 pub(crate) fn deno(limits: &UploadLimits, sdks: &BTreeSet<String>, upload: &Upload) -> Result<Validated, VErr> {
     let ex = extract::extract(Some(&upload.content_type), &upload.body, limits)?;
     let checker = Checker {
@@ -152,7 +210,12 @@ pub(crate) fn deno(limits: &UploadLimits, sdks: &BTreeSet<String>, upload: &Uplo
     for (path, content) in &ex.files {
         let media = analyze_media(path);
         if media == MediaType::Json {
-            if let Err(e) = serde_json::from_slice::<serde_json::Value>(content) {
+            let parsed = if is_jsonc_config(path) {
+                serde_json::from_slice::<serde_json::Value>(&strip_jsonc(content))
+            } else {
+                serde_json::from_slice::<serde_json::Value>(content)
+            };
+            if let Err(e) = parsed {
                 diags.push(diag(
                     path,
                     e.line() as u32,
@@ -327,4 +390,18 @@ pub(crate) fn check_component(bytes: &[u8]) -> Result<WasmInfo, VErr> {
         imports,
         exports,
     })
+}
+
+#[cfg(test)]
+mod jsonc_tests {
+    use super::*;
+
+    #[test]
+    fn jsonc_config_comments_and_trailing_commas_parse_but_strings_are_kept() {
+        let src = b"{\n // c\n \"a\": \"x // not a comment, \\\" ,]\", /* b */\n \"l\": [1, 2,],\n}";
+        let v: serde_json::Value = serde_json::from_slice(&strip_jsonc(src)).expect("valid");
+        assert_eq!(v["a"], "x // not a comment, \" ,]");
+        assert_eq!(v["l"], serde_json::json!([1, 2]));
+        assert!(is_jsonc_config("sub/tsconfig.json") && !is_jsonc_config("data.json"));
+    }
 }

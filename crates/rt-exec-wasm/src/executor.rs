@@ -1951,6 +1951,7 @@ mod guest_request_tests {
             schedule_id: ScheduleId::from_u128(9),
             scheduled_time_ms: 42,
             payload: serde_json::json!({"k": 1}),
+            cron: None,
         };
         let id = ev.schedule_id.to_string();
         let (parts, json) = synth(

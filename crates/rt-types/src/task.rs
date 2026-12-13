@@ -166,6 +166,9 @@ pub struct ScheduledEvent {
     /// Scheduled (not actual) time, Unix ms.
     pub scheduled_time_ms: i64,
     pub payload: serde_json::Value,
+    /// The cron expression of a cron schedule (`controller.cron`); `None` for an interval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cron: Option<String>,
 }
 
 /// Payload of a one-off schedule fire (`event.id`, `event.scheduledAt`, `event.payload`).

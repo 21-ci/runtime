@@ -171,6 +171,7 @@ fn ac_dno_24_ctx_client_ip_is_set_for_the_http_trigger_only() {
                 schedule_id: id,
                 scheduled_time_ms: 1,
                 payload: json!(null),
+                cron: None,
             }))
             .finish();
         let v = read(h.run(sched, &p).await.outcome).await.json();

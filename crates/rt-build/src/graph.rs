@@ -254,6 +254,7 @@ pub(crate) async fn build_deno(
                 Resolved::Remote(u) => (u.to_string(), Some((u, Origin::Remote))),
                 Resolved::Generated { url, source } => (url.to_string(), Some((url, Origin::Generated(source)))),
                 Resolved::Local(u) => {
+                    let u = resolve_extensionless(u, &ex.files);
                     let found = url_path(&u).is_some_and(|p| ex.files.contains_key(&p));
                     if !found {
                         return Err(failure_with(
@@ -341,6 +342,27 @@ fn sdk_shim(spec: &str, cx: &BuildCx) -> Option<Result<Resolved, String>> {
             "unknown sdk `{spec}`: no operator SDK of that name is published"
         )),
     })
+}
+
+/// Node-style extensionless resolution of a local import: `./foo` -> `./foo.{ts,tsx,js,jsx,mjs,mts}`
+/// or `./foo/index.*`. An exact file in the upload wins; no match leaves the URL unchanged.
+fn resolve_extensionless(u: Url, files: &BTreeMap<String, Bytes>) -> Url {
+    const EXTS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "mts"];
+    let Some(path) = url_path(&u) else { return u };
+    if files.contains_key(&path) {
+        return u;
+    }
+    let base = path.trim_end_matches('/');
+    let candidates = EXTS
+        .iter()
+        .map(|e| format!("{base}.{e}"))
+        .chain(EXTS.iter().map(|e| format!("{base}/index.{e}")));
+    for c in candidates {
+        if files.contains_key(&c) {
+            return file_url(&c);
+        }
+    }
+    u
 }
 
 fn resolve_dep(
