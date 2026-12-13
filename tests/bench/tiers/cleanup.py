@@ -48,11 +48,6 @@ for run in sorted((root/a.tier).glob('*')):
 if errors: raise SystemExit('; '.join(errors))
 if os.getenv('REMOVE_STAGE','1')=='1' and stage.exists():
     if stage==pathlib.Path('/') or not (stage/'versions.json').is_file() or not (stage/'SHA256SUMS').is_file(): raise SystemExit('refusing unrecognised stage directory')
-    # Never remove binaries while an existing process still maps them.
-    for proc in pathlib.Path('/proc').glob('[0-9]*'):
-        try:
-            if pathlib.Path(os.readlink(proc/'exe')).is_relative_to(stage): raise SystemExit('staged executable still active: '+proc.name)
-        except (FileNotFoundError,PermissionError): pass
     ownership=stage/'ownership.json'
     if ownership.exists():
         for image in json.loads(ownership.read_text()).get('installed_images',[]):
@@ -61,6 +56,19 @@ if os.getenv('REMOVE_STAGE','1')=='1' and stage.exists():
                 used=subprocess.check_output(['docker','ps','-a','-q','--filter','ancestor='+image],text=True).strip()
                 if used: raise SystemExit('installed image is now shared; refusing removal: '+image)
                 subprocess.run(['docker','image','rm',image],check=True,stdout=subprocess.DEVNULL)
+    daemon=pathlib.Path('/opt/bench/dockerd.pid')
+    if daemon.exists():
+        pid=int(daemon.read_text())
+        try: exe=pathlib.Path(os.readlink(f'/proc/{pid}/exe'))
+        except FileNotFoundError: exe=None
+        if exe==stage/'docker/dockerd':
+            subprocess.run(['systemctl','stop','compare-tiers-docker.service'],check=True)
+            subprocess.run(['systemctl','reset-failed','compare-tiers-docker.service'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    # Never remove binaries while another process still maps them.
+    for proc in pathlib.Path('/proc').glob('[0-9]*'):
+        try:
+            if pathlib.Path(os.readlink(proc/'exe')).is_relative_to(stage): raise SystemExit('staged executable still active: '+proc.name)
+        except (FileNotFoundError,PermissionError): pass
     archive=root/'installation-evidence';archive.mkdir(exist_ok=True)
     for name in ['versions.json','SHA256SUMS','ownership.json']:
         if (stage/name).exists(): shutil.copy2(stage/name,archive/name)

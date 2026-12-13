@@ -105,6 +105,12 @@ not during it. SIGKILL/power-loss requires operator-owned PID/firewall recovery.
   Cluster cleanup deletes only journaled `tiers-<random>-*` service IDs and confirms
   404s; interrupted cleanup resumes from append-only deletion receipts.
 
+For an authorized OCI standalone run, `run-small.sh` stops only that node's existing
+`rt.service`, uses its already-provisioned port 8080, and restarts the service on exit.
+It records the stop and the available-RAM-derived standalone cgroup cap. The dedicated
+Docker daemon can use staged static Docker binaries with `--iptables=false --bridge=none`;
+both containers use host networking, so no Docker bridge or platform package is needed.
+
 ## Existing two-node cluster
 
 Run the coordinator where control/metrics URLs are reachable (SSH-forward loopback

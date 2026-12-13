@@ -36,6 +36,12 @@ for root in a.inputs:
     if root.is_dir():
         for path in sorted(root.rglob('startup.json')):
             r=json.loads(path.read_text());lines.append(f'| {path} | {r["target"]} | {r["level"]} | {fmt(r["startup_ms"])} | {fmt(r["rss_bytes"]/1024**2 if r["rss_bytes"] is not None else None)} |')
+lines+=['','## Build identity','','| Source | Committed SHA | Binary SHA256 |','|---|---|---|']
+for root in a.inputs:
+    if root.is_dir():
+        for path in sorted(root.rglob('build.json')):
+            r=json.loads(path.read_text())
+            lines.append(f'| {path} | {r["sha"]} | {r["binary_sha256"]} |')
 lines+=['','## Creates and fresh/reuse classification','','Counts are summed across repetitions; latency values are medians of per-run class percentiles, not pooled percentiles.','Creates are Prometheus counter deltas; fresh/reuse are server-timing classifications (init threshold 0.5 ms), not interchangeable counts.','','| Tier | Target | Case | Level | Mix | c | Mode | n | Creates total | Fresh | Reuse | Cold disk | Cold scratch | Errors | No timing | Init p99 fresh/reuse ms | N/A reason / scope |','|---|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|']
 for key,rs in sorted(groups.items(),key=lambda x:str(x[0])):
     if 'na_reason' in rs[0]: continue

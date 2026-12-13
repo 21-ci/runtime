@@ -51,8 +51,12 @@ class Target:
     def enter_cgroup(self):
         if self.cgroup: (self.cgroup/'cgroup.procs').write_text(str(os.getpid()))
     def oom_kills(self):
-        if not self.cgroup: return 0
-        return int(dict(line.split() for line in (self.cgroup/'memory.events').read_text().splitlines()).get('oom_kill','0'))
+        total=int(dict(line.split() for line in (self.cgroup/'memory.events').read_text().splitlines()).get('oom_kill','0')) if self.cgroup else 0
+        if self.containers:
+            state=subprocess.run(['docker','inspect',*self.containers],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+            states=json.loads(state.stdout or '[]')
+            total+=sum(bool(c['State']['OOMKilled']) for c in states)
+        return total
     def record_process(self):
         pid=self.proc.pid
         fields=pathlib.Path(f'/proc/{pid}/stat').read_text().rsplit(')',1)[1].split()
@@ -81,10 +85,10 @@ class Target:
         suffix=str(os.getpid()); pg='tiers-pg-'+suffix; ow='tiers-ow-'+suffix; password=os.urandom(24).hex()
         self.containers=[ow,pg]; save(self.work/'containers.json',self.containers)
         versions=json.loads((STAGE/'versions.json').read_text())
-        run(['docker','run','-d','--name',pg,'-p','127.0.0.1:55439:5432','-e','POSTGRES_USER=openworkers','-e','POSTGRES_DB=openworkers','-e','POSTGRES_PASSWORD='+password,versions['postgres_image']],stdout=subprocess.DEVNULL)
+        run(['docker','run','-d','--name',pg,'--network','host','--memory','128m','--memory-swap','128m','-e','POSTGRES_USER=openworkers','-e','POSTGRES_DB=openworkers','-e','POSTGRES_PASSWORD='+password,versions['postgres_image'],'-p','55439','-h','127.0.0.1'],stdout=subprocess.DEVNULL)
         deadline=time.monotonic()+60
         while time.monotonic()<deadline:
-            if subprocess.run(['docker','exec',pg,'pg_isready','-q','-U','openworkers'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0: break
+            if subprocess.run(['docker','exec',pg,'pg_isready','-q','-p','55439','-U','openworkers'],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0: break
             time.sleep(.5)
         else: raise RuntimeError('postgres not ready')
         db=f'postgres://openworkers:{password}@127.0.0.1:55439/openworkers'
@@ -92,7 +96,7 @@ class Target:
         cli('alias','set','tiers','--db',db,'--user','tiers')
         cli('tiers','migrate'); cli('tiers','users','create','tiers','--system')
         self.ow=lambda *args: cli('tiers',*args)
-        run(['docker','run','-d','--name',ow,'--network','host','-e','DATABASE_URL='+db,'-e','WORKER_DOMAINS=tiers.local','-e',f'HTTP_ADDR=127.0.0.1:{PORT+10}','-e',f'INTERNAL_PORT={PORT+11}','-e',f'HTTPS_ADDR=127.0.0.1:{PORT+12}',versions['openworkers_image']],stdout=subprocess.DEVNULL)
+        run(['docker','run','-d','--name',ow,'--network','host',*(['--memory',str(max(128,int(os.environ['MEMORY_LIMIT_MB'])-192))+'m','--memory-swap',str(max(128,int(os.environ['MEMORY_LIMIT_MB'])-192))+'m'] if os.getenv('MEMORY_LIMIT_MB') else []),'-e','DATABASE_URL='+db,'-e','WORKER_DOMAINS=tiers.local','-e',f'HTTP_ADDR=127.0.0.1:{PORT+10}','-e',f'INTERNAL_PORT={PORT+11}','-e',f'HTTPS_ADDR=127.0.0.1:{PORT+12}',versions['openworkers_image']],stdout=subprocess.DEVNULL)
         self.container_pid=int(output(['docker','inspect','-f','{{.State.Pid}}',ow])); self.pg_pid=int(output(['docker','inspect','-f','{{.State.Pid}}',pg]))
         # Routing proxy preserves the run.sh /s/<slug>/ URLs; its CPU/RSS is included.
         self.proc=subprocess.Popen([sys.executable,str(HERE/'proxy.py'),str(PORT),str(PORT+10)],env=dict(os.environ,BIND=os.getenv('BIND','127.0.0.1')),stdout=open(self.work/'node.log','w'),stderr=subprocess.STDOUT)
@@ -125,14 +129,16 @@ class Target:
         return {'local':metrics(f'http://127.0.0.1:{PORT+2}/metrics')} if self.name.startswith('rt-') else {}
     def disk_snapshot(self):
         containers=docker_disk(self.containers)
-        return {'directory_bytes':disk(self.work),'docker':containers,'total_bytes':disk(self.work)+containers['writable_bytes']+containers['mount_bytes']}
+        directory=disk(self.work)
+        return {'directory_bytes':directory,'docker':containers,'total_bytes':directory+containers['writable_bytes']+containers['mount_bytes']}
     def stop(self):
         if self.proc and self.proc.poll() is None:
             self.proc.terminate()
             try: self.proc.wait(timeout=15)
             except subprocess.TimeoutExpired: self.proc.kill(); self.proc.wait()
         for c in self.containers:
-            subprocess.run(['docker','rm','-f','-v',c],check=True,stdout=subprocess.DEVNULL)
+            if subprocess.run(['docker','inspect',c],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL).returncode==0:
+                subprocess.run(['docker','rm','-f','-v',c],check=True,stdout=subprocess.DEVNULL)
         if self.cgroup:
             save(self.work/'cgroup-events.json',dict(line.split() for line in (self.cgroup/'memory.events').read_text().splitlines()))
             self.cgroup.rmdir()
@@ -154,7 +160,6 @@ class ClusterTarget(Target):
         save(self.work/'cluster-config.json',self.cluster.nodes)
         save(self.work/'startup.json',{'target':self.name,'level':self.n,'startup_ms':None,'rss_bytes':None,'reason':'Existing cluster is not restarted'})
     def deploy(self,slug,source):
-        self.api,_=self.cluster.leader()
         runtime='wasm' if self.name=='rt-wasm' else 'deno'
         service=self.cluster.request(self.api+'/v1/services',self.key,json.dumps({'slug':self.prefix+slug,'runtime':runtime,'limits':{'cpu_ms':5000,'wall_ms':60000,'memory_mb':128}}).encode())
         with self.journal.open('a') as journal:
@@ -285,6 +290,8 @@ def main(tier):
                 t=(ClusterTarget if clustered else Target)(name,out/f'{name}-{level}',level)
                 try:
                     t.start(); baseline=t.rss(); base_disk=disk(t.work)
+                    if os.getenv('BUILD_SHA'):
+                        save(t.work/'build.json',{'sha':os.environ['BUILD_SHA'],'binary_sha256':output(['sha256sum',STAGE/'rt']).split()[0]})
                     if name.startswith('rt-'):
                         for i in range(level):
                             source=(STAGE/'wasm'/'tiers.wasm').read_bytes() if name=='rt-wasm' else (BENCH/'svc/cs.ts').read_text().replace('__IDX__',str(i)).encode()
@@ -312,13 +319,15 @@ def main(tier):
                                 for c in concs:
                                     for rep in range(1,(1 if dry else int(os.getenv('REPS','2')))+1): measure(t,tier,out,case,1,'uniform',c,rep,load,host,3 if dry else float(os.getenv('SECS','30')),path=f'/s/{t.prefix}{slug}/')
                 except Exception as error:
-                    save(out/f'{name}-{level}-stopped.json',{'reason':str(error)})
+                    detail=('subprocess exit '+str(error.returncode)) if isinstance(error,subprocess.CalledProcessError) else str(error)
+                    if t.oom_kills(): detail='OOM: '+detail
+                    save(out/f'{name}-{level}-stopped.json',{'reason':detail})
                     with (out/'results.jsonl').open('a') as f:
-                        f.write(json.dumps({'tier':tier,'target':name,'case':'remaining-levels','level':level,'na_reason':'Target stopped: '+str(error)})+'\n')
+                        f.write(json.dumps({'tier':tier,'target':name,'case':'remaining-levels','level':level,'na_reason':'Target stopped: '+detail})+'\n')
                         if level==levels[0]:
                             for cat in ('read','write','rw'):
                                 for combo in COMBOS:
-                                    f.write(json.dumps({'tier':tier,'target':name,'case':f'data-{cat}-{combo}','level':0,'na_reason':'Target stopped before completing data matrix: '+str(error)})+'\n')
+                                    f.write(json.dumps({'tier':tier,'target':name,'case':f'data-{cat}-{combo}','level':0,'na_reason':'Target stopped before completing data matrix: '+detail})+'\n')
                     break
                 finally: t.stop()
     finally:
