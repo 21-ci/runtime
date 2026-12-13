@@ -9,7 +9,7 @@ use crate::{DenoExecutor, DenoPrepared};
 type Reply<T> = oneshot::Sender<Result<T, String>>;
 enum Command {
     Warm(Box<TaskSpec>, Arc<DenoPrepared>, usize, Reply<()>),
-    Export(ServiceRef, Reply<Option<Vec<u8>>>),
+    Export(ServiceRef, Reply<(u32, Option<Vec<u8>>)>),
     Import(ServiceRef, Arc<[u8]>, Reply<()>),
 }
 
@@ -76,18 +76,26 @@ impl DenoMigrationBridge {
         Ok(())
     }
 
-    /// Export from an executor that has evaluated this service; an untouched service has no state.
+    /// Export the state of the isolate that served the most requests on any Machine; an
+    /// untouched service has no state. Module state is per isolate, so a Machine's idle
+    /// prewarmed isolate must not shadow the one that handled the traffic.
     pub async fn migrate_out(&self, service: ServiceRef) -> Result<Option<Vec<u8>>, String> {
+        let mut replies = Vec::new();
         for machine in self.machines().await? {
             let (tx, rx) = oneshot::channel();
             machine
                 .send(Command::Export(service, tx))
                 .map_err(|_| "Deno Machine stopped")?;
-            if let Some(state) = rx.await.map_err(|_| "Deno Machine stopped")?? {
-                return Ok(Some(state));
+            replies.push(rx);
+        }
+        let mut best: Option<(u32, Option<Vec<u8>>)> = None;
+        for reply in replies {
+            let (uses, state) = reply.await.map_err(|_| "Deno Machine stopped")??;
+            if state.is_some() && best.as_ref().is_none_or(|(u, _)| uses > *u) {
+                best = Some((uses, state));
             }
         }
-        Ok(None)
+        Ok(best.and_then(|(_, state)| state))
     }
 
     /// All destination Machines restore before this future succeeds and admission reopens.
@@ -137,9 +145,9 @@ impl DenoExecutor {
                             .get(&(service.tenant, service.service))
                             .is_some_and(|t| t.id.service == service);
                         let result = if known {
-                            executor.migrate_out(service).await
+                            executor.migrate_out_ranked(service).await
                         } else {
-                            Ok(None)
+                            Ok((0, None))
                         };
                         let _ = reply.send(result);
                     }

@@ -80,14 +80,41 @@ impl DenoExecutor {
     /// Export one live module's state; no hook is different from a hook returning JSON null.
     /// The opaque envelope is capped at 1 MiB and execution at 200 ms.
     pub async fn migrate_out(&self, service: ServiceRef) -> Result<Option<Vec<u8>>, String> {
+        self.migrate_out_ranked(service).await.map(|(_, state)| state)
+    }
+
+    /// Like [`Self::migrate_out`], also returning the use count of the exported isolate. Module
+    /// state is per isolate: a freshly prewarmed isolate holds only initial state, so the
+    /// isolate that served the most requests is the one whose state is the service's live state.
+    pub async fn migrate_out_ranked(&self, service: ServiceRef) -> Result<(u32, Option<Vec<u8>>), String> {
         let template = self.migration_template(service)?;
         self.prewarm(service, 1).await?;
-        let mut iso = self.migration_take(&template).ok_or("migration isolate unavailable")?;
-        let result = self.migration_call(&mut iso, &template, Some("out"), None).await;
-        if result.is_ok() {
+        let mut isolates = Vec::new();
+        while let Some(iso) = self.migration_take(&template) {
+            isolates.push(iso);
+        }
+        if isolates.is_empty() {
+            return Err("migration isolate unavailable".to_string());
+        }
+        // First maximum in warmest-first order: ties keep the most recently used isolate.
+        let mut best = 0;
+        for (i, iso) in isolates.iter().enumerate() {
+            if iso.reuse.uses > isolates[best].reuse.uses {
+                best = i;
+            }
+        }
+        let uses = isolates[best].reuse.uses;
+        let result = self
+            .migration_call(&mut isolates[best], &template, Some("out"), None)
+            .await;
+        let failed = result.is_err();
+        // Park coldest first so the warmest isolate stays the next one a task takes.
+        let dropped = if failed { Some(isolates.swap_remove(best)) } else { None };
+        for iso in isolates.into_iter().rev() {
             self.migration_park(&template, iso);
         }
-        result
+        drop(dropped);
+        result.map(|state| (uses, state))
     }
 
     /// Restore each destination isolate once, before reopening service admission.

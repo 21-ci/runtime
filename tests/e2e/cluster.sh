@@ -278,6 +278,9 @@ mig_deploy "$WORK/migration.ts" e2e-migration
 mig_sid="$(api "$FOLLOWER" GET /v1/services | jq -er '(if type=="array" then . else .items end)[] | select(.slug=="e2e-migration") | .id')"
 mig_from="$(leader_of "$FOLLOWER")"
 mig_to="$(api "$FOLLOWER" GET /v1/cluster/nodes | jq -er --arg a "${IP[$LEADER]}:7946" '(if type=="array" then . else .items end)[] | select(.advertise_addr==$a) | .id')"
+# Module state only outlives a request in a kept isolate, so the handoff fixture needs reuse.
+api "$FOLLOWER" PATCH "/v1/services/$mig_sid" '{"deno":{"reuse_isolates":true}}' >"$MIG_OUT/reuse.json"
+[[ "$(cat "$WORK/code")" == 200 ]] || fail "enable isolate reuse: $(cat "$MIG_OUT/reuse.json")"
 mig_get() { curl -fsS --max-time 3 "http://127.0.0.1:${INV[$1]}/s/e2e-migration$2"; }
 marker="migration-$(openssl rand -hex 8)"
 
