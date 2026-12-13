@@ -935,6 +935,24 @@ impl ClusterNode {
             .is_some_and(|m| m.raft.is_leader() && m.raft.bumped_leader().as_deref() == Some(m.node_id.as_str()))
     }
 
+    /// Last locally applied quorum-committed service ownership state.
+    pub fn migration_authority(&self) -> crate::raft::migration::MigrationAuthority {
+        self.inner
+            .member
+            .load()
+            .as_ref()
+            .map_or_else(Default::default, |m| m.raft.migration_authority())
+    }
+
+    pub async fn migration_command(
+        &self,
+        change: crate::raft::migration::MigrationCommand,
+    ) -> Result<(), ClusterError> {
+        let m = self.inner.member()?;
+        m.require_leader()?;
+        m.raft.propose(RaftCommand::Migration { change }).await
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.inner.member.load().as_ref().map_or(Epoch(0), |m| m.raft.epoch())
     }

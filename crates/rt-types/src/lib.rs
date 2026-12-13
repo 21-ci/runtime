@@ -15,6 +15,7 @@ pub mod events;
 pub mod ids;
 pub mod kinds;
 pub mod limits;
+pub mod migration;
 pub mod migrations;
 pub mod mime;
 pub mod model;

@@ -37,6 +37,7 @@ pub struct StateMachine {
     leader: Option<String>,
     /// Ids of nodes that were removed or left; they can never rejoin (their certificates stay valid until expiry).
     revoked: BTreeSet<String>,
+    migrations: super::migration::MigrationAuthority,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -49,6 +50,8 @@ struct SnapshotWire {
     leader: Option<String>,
     #[serde(default)]
     revoked: BTreeSet<String>,
+    #[serde(default)]
+    migrations: super::migration::MigrationAuthority,
 }
 
 fn hex(hash: &[u8; 32]) -> String {
@@ -90,6 +93,26 @@ impl StateMachine {
     /// Apply one committed command. A rejected command leaves the state untouched.
     pub fn apply(&mut self, cmd: RaftCommand) -> Result<(), ClusterError> {
         match cmd {
+            RaftCommand::Migration { change } => {
+                use super::migration::MigrationCommand;
+                let targets: Vec<&str> = match &change {
+                    MigrationCommand::Start { migration } => vec![migration.to.as_str()],
+                    MigrationCommand::Configure { placement, .. } => {
+                        placement.standbys.iter().map(String::as_str).collect()
+                    }
+                    _ => Vec::new(),
+                };
+                for id in targets {
+                    let node = self
+                        .nodes
+                        .get(id)
+                        .ok_or_else(|| ClusterError::UnknownNode(id.to_owned()))?;
+                    if node.role == NodeRole::Witness || matches!(node.state, NodeState::Draining | NodeState::Left) {
+                        return Err(ClusterError::Invalid("invalid_target".to_owned()));
+                    }
+                }
+                self.migrations.apply(change, self.leader.as_deref())
+            }
             RaftCommand::AddNode { node } => {
                 check_priority(node.priority)?;
                 check_weight(node.weight)?;
@@ -247,6 +270,10 @@ impl StateMachine {
         self.revoked.contains(id)
     }
 
+    pub fn migrations(&self) -> &super::migration::MigrationAuthority {
+        &self.migrations
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.epoch
     }
@@ -300,6 +327,7 @@ impl StateMachine {
             epoch: self.epoch,
             leader: self.leader.clone(),
             revoked: self.revoked.clone(),
+            migrations: self.migrations.clone(),
         };
         // Plain data with string map keys: serialization cannot fail.
         serde_json::to_vec(&wire).unwrap_or_default()
@@ -322,6 +350,7 @@ impl StateMachine {
             epoch: wire.epoch,
             leader: wire.leader,
             revoked: wire.revoked,
+            migrations: wire.migrations,
         })
     }
 }

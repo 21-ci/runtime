@@ -306,6 +306,10 @@ impl SmHandle {
         self.inner.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    pub fn migration_authority(&self) -> super::migration::MigrationAuthority {
+        self.lock().sm.migrations().clone()
+    }
+
     pub fn epoch(&self) -> Epoch {
         self.lock().sm.epoch()
     }

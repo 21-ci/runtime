@@ -184,6 +184,10 @@ impl RaftNode {
         v
     }
 
+    pub fn migration_authority(&self) -> super::migration::MigrationAuthority {
+        self.sm.migration_authority()
+    }
+
     pub fn sealed_blob_store(&self) -> Option<rt_types::cluster::BlobStoreSettings> {
         self.sm.sealed_blob_store()
     }

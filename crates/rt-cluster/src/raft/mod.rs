@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ClusterError;
 
+pub mod migration;
 mod network;
 mod node;
 mod sm;
@@ -29,6 +30,9 @@ pub use store::{LogStore, SmHandle};
 /// Command replicated through the raft log.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum RaftCommand {
+    Migration {
+        change: migration::MigrationCommand,
+    },
     AddNode {
         node: NodeView,
     },
@@ -60,6 +64,7 @@ impl fmt::Display for RaftCommand {
     /// Variant name only: tokens and settings never reach logs.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let name = match self {
+            Self::Migration { .. } => "Migration",
             Self::AddNode { .. } => "AddNode",
             Self::RemoveNode { .. } => "RemoveNode",
             Self::PatchNode { .. } => "PatchNode",
