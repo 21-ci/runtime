@@ -6,6 +6,9 @@
 //! join token. `rt-server` provides the real facade; [`PeerChannel`] marks requests that arrived
 //! over the mTLS peer channel, the only ones whose `x-rt-hop` header is believed.
 
+#[path = "cluster_hold.rs"]
+pub mod hold;
+
 use std::net::IpAddr;
 use std::sync::{Arc, LazyLock};
 
