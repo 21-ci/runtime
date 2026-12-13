@@ -148,7 +148,8 @@ pub(crate) async fn placements_list(State(s): State<ApiState>, a: Auth) -> R {
     call(&s, None, MigrationAction::Placements).await
 }
 #[utoipa::path(put, path = "/v1/services/{s}/placement", tag = "cluster", params(("s" = String, Path)), request_body = Object,
-    responses((status = 200, body = Object), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope), (status = 409, body = ErrorEnvelope)))]
+    responses((status = 200, body = Object), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope),
+        (status = 409, description = "Placement conflict or not_clustered on a standalone node", body = ErrorEnvelope)))]
 pub(crate) async fn placement_put(
     State(s): State<ApiState>,
     a: Auth,
@@ -159,6 +160,14 @@ pub(crate) async fn placement_put(
     let service = crate::control::sid(&id)?;
     if b.standbys.as_ref().is_some_and(|v| v.len() > 100) {
         return Err(invalid("too many standbys"));
+    }
+    if s.cluster.view().await.mode == rt_types::cluster::ClusterMode::Single {
+        return Err(Reply(envelope(
+            StatusCode::CONFLICT,
+            "not_clustered",
+            "service placement requires a cluster".to_string(),
+            json!({}),
+        )));
     }
     let out = call(
         &s,
