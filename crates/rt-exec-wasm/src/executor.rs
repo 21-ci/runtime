@@ -881,15 +881,21 @@ async fn run_task(a: Args) -> Outcome {
     let t_init = Instant::now();
     // Keep admission through the driver's cleanup, including streamed response tails.
     // Idle instances are evicted on allocator contention below; they do not consume admission.
+    // A free permit is taken without queueing: an expired deadline is then the guest's wall
+    // timeout, not overload. Only a request that actually waited past its bound is Overloaded.
     let permit = if let Some(admission) = crate::engine::admission(&engine) {
-        let until = deadline.min(t_init.checked_add(queue_timeout).unwrap_or(deadline));
-        tokio::select! {
-            biased;
-            _ = switch.notify.notified() => return Outcome::Killed(switch.reason().unwrap_or(KillReason::Shutdown)),
-            result = tokio::time::timeout_at(tokio::time::Instant::from_std(until), admission.acquire_owned()) => {
-                match result {
-                    Ok(Ok(permit)) if Instant::now() < until => Some(permit),
-                    _ => return Outcome::Rejected(rt_types::RejectReason::Overloaded),
+        if let Ok(permit) = admission.clone().try_acquire_owned() {
+            Some(permit)
+        } else {
+            let until = deadline.min(t_init.checked_add(queue_timeout).unwrap_or(deadline));
+            tokio::select! {
+                biased;
+                _ = switch.notify.notified() => return Outcome::Killed(switch.reason().unwrap_or(KillReason::Shutdown)),
+                result = tokio::time::timeout_at(tokio::time::Instant::from_std(until), admission.acquire_owned()) => {
+                    match result {
+                        Ok(Ok(permit)) if Instant::now() < until => Some(permit),
+                        _ => return Outcome::Rejected(rt_types::RejectReason::Overloaded),
+                    }
                 }
             }
         }
@@ -1001,7 +1007,12 @@ async fn run_task(a: Args) -> Outcome {
                             continue;
                         }
                         let outcome = failure(&store, &switch, &e);
-                        handle.log_system(LogLevel::Error, format!("instantiation failed: {e:#}"));
+                        match &outcome {
+                            Outcome::Killed(reason) => {
+                                handle.log_system(LogLevel::Warn, format!("task killed: {}", reason.reason()))
+                            }
+                            _ => handle.log_system(LogLevel::Error, format!("instantiation failed: {e:#}")),
+                        }
                         store.data().logs.detach();
                         return outcome;
                     }
@@ -1195,7 +1206,8 @@ async fn forward<E>(
 /// returned (and what it wrote is forwarded) or a frame failed. `run` is polled first each round,
 /// so a guest that completes in one run takes the buffered path. After the guest returned, its
 /// body must have ended: one still open (never finished nor dropped) is
-/// [`StreamError::Unfinished`].
+/// [`StreamError::Unfinished`]. Those final drains run `unconstrained`: once the task's tokio
+/// coop budget is spent, a ready body channel would read as pending, i.e. falsely unfinished.
 ///
 /// `gate` (a request to a durable object, the output gate): `run` ends with the storage
 /// commit, and nothing of the response may leave before it. The head and the frames written so
@@ -1229,7 +1241,7 @@ where
                 if let Some((parts, mut buf)) = held.take() {
                     if let Some(body) = stream.as_mut() {
                         loop {
-                            match poll_immediate(body.frame()).await {
+                            match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                                 Some(Some(Ok(frame))) => {
                                     if let Ok(data) = frame.into_data() {
                                         if (buf.len() + data.len()) as u64 > cap {
@@ -1254,7 +1266,7 @@ where
                             let (parts, mut body) = resp.into_parts();
                             let mut buf = BodyAcc::default();
                             loop {
-                                match poll_immediate(body.frame()).await {
+                                match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                                     Some(Some(Ok(frame))) => {
                                         if let Ok(data) = frame.into_data() {
                                             if (buf.len() + data.len()) as u64 > cap {
@@ -1274,7 +1286,7 @@ where
                     }
                 } else if let Some(body) = stream.as_mut() {
                     loop {
-                        match poll_immediate(body.frame()).await {
+                        match poll_immediate(tokio::task::unconstrained(body.frame())).await {
                             Some(Some(frame)) => {
                                 if let Err(e) = forward(frame, cap, &mut streamed, sender).await {
                                     return Streamed { run: r, head, error: Some(e) };
