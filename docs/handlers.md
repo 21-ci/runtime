@@ -116,7 +116,7 @@ kept 24 h when they succeeded and 7 d when they failed; a service keeps at most 
 | Removed | `Worker`, `SharedWorker`, `SharedArrayBuffer`, `Atomics.wait/waitAsync/notify`, `ShadowRealm`, `caches`; `Deno` is reduced to `Deno.env` |
 | `WebSocket` | Outbound only (`new WebSocket("wss://…", protocols)`, WHATWG events, `binaryType`), through the same egress guard as `fetch`: one of the task's fetches, received bytes count against the egress quota, closed when the task ends. An `error` event carries `.code` (`egress_denied`, `egress_timeout`, `egress_upstream`, `egress_limit`, `egress_quota`) |
 | `console.*` | goes to the service logs (`console.debug/log/info/warn/error` = levels); ≤ 1,000 lines per task, message ≤ 10,000 chars |
-| Imports | relative files; `std:kv` `std:sql` `std:sqlite` (also `bun:sqlite`) `std:blob` `std:queue` `std:pubsub` `std:stream` `std:services` `std:platform` `std:log` `std:secrets` `std:lock` `std:schedule` `std:sockets` `std:durable`; operator `sdk:<name>`; `npm:` / `jsr:` / allowlisted `https:` (resolved **at build**, via `build.npm_cdn`); an `rt.json` import map is applied first. Anything else is `422` at deploy, and a runtime import outside the bundle fails with `module_not_in_bundle` |
+| Imports | relative files; `std:kv` `std:sql` `std:sqlite` (also `bun:sqlite`) `std:blob` `std:assets` `std:queue` `std:pubsub` `std:stream` `std:services` `std:platform` `std:log` `std:secrets` `std:lock` `std:schedule` `std:sockets` `std:durable`; operator `sdk:<name>`; `npm:` / `jsr:` / allowlisted `https:` (resolved **at build**, via `build.npm_cdn`); an `rt.json` import map is applied first. Anything else is `422` at deploy, and a runtime import outside the bundle fails with `module_not_in_bundle` |
 | Egress | `fetch` goes through the SSRF guard: public internet only (loopback, private ranges, metadata addresses denied; ports 25/465/587 denied by default). Failures reject with a `TypeError` whose message is a code: `egress_denied`, `egress_limit` (fetches per task), `egress_too_large`, `egress_quota`, `egress_timeout`, `egress_dns`, `egress_upstream` |
 | Env / secrets | `Deno.env.get(name)` (`undefined` if unset), `.has(name)`, `.toObject()`; `set` / `delete` throw; reads throw `env_unavailable` if the env could not be fetched. Env (readable through the API) and secrets (write-only, AES-256-GCM at rest) appear together; names `[A-Z_][A-Z0-9_]*`, `RT_` reserved, ≤ 100 entries, values ≤ 32 KB. Changes apply to the next task. `std:secrets` reads only the secret values (table below) |
 
@@ -275,6 +275,15 @@ What differs from `std:sql`: the authorizer, `sqlite3_limit`s, result caps (10,0
 | `blob.list({ prefix?, cursor?, limit? })` | `{ objects: [{ key, size, contentType }], cursor: string \| null }` |
 
 Key ≤ 1 KB, object ≤ 100 MB (plan). Codes: `blob_key_too_large`, `storage_quota`, `validation_failed`. Storage (KV + SQL + blobs) is capped by `plan.storage_mb`.
+
+### `std:assets`: the version's own static files
+
+| Call | Result |
+|---|---|
+| `assets.get(path)` | `{ path, contentType, size, bytes: Uint8Array } \| null`; exact path (`/index.html`) |
+| `assets.fetch(request)` | `Response`: `GET`/`HEAD`; `/dir/` → `/dir/index.html`, `/about` → `/about.html` or `/about/index.html`; `404` if absent, `405` for other methods |
+
+Reads the manifest of the version that runs the request (the `[assets]` directory), so it works with `run_worker_first`: the handler decides, then `return assets.fetch(request)`. `[assets] not_found_handling`, `_headers` and `_redirects` are not applied here. Codes: `validation_failed` (path must start with `/`), `unavailable`. WASM guests do not have it yet.
 
 ### `std:queue`, `std:services`, `std:platform`
 

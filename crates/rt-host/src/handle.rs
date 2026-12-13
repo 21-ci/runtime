@@ -122,6 +122,8 @@ pub struct HostServices {
     pubsub: Option<Arc<dyn PubsubBus>>,
     /// The node's stream log (`std:stream`); `None`: every call is `unavailable`.
     streams: Option<Arc<dyn StreamBus>>,
+    /// The node's static assets (`std:assets`); `None`: every read is `unavailable`.
+    assets: Option<(Arc<rt_store::AssetStore>, Arc<rt_store::SqliteMetaStore>)>,
 }
 
 impl HostServices {
@@ -131,7 +133,14 @@ impl HostServices {
             locks: LockTable::new(),
             pubsub: None,
             streams: None,
+            assets: None,
         }
+    }
+
+    /// Attach the node's asset store and the meta store holding the per-version manifests.
+    pub fn with_assets(mut self, store: Arc<rt_store::AssetStore>, meta: Arc<rt_store::SqliteMetaStore>) -> Self {
+        self.assets = Some((store, meta));
+        self
     }
 
     /// Attach the node's pub/sub router.
@@ -528,6 +537,39 @@ impl HostHandle {
     pub fn sql(&self) -> SqlFacade {
         let i = &self.inner;
         SqlFacade::new(i.services.deps.data.sql(i.ctx.service)).with_cpu_meter(i.cpu.clone())
+    }
+
+    /// `std:assets`: one file of this task's service version. `exact` looks `path` up verbatim;
+    /// otherwise a directory path (`/docs/`) falls back to its `index.html` and a path without a
+    /// trailing slash to `<path>.html` / `<path>/index.html`. `None`: no such asset.
+    pub async fn asset_get(
+        &self,
+        path: &str,
+        exact: bool,
+    ) -> Result<Option<(rt_store::AssetEntry, bytes::Bytes)>, HostError> {
+        let i = &self.inner;
+        let Some((store, meta)) = &i.services.assets else {
+            return Err(HostError::new("unavailable", "assets are not available on this node"));
+        };
+        if !path.starts_with('/') {
+            return Err(HostError::new("validation_failed", "asset path must start with `/`"));
+        }
+        let mut cands = vec![path.to_string()];
+        if !exact {
+            if path.ends_with('/') {
+                cands = vec![format!("{path}index.html")];
+            } else {
+                cands.push(format!("{path}.html"));
+                cands.push(format!("{path}/index.html"));
+            }
+        }
+        for c in cands {
+            if let Some(e) = meta.asset_get(i.ctx.service, i.version, &c).await? {
+                let data = store.get(i.ctx.tenant, &e.sha256).await?;
+                return Ok(Some((e, data)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn blob(&self) -> BlobFacade {

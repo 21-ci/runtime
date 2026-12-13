@@ -72,6 +72,7 @@ stub_ops! {
     asynchronous op_rt_call(_a, _b);
     asynchronous op_rt_sdk_invoke(_a, _b, _c);
     asynchronous op_rt_platform_fetch(_a, _b);
+    asynchronous op_rt_assets_get(_a, _b);
     asynchronous op_rt_body_read(_a);
     fast op_rt_body_close(_a);
     asynchronous op_rt_kv_get(_a);
@@ -172,6 +173,7 @@ deno_core::extension!(
         op_rt_call,
         op_rt_sdk_invoke,
         op_rt_platform_fetch,
+        op_rt_assets_get,
         op_rt_body_read,
         op_rt_body_close,
         op_rt_kv_get,

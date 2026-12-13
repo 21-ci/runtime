@@ -68,6 +68,7 @@ pub fn classify_specifier(s: &str) -> SpecifierKind {
 /// The built-in `std:*` modules guests may import.
 pub const BUILTIN_MODULES: &[&str] = &[
     "std:kv",
+    "std:assets",
     "std:sql",
     "std:sqlite",
     "std:blob",

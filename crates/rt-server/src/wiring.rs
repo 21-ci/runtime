@@ -1745,6 +1745,7 @@ pub async fn start_with(
     let late_calls = Arc::new(LateCalls { inner: OnceLock::new() });
     let late_sockets = Arc::new(LateSockets { inner: OnceLock::new() });
     let late_events = Arc::new(LateEvents { inner: OnceLock::new() });
+    let asset_store = rt_store::AssetStore::open(&data_dir, asset_meta.clone()).map_err(startup("asset store"))?;
     let host = HostServices::new(HostDeps {
         data: data.clone(),
         queue: queue.clone(),
@@ -1760,7 +1761,8 @@ pub async fn start_with(
         policy: Some(policy.clone()),
     })
     .with_pubsub(late_events.clone())
-    .with_streams(late_events.clone());
+    .with_streams(late_events.clone())
+    .with_assets(asset_store.clone(), asset_meta.clone());
 
     // 6. engines and caches
     let machines = cfg.resolve_processors(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
@@ -2227,7 +2229,6 @@ pub async fn start_with(
         Some(m) => Arc::new(crate::tls::TlsStatusView(m)),
         None => Arc::new(rt_api::state::NoTls),
     };
-    let asset_store = rt_store::AssetStore::open(&data_dir, asset_meta.clone()).map_err(startup("asset store"))?;
     let state = ApiState {
         backups: Arc::new(crate::backup::BackupCtl(backups.clone())),
         // On the data directory's filesystem: an import is renamed into place.

@@ -667,6 +667,30 @@ pub async fn op_rt_platform_fetch(
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetOut {
+    path: String,
+    content_type: String,
+    data: ToJsBuffer,
+}
+
+/// `std:assets`: a file of the task's own service version (`null` when absent).
+#[op2]
+#[serde]
+pub async fn op_rt_assets_get(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    exact: bool,
+) -> Result<Option<AssetOut>, JsErrorBox> {
+    let host = host_of(&state)?;
+    Ok(host.asset_get(&path, exact).await.map_err(host_err)?.map(|(e, data)| AssetOut {
+        path: e.path,
+        content_type: e.content_type,
+        data: ToJsBuffer::from(data.to_vec()),
+    }))
+}
+
 #[op2]
 #[serde]
 pub async fn op_rt_body_read(

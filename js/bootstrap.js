@@ -131,6 +131,7 @@ const {
   op_rt_call,
   op_rt_sdk_invoke,
   op_rt_platform_fetch,
+  op_rt_assets_get,
   op_rt_wasm_track,
   op_rt_mem_admit,
   op_rt_ws_accept,
@@ -1540,6 +1541,34 @@ const platform = ObjectFreeze({
       ),
     );
     return toResponse(res);
+  },
+});
+
+// std:assets: the service version's own static assets.
+const assetsApi = ObjectFreeze({
+  __proto__: null,
+  async get(path) {
+    const r = await guard(op_rt_assets_get(String(path), true));
+    return r === null ? null : { path: r.path, contentType: r.contentType, size: r.data.length, bytes: r.data };
+  },
+  async fetch(request, init) {
+    const req = request instanceof Request && init === undefined ? request : new Request(request, init);
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+    }
+    const url = new urlMod.URL(req.url);
+    let path;
+    try {
+      path = decodeURIComponent(url.pathname);
+    } catch (_) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const r = await guard(op_rt_assets_get(path, false));
+    if (r === null) {
+      return new Response("Not Found", { status: 404 });
+    }
+    const headers = { "content-type": r.contentType, "content-length": String(r.data.length) };
+    return new Response(req.method === "HEAD" ? null : r.data, { status: 200, headers });
   },
 });
 
@@ -3001,6 +3030,7 @@ ObjectDefineProperty(globalThis, "__rt", {
     serviceError: ServiceError,
     sdk: ObjectFreeze({ __proto__: null, sdk, SdkError, defineSdk }),
     platform,
+    assets: assetsApi,
     sqlite,
     sockets: socketsApi,
     tcp: tcpApi,

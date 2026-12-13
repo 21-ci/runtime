@@ -65,6 +65,7 @@ fn classify_by_prefix() {
 fn builtin_modules_are_the_documented_set() {
     for m in [
         "std:kv",
+        "std:assets",
         "std:sql",
         "std:sqlite",
         "std:blob",

@@ -9,6 +9,7 @@ pub const RT_BLOB_JS: &str = include_str!("../../../js/rt_blob.js");
 pub const RT_QUEUE_JS: &str = include_str!("../../../js/rt_queue.js");
 pub const RT_SERVICES_JS: &str = include_str!("../../../js/rt_services.js");
 pub const RT_PLATFORM_JS: &str = include_str!("../../../js/rt_platform.js");
+pub const RT_ASSETS_JS: &str = include_str!("../../../js/rt_assets.js");
 pub const RT_LOG_JS: &str = include_str!("../../../js/rt_log.js");
 pub const RT_SECRETS_JS: &str = include_str!("../../../js/rt_secrets.js");
 pub const RT_LOCK_JS: &str = include_str!("../../../js/rt_lock.js");
@@ -25,6 +26,7 @@ pub const RT_SDK_SERVER_JS: &str = include_str!("../../../js/rt_sdk_server.js");
 /// `(specifier, source)` of every built-in `std:*` module.
 pub const RT_MODULES: &[(&str, &str)] = &[
     ("std:kv", RT_KV_JS),
+    ("std:assets", RT_ASSETS_JS),
     ("std:log", RT_LOG_JS),
     ("std:secrets", RT_SECRETS_JS),
     ("std:lock", RT_LOCK_JS),
