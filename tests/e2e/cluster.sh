@@ -218,3 +218,203 @@ done
 ok "$LEADER is a follower of $nl and serves the data"
 
 printf '\nPASS cluster e2e (failover %sms)\n' "$elapsed"
+
+# Migration acceptance intentionally follows the election/rejoin checks: FOLLOWER is now
+# the control leader and LEADER is its live data standby.
+step "migration: Deno durable data, queue and explicit module-state handoff"
+MIG_OUT="${MIGRATION_REPORT_DIR:-$WORK/migration}"
+mkdir -p "$MIG_OUT"
+cat >"$WORK/migration.ts" <<'TS'
+import { kv } from "std:kv";
+import { sql } from "std:sql";
+import { enqueue } from "std:queue";
+let marker = "";
+export function onMigrateOut() { return { marker }; }
+export function onMigrateIn(state) { marker = state.marker; }
+async function schema() {
+  await sql.execute("CREATE TABLE IF NOT EXISTS acceptance (id TEXT PRIMARY KEY)");
+}
+export default {
+  async fetch(req, ctx) {
+    const u = new URL(req.url);
+    await schema();
+    if (u.pathname === "/seed") {
+      marker = u.searchParams.get("marker");
+      await kv.set("acceptance", marker);
+      await sql.execute("INSERT OR IGNORE INTO acceptance VALUES (?)", [marker]);
+      await enqueue(ctx.service.slug, { marker }, { delaySeconds: 15, dedupId: marker });
+    }
+    if (u.pathname === "/load") {
+      const id = u.searchParams.get("id");
+      await kv.set("load/" + id, id);
+      await sql.execute("INSERT OR IGNORE INTO acceptance VALUES (?)", [id]);
+      return Response.json({ id });
+    }
+    if (u.pathname === "/check") {
+      const id = u.searchParams.get("id");
+      const rows = await sql.execute("SELECT id FROM acceptance WHERE id = ?", [id]);
+      return Response.json({ kv: await kv.get("load/" + id), sql: rows.rows.length });
+    }
+    return Response.json({
+      marker, kv: await kv.get("acceptance"),
+      sql: (await sql.execute("SELECT COUNT(*) FROM acceptance")).rows[0][0],
+      queue: await kv.get("queue-done"),
+    });
+  },
+  async queue(batch) {
+    for (const msg of batch.messages) {
+      await kv.set("queue-done", msg.body.marker);
+      msg.ack();
+    }
+  },
+};
+TS
+mig_deploy() {
+  RT_API="http://127.0.0.1:${CTL[$FOLLOWER]}" RT_INVOKE="http://127.0.0.1:${INV[$FOLLOWER]}" \
+    RT_KEY="$TKEY" RT_COMPILE=eager bash "$ROOT/sample/scripts/deploy.sh" "$1" "$2" \
+    >"$MIG_OUT/deploy-$2.log" 2>&1 || fail "migration deploy $2 (see $MIG_OUT)"
+}
+mig_deploy "$WORK/migration.ts" e2e-migration
+mig_sid="$(api "$FOLLOWER" GET /v1/services | jq -er '(if type=="array" then . else .items end)[] | select(.slug=="e2e-migration") | .id')"
+mig_from="$(leader_of "$FOLLOWER")"
+mig_to="$(api "$FOLLOWER" GET /v1/cluster/nodes | jq -er --arg a "${IP[$LEADER]}:7946" '(if type=="array" then . else .items end)[] | select(.advertise_addr==$a) | .id')"
+mig_get() { curl -fsS --max-time 3 "http://127.0.0.1:${INV[$1]}/s/e2e-migration$2"; }
+marker="migration-$(openssl rand -hex 8)"
+
+# Use the existing WASM CS fixture: its randomly generated KV salt determines hex,
+# so equality after migration proves persisted KV survived, not just a 200 response.
+WASM_TARGET="${CARGO_TARGET_DIR:-$ROOT/target}/migration-wasm"
+# The caller holds gate/bench locks (run.sh already owns bench exclusively).
+env MODE=cs STORES=kv CARGO_TARGET_DIR="$WASM_TARGET" \
+  cargo build --release --locked --target wasm32-wasip2 \
+  --manifest-path "$ROOT/tests/bench/tiers/wasm/Cargo.toml" >"$MIG_OUT/wasm-build.log" 2>&1 || fail "WASM fixture build"
+mig_deploy "$WASM_TARGET/wasm32-wasip2/release/tiers.wasm" e2e-migration-wasm
+wasm_sid="$(api "$FOLLOWER" GET /v1/services | jq -er '(if type=="array" then . else .items end)[] | select(.slug=="e2e-migration-wasm") | .id')"
+wasm_before="$(curl -fsS "http://127.0.0.1:${INV[$FOLLOWER]}/s/e2e-migration-wasm/" | jq -er .hex)"
+mig_get "$FOLLOWER" "/seed?marker=$marker" >"$MIG_OUT/seed.json"
+jq -e --arg m "$marker" '.marker==$m and .kv==$m and .sql>=1' "$MIG_OUT/seed.json" >/dev/null || fail "seed data"
+jq -e '.queue == null' "$MIG_OUT/seed.json" >/dev/null || fail "queue job already delivered before migration"
+
+# Reuse the existing load client and retain per-request status/latency evidence.
+python3 "$ROOT/tests/bench/csload.py" --host 127.0.0.1 --port "${INV[$FOLLOWER]}" \
+  --path /s/e2e-migration/ --n 1 --conc 2 --secs "${MIGRATION_LOAD_SECS:-90}" \
+  --reps 1 --timeout 2 --out "$MIG_OUT/load.json" >"$MIG_OUT/load.log" 2>&1 &
+mig_load=$!
+trap 'kill "$mig_load" 2>/dev/null || true; cleanup' EXIT
+# Separate acknowledged writes have stable IDs; each is checked after the flip.
+for i in $(seq 20); do
+  mig_get "$FOLLOWER" "/load?id=$marker-$i" | jq -e --arg id "$marker-$i" '.id==$id' >/dev/null || fail "acknowledged write $i"
+done
+mig_metrics() {
+  docker exec "rt-cluster-e2e-$FOLLOWER-1" sh -c 'wget -qO- http://127.0.0.1:9090/metrics' >"$1"
+}
+mig_metrics "$MIG_OUT/metrics-before.prom"
+mig_wait() {
+  local sid="$1" mid="$2" end=$((SECONDS + 120))
+  while :; do
+    api "$FOLLOWER" GET "/v1/services/$sid/cluster/migrations/$mid" >"$MIG_OUT/$mid.json"
+    case "$(jq -r .state "$MIG_OUT/$mid.json")" in
+      committed) break ;;
+      failed|aborted) fail "migration terminal failure: $(cat "$MIG_OUT/$mid.json")" ;;
+    esac
+    ((SECONDS < end)) || fail "migration timeout $mid"
+    sleep 0.05
+  done
+  jq -e '.pause_ms != null and .pause_ms < 200' "$MIG_OUT/$mid.json" >/dev/null || fail "migration pause missing or >=200ms"
+  if [[ "${mig_record:-1}" == 1 ]]; then
+    cat "$MIG_OUT/$mid.json" >>"$MIG_OUT/migrations.jsonl"
+  fi
+}
+mig_start() {
+  local sid="$1" target="$2" mid
+  api "$FOLLOWER" POST "/v1/services/$sid/cluster/migrations" \
+    "$(jq -nc --arg to "$target" '{to:$to,max_hold_ms:2000,include_queues:true,handoff:true}')" >"$MIG_OUT/create.json"
+  [[ "$(cat "$WORK/code")" == 201 ]] || fail "migration create: $(cat "$MIG_OUT/create.json")"
+  mid="$(jq -er .id "$MIG_OUT/create.json")"
+  mig_wait "$sid" "$mid"
+  MIG_LAST="$mid"
+}
+mig_start "$mig_sid" "$mig_to"
+first_mid="$MIG_LAST"
+mig_get "$LEADER" / >"$MIG_OUT/after.json"
+jq -e --arg m "$marker" '.marker==$m and .kv==$m and .sql>=21' "$MIG_OUT/after.json" >/dev/null || fail "KV/SQL/module handoff lost"
+for i in $(seq 20); do
+  mig_get "$LEADER" "/check?id=$marker-$i" | jq -e --arg id "$marker-$i" '.kv==$id and .sql==1' >/dev/null || fail "lost acknowledged write $i"
+done
+api "$FOLLOWER" GET /v1/cluster/placements >"$MIG_OUT/placements.json"
+jq -e --arg s "$mig_sid" --arg p "$mig_to" --arg old "$mig_from" \
+  '.items[] | select(.service==$s) | .primary==$p and any(.standbys[]; .node==$old and .state=="warm")' \
+  "$MIG_OUT/placements.json" >/dev/null || fail "primary/warm standby roles not flipped"
+deadline=$((SECONDS + 45))
+until mig_get "$LEADER" / | jq -e --arg m "$marker" '.queue==$m' >/dev/null; do
+  ((SECONDS < deadline)) || fail "queued job lost"
+  sleep 0.1
+done
+mig_start "$wasm_sid" "$mig_to"
+[[ "$(curl -fsS "http://127.0.0.1:${INV[$LEADER]}/s/e2e-migration-wasm/" | jq -er .hex)" == "$wasm_before" ]] || fail "WASM KV salt lost"
+
+# Rollback is the actual API path, not a fresh POST with reversed arguments.
+api "$FOLLOWER" POST "/v1/services/$mig_sid/cluster/migrations/$first_mid/rollback" >"$MIG_OUT/rollback.json"
+[[ "$(cat "$WORK/code")" == 201 ]] || fail "rollback create"
+mig_wait "$mig_sid" "$(jq -er .id "$MIG_OUT/rollback.json")"
+mig_start "$mig_sid" "$mig_to"
+# First forward, explicit rollback and second forward above are samples 1..3.
+for round in $(seq 4 "${MIGRATION_ROUNDS:-3}"); do
+  if ((round % 2 == 0)); then
+    mig_start "$mig_sid" "$mig_from"
+  else
+    mig_start "$mig_sid" "$mig_to"
+  fi
+done
+# The crash acceptance needs the new primary on LEADER; do not add a measured
+# migration to the benchmark population when N is even.
+if (( ${MIGRATION_ROUNDS:-3} % 2 == 0 )); then
+  mig_crash_node="$FOLLOWER"
+  mig_fallback_node="$LEADER"
+else
+  mig_crash_node="$LEADER"
+  mig_fallback_node="$FOLLOWER"
+fi
+mig_metrics "$MIG_OUT/metrics-after.prom"
+mig_loop_end_ns="$(python3 -c 'import time; print(time.perf_counter_ns())')"
+wait "$mig_load" || fail "migration load client failed (see $MIG_OUT/load.log)"
+python3 - "$MIG_OUT/load.raw/requests-0.jsonl" "$mig_loop_end_ns" <<'PY'
+import json, sys
+rows = [json.loads(line) for line in open(sys.argv[1])]
+assert rows, "no migration load requests"
+assert max(r["send_ns"] for r in rows) >= int(sys.argv[2]), "load ended before migration loop completed"
+assert all(r["error"] is None and 200 <= r["status"] < 300 for r in rows), "non-2xx / request exceeded 2s hold"
+PY
+
+step "migration: kill new primary and exercise warm fallback"
+t0="$(now_ms)"
+docker kill "rt-cluster-e2e-$mig_crash_node-1" >/dev/null
+deadline=$((t0 + window_ms))
+until mig_get "$mig_fallback_node" / >"$MIG_OUT/fallback.json" 2>/dev/null &&
+  jq -e --arg m "$marker" '.kv==$m and .queue==$m and .sql>=21' "$MIG_OUT/fallback.json" >/dev/null; do
+  (( $(now_ms) < deadline )) || fail "warm fallback exceeds ${window_ms}ms"
+  sleep 0.05
+done
+ok "warm fallback serves durable data in $(( $(now_ms) - t0 ))ms"
+docker start "rt-cluster-e2e-$mig_crash_node-1" >/dev/null
+wait_ready "$mig_crash_node" 60
+# Once the failed node has rejoined, exercise rollback after the crash too.
+# These are acceptance-only samples outside the fixed N benchmark population.
+mig_record=0
+if [[ "$mig_crash_node" == "$LEADER" ]]; then
+  mig_restore_target="$mig_to"
+  mig_rollback_target="$mig_from"
+else
+  mig_restore_target="$mig_from"
+  mig_rollback_target="$mig_to"
+fi
+mig_start "$mig_sid" "$mig_restore_target"
+restore_mid="$MIG_LAST"
+api "$FOLLOWER" POST "/v1/services/$mig_sid/cluster/migrations/$restore_mid/rollback" >"$MIG_OUT/post-failover-rollback.json"
+[[ "$(cat "$WORK/code")" == 201 ]] || fail "post-failover rollback create"
+mig_wait "$mig_sid" "$(jq -er .id "$MIG_OUT/post-failover-rollback.json")"
+api "$FOLLOWER" GET /v1/cluster/placements | jq -e --arg s "$mig_sid" --arg p "$mig_rollback_target" \
+  '.items[] | select(.service==$s) | .primary==$p' >/dev/null || fail "rollback primary not restored"
+mig_get "$mig_fallback_node" / | jq -e --arg m "$marker" '.kv==$m and .queue==$m and .sql>=21' \
+  >/dev/null || fail "rollback lost durable data"
+printf '\nPASS migration acceptance (reports %s)\n' "$MIG_OUT"
