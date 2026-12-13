@@ -374,12 +374,10 @@ impl DenoExecutor {
         let Ok(reservation) = self.host.deps().mem.reserve(MemCategory::DenoHeap, base, Owner::NONE) else {
             return false;
         };
-        let t = Instant::now();
         match create_isolate(&self.cfg, Some(reservation)) {
             Ok(iso) => {
-                if let Some(m) = self.metrics.as_deref() {
-                    m.deno_isolate_create_seconds.observe(t.elapsed().as_secs_f64());
-                }
+                // `rt_deno_isolate_create_seconds` counts only creations on a task's path
+                keepalive(self.metrics.as_deref(), "pooled", 1);
                 self.shared.borrow_mut().pool.push_back(iso);
                 true
             }
