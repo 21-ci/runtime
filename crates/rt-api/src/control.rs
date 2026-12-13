@@ -47,7 +47,7 @@ use crate::error::{ApiError, ErrorBody, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::limits::limits_get;
 use crate::projects::{
-    check_environment_in_project, environments_get, find_project, project_slug_of, projects_create, projects_delete,
+    check_environment_in_project, environments_add, environments_get, find_project, project_slug_of, projects_create, projects_delete,
     projects_get, projects_list, projects_patch,
 };
 use crate::promote::PromoteReq;
@@ -1762,6 +1762,13 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
         } => (project_ids.clone(), environments.clone()),
         _ => (None, None),
     };
+    let scope = match (q.tenant.as_deref(), &a.principal) {
+        (None, _) => a.scope,
+        (Some(t), Principal::Operator) => {
+            TenantScope::Tenant(t.parse().map_err(|_| ApiError::invalid("`tenant` is not a tenant id"))?)
+        }
+        (Some(_), _) => return Err(ApiError::new("insufficient_scope", "operator token required")),
+    };
     let filter = ServiceFilter {
         slug: q.slug,
         project: q.project,
@@ -1773,7 +1780,7 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
     };
     let page = s
         .meta
-        .list_services(a.scope, filter, page_req(q.limit, q.cursor))
+        .list_services(scope, filter, page_req(q.limit, q.cursor))
         .await?;
     let mut items = Vec::new();
     for svc in &page.items {
@@ -4228,7 +4235,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         keys_create, keys_list, keys_delete,
         crate::tokens::tokens_create, crate::tokens::tokens_list, crate::tokens::tokens_delete,
         crate::projects::projects_create, crate::projects::projects_list, crate::projects::projects_get,
-        crate::projects::projects_patch, crate::projects::projects_delete, crate::projects::environments_get,
+        crate::projects::projects_patch, crate::projects::projects_delete, crate::projects::environments_get, crate::projects::environments_add,
         crate::public_block::public_block_put, crate::public_block::public_block_delete,
         crate::public_block::version_dependencies,
         services_create, services_list, services_get, services_patch, services_delete, crate::apply::apply,
@@ -4258,7 +4265,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         ErrorEnvelope, ErrorBody, NodeConfigUpdate, NodeStatus, NodeConfigApplied, VersionInfo, PlanView, MeView,
         CreateTenantBody, PatchTenantBody, TenantView, TenantPage, UsageView,
         CreateKeyBody, CreateTokenBody, KeyView, KeyCreated,
-        CreateProjectBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
+        CreateProjectBody, CreateEnvironmentBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
         CreateServiceBody, PatchServiceBody, ServiceStatus, AdmissionView, ServiceView, ServicePage,
         VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView, HostBody,
         ScheduleBody, ScheduleView, OnceScheduleView, OncePage, EnqueueBody, Enqueued, QueueStatsView, Redriven,
@@ -4417,7 +4424,7 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/projects/{p}",
             get(projects_get).patch(projects_patch).delete(projects_delete),
         )
-        .route("/v1/projects/{p}/environments", get(environments_get))
+        .route("/v1/projects/{p}/environments", get(environments_get).post(environments_add))
         // services
         .route("/v1/services", post(services_create).get(services_list))
         .route(

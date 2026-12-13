@@ -30,6 +30,8 @@ pub struct ServicesQuery {
     pub project: Option<String>,
     /// Only services in this environment.
     pub environment: Option<String>,
+    /// Operator only: the services of this tenant (`ten_…`).
+    pub tenant: Option<String>,
     /// `scratch`: list branches too. They are left out otherwise, unless `slug` names one.
     pub include: Option<String>,
 }
@@ -1372,6 +1374,13 @@ pub struct ProjectView {
 pub struct ProjectPage {
     pub items: Vec<ProjectView>,
     pub next_cursor: Option<String>,
+}
+
+/// `POST /v1/projects/{p}/environments`.
+#[derive(Debug, Clone, Deserialize, ToSchema)]
+pub struct CreateEnvironmentBody {
+    /// `^[a-z][a-z0-9-]{0,31}$`.
+    pub name: String,
 }
 
 /// `GET /v1/projects/{p}/environments`.

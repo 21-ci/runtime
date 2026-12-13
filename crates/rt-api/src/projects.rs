@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::auth::Auth;
 use crate::control::{audit, fingerprint, idem_replay, idem_store, page_req, value_resp};
-use crate::dto::{CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView};
+use crate::dto::{CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::ApiState;
@@ -293,6 +293,48 @@ pub(crate) async fn environments_get(State(s): State<ApiState>, a: Auth, Path(p)
     }))
 }
 
+/// Add one environment to a project. Idempotent: `201` when added, `200` when already there.
+#[utoipa::path(post, path = "/v1/projects/{p}/environments", tag = "projects", request_body = CreateEnvironmentBody,
+    params(("p" = String, Path, description = "project slug or prj_ id")),
+    responses((status = 201, body = EnvironmentsView), (status = 200, body = EnvironmentsView),
+        (status = 404, body = ErrorEnvelope), (status = 422, body = ErrorEnvelope)))]
+pub(crate) async fn environments_add(
+    State(s): State<ApiState>,
+    a: Auth,
+    Path(p): Path<String>,
+    ApiJson(b): ApiJson<CreateEnvironmentBody>,
+) -> Result<Response, ApiError> {
+    a.require_scope(Scope::ServicesWrite)?;
+    require_unrestricted(&a)?;
+    let cur = load(&s, &a, &p).await?;
+    check_environments(std::slice::from_ref(&b.name))?;
+    let mut status = StatusCode::OK;
+    let mut envs = cur.environments.clone();
+    if !envs.contains(&b.name) {
+        let plan = s.plans.plan_arc(cur.tenant_id);
+        crate::limits::check_environment_count(&plan, envs.len() + 1, envs.len())?;
+        if s.meta.add_project_environment(cur.tenant_id, &cur.slug, &b.name).await? {
+            status = StatusCode::CREATED;
+            audit(
+                &s,
+                &a,
+                "project.updated",
+                Some(cur.tenant_id),
+                None,
+                json!({"project": cur.slug, "environment_added": b.name}),
+            );
+        }
+        envs = load(&s, &a, &p).await?.environments;
+    }
+    Ok(crate::control::json_resp(
+        status,
+        &EnvironmentsView {
+            project: cur.slug,
+            environments: envs,
+        },
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::http::{Method, StatusCode};
@@ -374,5 +416,37 @@ mod tests {
             .filter(|p| p["slug"] == "shop")
             .count();
         assert_eq!(shops, 1, "the replay created nothing");
+    }
+
+    /// Adding an environment is idempotent (201 then 200), rejects bad labels, and the services
+    /// list filters by owner only for the operator.
+    #[tokio::test]
+    async fn environments_are_added_once_and_services_list_filters_by_tenant() {
+        let node = test_support::node().await;
+        let t = test_support::tenant(&node, "acme").await;
+        let other = test_support::tenant(&node, "other").await;
+        let (st, _, body) = node
+            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        assert!(body["environments"].as_array().expect("envs").iter().any(|e| e == "staging"));
+        let (st, _, again) = node
+            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, again);
+        let (st, _, _) = node
+            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "Bad Name"})))
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        test_support::service(&node, t, "a-svc", serde_json::json!({})).await;
+        test_support::service(&node, other, "b-svc", serde_json::json!({})).await;
+        let (st, _, list) = node
+            .call(Method::GET, &format!("/v1/services?tenant={t}"), None, None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let slugs: Vec<_> = list["items"].as_array().expect("items").iter().map(|x| x["slug"].clone()).collect();
+        assert_eq!(slugs, vec![serde_json::json!("a-svc")]);
     }
 }
