@@ -175,11 +175,10 @@ fn keepalive(metrics: Option<&Metrics>, outcome: &str, n: usize) {
 fn warm_keep(cfg: &DenoExecutorConfig, id: &WarmId) -> Keep {
     let target = target_of(cfg, id);
     Keep {
-        bound: if target > 0 {
-            target
-        } else {
-            cfg.reuse_max_idle as usize
-        },
+        // The published target is a floor, not a cap: a target under the load's concurrency
+        // evicted one isolate per request (KV read: ~1 creation per request). Isolates above the
+        // target still go once idle past their TTL.
+        bound: target.max(cfg.reuse_max_idle as usize),
         protected: target,
     }
 }
