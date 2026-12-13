@@ -306,7 +306,7 @@ for i in $(seq 20); do
   mig_get "$FOLLOWER" "/load?id=$marker-$i" | jq -e --arg id "$marker-$i" '.id==$id' >/dev/null || fail "acknowledged write $i"
 done
 mig_metrics() {
-  docker exec "rt-cluster-e2e-$FOLLOWER-1" sh -c 'wget -qO- http://127.0.0.1:9090/metrics' >"$1"
+  docker exec "rt-cluster-e2e-$FOLLOWER-1" curl -fsS http://127.0.0.1:9090/metrics >"$1"
 }
 mig_metrics "$MIG_OUT/metrics-before.prom"
 mig_wait() {
