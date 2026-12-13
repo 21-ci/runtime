@@ -8997,7 +8997,7 @@
             }
           },
           "409": {
-            "description": "",
+            "description": "Placement conflict or not_clustered on a standalone node",
             "content": {
               "application/json": {
                 "schema": {
