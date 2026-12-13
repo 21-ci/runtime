@@ -362,6 +362,25 @@ While it runs, watch `rt_admission_queue_wait_seconds`, `rt_mem_pressure_level`,
 `rt_deno_isolate_create_seconds_count` (how many isolates were created) and the `server-timing` phases of a few
 requests. [Resource requirements](resources.md) turns these measurements into per-service costs and a capacity plan.
 
+## Measured comparison with workerd and openworkers
+
+One run on 2026-12-13: node on an 8 vCPU Hetzner box, load from a second box over the public network (round trip
+~24.5 ms), 30 s per row, no CPU limit on any runtime, 0 errors in every row. Versions: rt 0.1.1
+(`deno.reuse_isolates = true`), workerd v1.20261210.1 (one process, which uses one core), openworkers runner v1.18.9
+(V8 image, Postgres 15). Requests per second at 200 connections; p99 in ms in brackets:
+
+| scenario | rt | workerd | openworkers |
+|---|---|---|---|
+| hello/JSON | 8060 (28) | 7581 (92) | 6930 (56) |
+| KV read, 2 gets of 10,000 keys | 882 (315) | not measured: standalone workerd has no KV store | 3287 (83) |
+| 100 services, random | 822 (1067) | 4220 (113) | 2363 (180) |
+| 2000 services, random | 704 (1270) | 3155 (128) | 1713 (209) |
+
+At 10 and 50 connections all three reach the network ceiling for hello (about 400 and 2000 requests per second). The
+services in the last two rows compute a SHA-256 of a 64-field document and read no KV. Process memory with 2000
+services after each had served once: rt 910 MB, workerd 3756 MB (every worker stays loaded), openworkers 472 MB plus
+43 MB for Postgres.
+
 ## See also
 
 - [Performance characteristics](../concepts/performance.md): what costs what, the model behind these knobs.
