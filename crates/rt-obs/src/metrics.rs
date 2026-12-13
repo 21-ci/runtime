@@ -619,11 +619,16 @@ impl Metrics {
         }
 
         let migration_pause_seconds = hist(&r, "rt_migration_pause_seconds", "Source freeze to target admission")?;
-        let migration_phase_seconds = hist_vec(&r, "rt_migration_phase_seconds", "Migration phase duration", &["phase"])?;
+        let migration_phase_seconds =
+            hist_vec(&r, "rt_migration_phase_seconds", "Migration phase duration", &["phase"])?;
         let migration_total = counter_vec(&r, "rt_migration_total", "Migration outcomes", &["result"])?;
         let migration_bytes_copied = counter_vec(&r, "rt_migration_bytes_copied", "Migration copied bytes", &["kind"])?;
         let migration_catchup_rounds = int_counter(&r, "rt_migration_catchup_rounds", "Migration catchup rounds")?;
-        let migration_held_requests = int_gauge(&r, "rt_migration_held_requests", "Requests waiting for service admission")?;
+        let migration_held_requests = int_gauge(
+            &r,
+            "rt_migration_held_requests",
+            "Requests waiting for service admission",
+        )?;
         let standby_lag_seconds = Gauge::new("rt_standby_lag_seconds", "Largest observed standby replication lag")?;
         r.register(Box::new(standby_lag_seconds.clone()))?;
         for kind in ["data", "blob", "queue", "stream"] {

@@ -129,11 +129,18 @@ impl ClusterControl for Fake {
         self.service_owner.lock().unwrap_or_else(|| self.is_leader())
     }
 
-    fn admit_service(&self, _service: rt_types::ServiceId) -> Pin<Box<dyn Future<Output = Result<Option<crate::cluster::hold::AdmissionPermit>, ClusterApiError>> + Send + '_>> {
+    fn admit_service(
+        &self,
+        _service: rt_types::ServiceId,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<crate::cluster::hold::AdmissionPermit>, ClusterApiError>> + Send + '_>>
+    {
         let hold = self.service_hold.lock().clone();
         Box::pin(async move {
             match hold {
-                Some(hold) => hold.admit(0, std::time::Duration::from_millis(5)).await.map(Some)
+                Some(hold) => hold
+                    .admit(0, std::time::Duration::from_millis(5))
+                    .await
+                    .map(Some)
                     .map_err(|_| ClusterApiError::new(503, "service_fenced", "held")),
                 None => Ok(None),
             }
@@ -829,12 +836,21 @@ async fn invoke_resolves_placement_before_the_listener_handler_runs() {
     n.state.routes.swap(&rt_types::RouteSnapshot {
         generation: 1,
         entries: vec![rt_types::RouteEntry {
-            tenant: TenantId::new(), service: rt_types::ServiceId::new(), slug: "placement-app".into(),
-            runtime: rt_types::RuntimeKind::Deno, version: Default::default(),
-            digest: rt_types::Digest::of(b"placement"), access: rt_types::Access::Public,
-            triggers: Default::default(), ingress: Default::default(), profile: None, hosts: vec![],
-            project: rt_types::ProjectId::new(), environment: rt_types::DEFAULT_ENVIRONMENT.into(),
-            call: Default::default(), isolated: false,
+            tenant: TenantId::new(),
+            service: rt_types::ServiceId::new(),
+            slug: "placement-app".into(),
+            runtime: rt_types::RuntimeKind::Deno,
+            version: Default::default(),
+            digest: rt_types::Digest::of(b"placement"),
+            access: rt_types::Access::Public,
+            triggers: Default::default(),
+            ingress: Default::default(),
+            profile: None,
+            hosts: vec![],
+            project: rt_types::ProjectId::new(),
+            environment: rt_types::DEFAULT_ENVIRONMENT.into(),
+            call: Default::default(),
+            isolated: false,
         }],
         sdk: Default::default(),
     });
@@ -842,7 +858,11 @@ async fn invoke_resolves_placement_before_the_listener_handler_runs() {
     let request = || Request::builder().uri("/s/placement-app").body(Body::empty()).unwrap();
     let response = router.clone().oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(f.hops.lock().len(), 1, "control leader must route to the placed primary");
+    assert_eq!(
+        f.hops.lock().len(),
+        1,
+        "control leader must route to the placed primary"
+    );
 
     f.leader.store(false, Ordering::SeqCst);
     *f.service_owner.lock() = Some(true);
@@ -851,7 +871,11 @@ async fn invoke_resolves_placement_before_the_listener_handler_runs() {
     *f.service_hold.lock() = Some(hold);
     let response = router.oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(f.hops.lock().len(), 1, "placed primary must hold rather than proxy to the leader");
+    assert_eq!(
+        f.hops.lock().len(),
+        1,
+        "placed primary must hold rather than proxy to the leader"
+    );
 }
 
 #[tokio::test]
@@ -867,7 +891,14 @@ async fn data_and_queue_requests_follow_placement_even_on_control_leader() {
         (Method::DELETE, "dlq"),
         (Method::POST, "dlq/redrive"),
     ] {
-        let (status, _, body) = n.call(method, &format!("/v1/services/{service}/{resource}"), None, Some(json!({}))).await;
+        let (status, _, body) = n
+            .call(
+                method,
+                &format!("/v1/services/{service}/{resource}"),
+                None,
+                Some(json!({})),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert_eq!(body["forwarded"], true);
     }
@@ -884,11 +915,21 @@ async fn frozen_primary_holds_data_and_queue_requests_without_executing() {
     let n = with_cluster(f.clone()).await;
     let service = rt_types::ServiceId::new();
     for resource in ["data/query", "queue"] {
-        let (status, _, body) = n.call(Method::POST, &format!("/v1/services/{service}/{resource}"), None, Some(json!({}))).await;
+        let (status, _, body) = n
+            .call(
+                Method::POST,
+                &format!("/v1/services/{service}/{resource}"),
+                None,
+                Some(json!({})),
+            )
+            .await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_eq!(body["error"]["code"], "service_fenced");
     }
-    assert!(f.hops.lock().is_empty(), "a frozen primary must not forward back to the control leader");
+    assert!(
+        f.hops.lock().is_empty(),
+        "a frozen primary must not forward back to the control leader"
+    );
     hold.resume(0).unwrap();
 }
 

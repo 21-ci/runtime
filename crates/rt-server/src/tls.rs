@@ -22,15 +22,35 @@ use rt_api::{dto::TlsView, ServeLimits};
 use rt_config::{Config, TlsMinVersion};
 use rt_sec::{PlanSource, SecretsBackend};
 use rt_store::SqliteMetaStore;
-use rt_tls::{AcmeManager, AcmeSettings, CertResolver, Challenges, ACME_TLS_ALPN};
-use rt_types::ChallengeSink;
+use rt_tls::{AcmeManager, AcmeSettings, CertResolver, Challenges, HostPolicy, ACME_TLS_ALPN, CUSTOM_STATUS};
+use rt_triggers::{RouteResolver, RouteTable};
+use rt_types::{system_tenant, ChallengeSink, Listener, TenantId};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
 
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Longest a first connection to a new host waits for its certificate order.
+const ISSUE_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Hosts that may get a certificate on demand: a service slug under `routing.base_domain`
+/// (system tenant) or a verified custom host of a publicly reachable service (its tenant).
+struct RoutePolicy(Arc<RouteTable>);
+
+impl HostPolicy for RoutePolicy {
+    fn allow(&self, host: &str) -> Option<TenantId> {
+        let r = self.0.resolve(Listener::Public, host, "/")?;
+        Some(match r.matched {
+            rt_triggers::RouteMatch::BaseDomain => system_tenant(),
+            rt_triggers::RouteMatch::CustomHost => r.entry.tenant,
+            _ => return None,
+        })
+    }
+    fn ready(&self) -> bool {
+        !self.0.is_empty()
+    }
+}
 
 /// Everything TLS-related the node holds. `None` from [`init`] when `[tls].enabled` is off.
 pub struct TlsRuntime {
@@ -51,6 +71,7 @@ pub async fn init(
     secrets: Arc<dyn SecretsBackend>,
     plans: Arc<dyn PlanSource>,
     dns: Option<Arc<dyn ChallengeSink>>,
+    routes: Arc<RouteTable>,
 ) -> Result<Option<TlsRuntime>, crate::wiring::ServerError> {
     if !cfg.tls.enabled {
         return Ok(None);
@@ -72,6 +93,7 @@ pub async fn init(
         )
     });
     if let Some(m) = &manager {
+        m.set_policy(Arc::new(RoutePolicy(routes)));
         m.load()
             .await
             .map_err(|e| crate::wiring::ServerError::Startup(format!("load certificates: {e}")))?;
@@ -90,22 +112,38 @@ pub async fn init(
 /// `HostView.tls` source for the API: the manager's in-memory view of `tls_certs`.
 pub struct TlsStatusView(pub Arc<AcmeManager>);
 
-impl TlsStatus for TlsStatusView {
-    fn status(&self, host: &str) -> Option<TlsView> {
-        let s = self.0.state(host)?;
-        Some(TlsView {
-            mode: "acme".into(),
-            status: s.status,
-            not_after: s.not_after,
-            last_error: s.last_error,
-        })
-    }
-}
-
 async fn acme_http(State(ch): State<Arc<Challenges>>, Path(token): Path<String>) -> Response {
     match ch.http_response(&token) {
         Some(body) => ([(header::CONTENT_TYPE, "application/octet-stream")], body).into_response(),
         None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+#[async_trait::async_trait]
+impl TlsStatus for TlsStatusView {
+    fn status(&self, host: &str) -> Option<TlsView> {
+        let s = self.0.state(host)?;
+        Some(view(s))
+    }
+    async fn put_custom(&self, host: &str, tenant: TenantId, cert: &str, key: &str) -> Result<TlsView, String> {
+        self.0
+            .put_custom(host, tenant, cert, key)
+            .await
+            .map(view)
+            .map_err(|e| e.to_string())
+    }
+    async fn delete_custom(&self, host: &str) -> Result<bool, String> {
+        self.0.remove_custom(host).await.map_err(|e| e.to_string())
+    }
+}
+
+fn view(s: rt_tls::CertState) -> TlsView {
+    let custom = s.status == CUSTOM_STATUS;
+    TlsView {
+        mode: if custom { "external" } else { "acme" }.into(),
+        status: if custom { "issued".into() } else { s.status },
+        not_after: s.not_after,
+        last_error: s.last_error,
     }
 }
 
@@ -215,7 +253,8 @@ pub async fn bind_tls(
     shutdown_rx: &watch::Receiver<bool>,
     servers: &mut Vec<JoinHandle<std::io::Result<()>>>,
 ) -> Result<SocketAddr, crate::wiring::ServerError> {
-    let acceptor = TlsAcceptor::from(Arc::new(server_config(tls)?));
+    let config = Arc::new(server_config(tls)?);
+    let manager = tls.manager.clone();
     let listener: TcpListener = rt_api::bind_tcp_listener(&tls.listen, limits.backlog)
         .await
         .map_err(|e| crate::wiring::ServerError::Startup(format!("bind {}: {e}", tls.listen)))?;
@@ -240,10 +279,26 @@ pub async fn bind_tls(
                         }
                     };
                     let _ = stream.set_nodelay(true);
-                    let (acceptor, b, router) = (acceptor.clone(), b.clone(), router.clone());
+                    let (config, manager, b, router) = (config.clone(), manager.clone(), b.clone(), router.clone());
                     let watcher = graceful.watcher();
                     tokio::spawn(async move {
-                        let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await else {
+                        let lazy = tokio_rustls::LazyConfigAcceptor::new(rustls::server::Acceptor::default(), stream);
+                        let Ok(Ok(start)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, lazy).await else {
+                            return;
+                        };
+                        // First connection to an allowed host without a certificate: order it now
+                        // (validation handshakes and unknown names never trigger an order).
+                        if let Some(m) = &manager {
+                            let hello = start.client_hello();
+                            let validation = hello.alpn().is_some_and(|mut a| a.any(|p| p == ACME_TLS_ALPN));
+                            if let Some(name) = hello.server_name().filter(|_| !validation).map(str::to_string) {
+                                let m = m.clone();
+                                // Detached: a client that gives up must not abort the order.
+                                let order = tokio::spawn(async move { m.ensure(&name).await });
+                                let _ = tokio::time::timeout(ISSUE_TIMEOUT, order).await;
+                            }
+                        }
+                        let Ok(Ok(conn)) = tokio::time::timeout(HANDSHAKE_TIMEOUT, start.into_stream(config)).await else {
                             return;
                         };
                         if conn.get_ref().1.alpn_protocol() == Some(ACME_TLS_ALPN) {

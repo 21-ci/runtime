@@ -1,7 +1,7 @@
 //! The ACME renewal task: which hosts need a certificate, ordering, storage, backoff.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dashmap::DashMap;
@@ -20,6 +20,18 @@ use crate::{parse_chain, CertResolver, Challenges, TlsError};
 
 /// `node_secrets` row holding the sealed ACME account.
 pub const ACCOUNT_SECRET: &str = "acme_account";
+
+/// `tls_certs.status` of an uploaded certificate: never ordered, never renewed by the node.
+pub const CUSTOM_STATUS: &str = "custom";
+
+/// Which hosts may get a certificate on demand (first SNI) and are kept by the renewal pass.
+pub trait HostPolicy: Send + Sync {
+    /// The tenant owning `host` when it is a service slug under the base domain (the system
+    /// tenant) or a mapped custom host; `None` for every other name.
+    fn allow(&self, host: &str) -> Option<TenantId>;
+    /// The policy's view of the world is loaded (an empty one must not prune certificates).
+    fn ready(&self) -> bool;
+}
 
 const BACKOFF_MIN: Duration = Duration::from_secs(3600);
 const BACKOFF_MAX: Duration = Duration::from_secs(24 * 3600);
@@ -79,6 +91,8 @@ pub struct AcmeManager {
     orders: Mutex<VecDeque<i64>>,
     backoff: Mutex<HashMap<String, Backoff>>,
     states: DashMap<String, CertState>,
+    policy: OnceLock<Arc<dyn HostPolicy>>,
+    inflight: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
 }
 
 fn now_ms() -> i64 {
@@ -95,6 +109,7 @@ fn key_aad(host: &str) -> Vec<u8> {
 fn due(row: Option<&TlsCertRow>, now: i64, renew_ms: i64) -> bool {
     let Some(row) = row else { return true };
     match row.status.as_str() {
+        CUSTOM_STATUS => false,
         "issued" | "renewing" if row.chain_pem.is_some() => {
             row.not_after.is_none_or(|na| na.saturating_sub(renew_ms) <= now)
         }
@@ -130,7 +145,124 @@ impl AcmeManager {
             orders: Mutex::new(VecDeque::new()),
             backoff: Mutex::new(HashMap::new()),
             states: DashMap::new(),
+            policy: OnceLock::new(),
+            inflight: DashMap::new(),
         })
+    }
+
+    /// Enable on-demand issuance and keep certificates of hosts the policy allows.
+    pub fn set_policy(&self, policy: Arc<dyn HostPolicy>) {
+        let _ = self.policy.set(policy);
+    }
+
+    /// Make sure `host` has a certificate, ordering one now (HTTP-01 / the configured challenge)
+    /// when the policy allows the name and the order caps and the host's backoff permit.
+    /// Concurrent calls for one host share a single order. `true` = a certificate is served.
+    pub async fn ensure(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        if self.resolver.has(&host) {
+            return true;
+        }
+        let Some(tenant) = self.policy.get().and_then(|p| p.allow(&host)) else {
+            return false;
+        };
+        let lock = self
+            .inflight
+            .entry(host.clone())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone();
+        let _guard = lock.lock().await;
+        let served = self.ensure_locked(&host, tenant).await;
+        drop(_guard);
+        self.inflight.remove_if(&host, |_, l| Arc::strong_count(l) <= 2);
+        served
+    }
+
+    async fn ensure_locked(&self, host: &str, tenant: TenantId) -> bool {
+        if self.resolver.has(host) {
+            return true;
+        }
+        let now = now_ms();
+        if self.backoff.lock().get(host).is_some_and(|b| b.next_at > now) {
+            return false;
+        }
+        let row = match self.meta.tls_cert_get(host).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!(host, error = %e, "on-demand certificate lookup failed");
+                return false;
+            }
+        };
+        if row.as_ref().is_some_and(|r| r.status == CUSTOM_STATUS) {
+            return false; // an uploaded certificate is never replaced by an order
+        }
+        if row.as_ref().is_none_or(|r| r.chain_pem.is_none()) && self.over_plan(tenant).await.unwrap_or(true) {
+            let _ = self.fail(host, tenant, "plan limit acme_max_certs reached", now).await;
+            return false;
+        }
+        tracing::info!(event = "tls.on_demand", host, "ordering a certificate on first use");
+        let outcome = self.issue(host, tenant, row.as_ref()).await;
+        matches!(outcome, Outcome::Done) && self.resolver.has(host)
+    }
+
+    /// Store an uploaded certificate for `host` (sealed key), serve it, and stop ordering one.
+    /// The leaf must name the host, match the key and not be expired.
+    pub async fn put_custom(
+        &self,
+        host: &str,
+        tenant: TenantId,
+        chain_pem: &str,
+        key_pem: &str,
+    ) -> Result<CertState, TlsError> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let parsed = parse_chain(chain_pem, key_pem)?;
+        if !crate::covers(chain_pem, &host)? {
+            return Err(TlsError::Cert(format!("the certificate does not name {host}")));
+        }
+        let now = now_ms();
+        if parsed.not_after <= now {
+            return Err(TlsError::Cert("the certificate is expired".into()));
+        }
+        let sealed = self.secrets.seal(&key_aad(&host), key_pem.as_bytes()).to_bytes();
+        self.meta
+            .tls_cert_put(TlsCertRow {
+                host: host.clone(),
+                tenant_id: tenant,
+                chain_pem: Some(chain_pem.to_string()),
+                key_sealed: Some(sealed),
+                not_before: Some(parsed.not_before),
+                not_after: Some(parsed.not_after),
+                status: CUSTOM_STATUS.into(),
+                last_error: None,
+                updated_at: now,
+            })
+            .await?;
+        self.resolver.set(&host, parsed.key);
+        self.backoff.lock().remove(&host);
+        self.set_state(&host, CUSTOM_STATUS, Some(parsed.not_after), None);
+        Ok(self.state(&host).unwrap_or(CertState {
+            status: CUSTOM_STATUS.into(),
+            not_after: Some(parsed.not_after),
+            last_error: None,
+        }))
+    }
+
+    /// Drop an uploaded certificate (the host falls back to an on-demand order). `false` when the
+    /// host has no uploaded certificate.
+    pub async fn remove_custom(&self, host: &str) -> Result<bool, TlsError> {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let is_custom = self
+            .meta
+            .tls_cert_get(&host)
+            .await?
+            .is_some_and(|r| r.status == CUSTOM_STATUS);
+        if !is_custom {
+            return Ok(false);
+        }
+        self.meta.tls_cert_delete(&host).await?;
+        self.resolver.remove(&host);
+        self.states.remove(&host);
+        Ok(true)
     }
 
     pub fn resolver(&self) -> &Arc<CertResolver> {
@@ -237,11 +369,27 @@ impl AcmeManager {
             .into_iter()
             .map(|r| (r.host.clone(), r))
             .collect();
-        for host in rows.keys().filter(|h| !desired.contains_key(*h)) {
-            self.meta.tls_cert_delete(host).await?;
-            self.resolver.remove(host);
-            self.states.remove(host);
-            self.backoff.lock().remove(host);
+        // Hosts the policy still allows (service slugs ordered on demand) keep their certificate
+        // and are renewed; the rest go away. An unloaded policy prunes nothing it owns.
+        let mut desired = desired;
+        let policy = self.policy.get();
+        let policy_ready = policy.is_some_and(|p| p.ready());
+        for host in rows.keys() {
+            if desired.contains_key(host) {
+                continue;
+            }
+            match policy.and_then(|p| p.allow(host)) {
+                Some(tenant) => {
+                    desired.insert(host.clone(), tenant);
+                }
+                None if policy.is_some() && !policy_ready => {}
+                None => {
+                    self.meta.tls_cert_delete(host).await?;
+                    self.resolver.remove(host);
+                    self.states.remove(host);
+                    self.backoff.lock().remove(host);
+                }
+            }
         }
         let renew_ms = i64::try_from(self.settings.acme.renew_before.as_millis()).unwrap_or(i64::MAX);
         for (host, tenant) in desired {
@@ -1059,6 +1207,124 @@ mod tests {
         let _builder = m.builder();
         // Nothing listens there: account creation fails with an error, not a panic.
         assert!(m.account().await.is_err());
+    }
+
+    struct Allow(&'static str, std::sync::atomic::AtomicBool);
+    impl Allow {
+        fn new(host: &'static str, ready: bool) -> Arc<Self> {
+            Arc::new(Self(host, ready.into()))
+        }
+    }
+    impl HostPolicy for Allow {
+        fn allow(&self, host: &str) -> Option<TenantId> {
+            (host == self.0).then(|| TenantId::from_u128(3))
+        }
+        fn ready(&self) -> bool {
+            self.1.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_orders_only_allowed_hosts_once_per_backoff() {
+        let server = MockServer::start_async().await;
+        fake_ca(&server, "pending", &["http-01"]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let acme = acme_with(&server.url("/directory"), vec![AcmeChallenge::Http01]);
+        let (m, meta) = manager_with(dir.path(), acme, "", 10, None);
+        // No policy: nothing is ever ordered.
+        assert!(!m.ensure("app.base.test").await);
+        assert!(meta.tls_cert_get("app.base.test").await.unwrap().is_none());
+        m.set_policy(Allow::new("app.base.test", true));
+        // A random SNI is refused without touching the CA or the store.
+        assert!(!m.ensure("random.base.test").await);
+        assert!(meta.tls_cert_get("random.base.test").await.unwrap().is_none());
+        // An allowed host is ordered (the fake CA fails it), then backs off.
+        assert!(!m.ensure("APP.base.test.").await);
+        assert!(failed_reason(&meta, "app.base.test").await.contains("order ended"));
+        let before = m.orders.lock().len();
+        assert!(!m.ensure("app.base.test").await);
+        assert_eq!(m.orders.lock().len(), before);
+        assert_eq!(before, 1);
+    }
+
+    #[tokio::test]
+    async fn ensure_respects_the_hourly_order_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 0);
+        m.set_policy(Allow::new("a.base.test", true));
+        assert!(!m.ensure("a.base.test").await);
+        assert!(meta.tls_cert_get("a.base.test").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn custom_certificate_is_validated_served_never_ordered_and_removable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 20);
+        let t = TenantId::from_u128(4);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = rcgen::CertificateParams::new(vec!["shop.example.com".into()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let (pem, key_pem) = (cert.pem(), key.serialize_pem());
+        let wrong = m.put_custom("other.example.com", t, &pem, &key_pem).await;
+        assert!(wrong.unwrap_err().to_string().contains("does not name"));
+        let other_key = rcgen::KeyPair::generate().unwrap().serialize_pem();
+        assert!(m.put_custom("shop.example.com", t, &pem, &other_key).await.is_err());
+        let st = m.put_custom("Shop.example.com", t, &pem, &key_pem).await.unwrap();
+        assert_eq!(st.status, CUSTOM_STATUS);
+        assert!(st.not_after.is_some());
+        assert!(m.resolver().has("shop.example.com"));
+        let row = meta.tls_cert_get("shop.example.com").await.unwrap().unwrap();
+        assert_eq!(row.status, CUSTOM_STATUS);
+        // The key is stored sealed, never as PEM.
+        assert!(!String::from_utf8_lossy(row.key_sealed.as_deref().unwrap()).contains("PRIVATE"));
+        assert_eq!(m.open_key("shop.example.com", row.key_sealed.as_deref().unwrap()).unwrap(), key_pem);
+        // Restart: it is served again and the renewal pass leaves it alone.
+        m.resolver().remove("shop.example.com");
+        m.load().await.unwrap();
+        assert!(m.resolver().has("shop.example.com"));
+        assert!(!due(Some(&row), now_ms(), i64::MAX / 4));
+        assert!(m.remove_custom("shop.example.com").await.unwrap());
+        assert!(!m.resolver().has("shop.example.com"));
+        assert!(!m.remove_custom("shop.example.com").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn expired_custom_certificate_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, _) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 20);
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::new(vec!["old.example.com".into()]).unwrap();
+        p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2021, 1, 1);
+        let cert = p.self_signed(&key).unwrap();
+        let e = m
+            .put_custom("old.example.com", TenantId::from_u128(1), &cert.pem(), &key.serialize_pem())
+            .await
+            .unwrap_err();
+        assert!(e.to_string().contains("expired"));
+    }
+
+    #[tokio::test]
+    async fn tick_keeps_policy_hosts_and_prunes_the_rest_only_when_ready() {
+        let dir = tempfile::tempdir().unwrap();
+        let (m, meta) = manager(dir.path(), "http://127.0.0.1:1/dir", "", 0);
+        let t = TenantId::from_u128(3);
+        for h in ["keep.base.test", "gone.base.test"] {
+            let mut r = row("issued", true, Some(i64::MAX / 2));
+            r.host = h.into();
+            r.tenant_id = t;
+            meta.tls_cert_put(r).await.unwrap();
+        }
+        let policy = Allow::new("keep.base.test", false);
+        m.set_policy(policy.clone());
+        m.tick().await;
+        assert_eq!(meta.tls_certs_list(None).await.unwrap().len(), 2, "unready policy prunes nothing");
+        policy.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        m.tick().await;
+        let hosts: Vec<_> = meta.tls_certs_list(None).await.unwrap().into_iter().map(|r| r.host).collect();
+        assert_eq!(hosts, vec!["keep.base.test".to_string()]);
     }
 
     #[test]

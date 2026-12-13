@@ -499,9 +499,20 @@ impl ArchiveFetcher for NoArchiveFetcher {
 }
 
 /// Certificate state of custom hosts (`HostView.tls`). Implemented by `rt-server` over `rt-tls`.
+#[async_trait::async_trait]
 pub trait TlsStatus: Send + Sync {
     /// `None` when the node has no `[tls]` / `[acme]` or the host has no certificate state yet.
     fn status(&self, host: &str) -> Option<crate::dto::TlsView>;
+    /// Store and serve an uploaded certificate for `host`; `Err` is a user-facing reason.
+    async fn put_custom(
+        &self,
+        host: &str,
+        tenant: rt_types::TenantId,
+        certificate: &str,
+        private_key: &str,
+    ) -> Result<crate::dto::TlsView, String>;
+    /// Drop an uploaded certificate; `false` when the host had none.
+    async fn delete_custom(&self, host: &str) -> Result<bool, String>;
 }
 
 /// Built-in DNS server control (`rt-dns`), implemented by `rt-server`.
@@ -513,9 +524,22 @@ pub trait DnsControl: Send + Sync {
 /// [`TlsStatus`] of a node without certificate management.
 pub struct NoTls;
 
+#[async_trait::async_trait]
 impl TlsStatus for NoTls {
     fn status(&self, _host: &str) -> Option<crate::dto::TlsView> {
         None
+    }
+    async fn put_custom(
+        &self,
+        _: &str,
+        _: rt_types::TenantId,
+        _: &str,
+        _: &str,
+    ) -> Result<crate::dto::TlsView, String> {
+        Err("TLS is not enabled on this node".into())
+    }
+    async fn delete_custom(&self, _: &str) -> Result<bool, String> {
+        Ok(false)
     }
 }
 
@@ -559,7 +583,10 @@ pub trait ClusterControl: Send + Sync {
     fn owns_service(&self, _service: rt_types::ServiceId) -> bool {
         self.is_fenced_leader()
     }
-    fn admit_service(&self, _service: rt_types::ServiceId) -> ClusterFuture<'_, Result<Option<crate::cluster::hold::AdmissionPermit>, ClusterApiError>> {
+    fn admit_service(
+        &self,
+        _service: rt_types::ServiceId,
+    ) -> ClusterFuture<'_, Result<Option<crate::cluster::hold::AdmissionPermit>, ClusterApiError>> {
         Box::pin(std::future::ready(Ok(None)))
     }
     /// Pin service revisions and backend configuration while a migration owns their snapshot.

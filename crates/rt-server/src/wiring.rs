@@ -1914,8 +1914,11 @@ pub async fn start_with(
     let mut sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone())
         .warm_targets(warm_targets.clone())
         .executor(
-            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone())
-                .with_metrics(metrics_d.clone()).with_migration_bridge(machine_migrations.clone()),
+            move || {
+                DenoExecutor::new(dcfg_d.clone(), host_d.clone())
+                    .with_metrics(metrics_d.clone())
+                    .with_migration_bridge(machine_migrations.clone())
+            },
             deno_cache.clone(),
             deno_fp,
         )
@@ -2223,6 +2226,7 @@ pub async fn start_with(
         Arc::new(local_secrets(&master, master_previous.as_ref())),
         plans.clone(),
         None,
+        routes.clone(),
     )
     .await?;
     let tls_status: Arc<dyn rt_api::state::TlsStatus> = match tls.as_ref().and_then(|t| t.manager.clone()) {
@@ -2281,7 +2285,11 @@ pub async fn start_with(
     let barrier = axum::middleware::from_fn_with_state(replication.clone(), crate::cluster::replication_barrier);
     {
         let migrations = crate::cluster::migration::MigrationRuntime::new(
-            &cluster, local_data.clone(), queue_db.clone(), catalog_meta.clone(), artifacts.clone(),
+            &cluster,
+            local_data.clone(),
+            queue_db.clone(),
+            catalog_meta.clone(),
+            artifacts.clone(),
         );
         migration_hooks::install(&migrations, node.clone(), deno_migrations.clone(), t2.clone());
         let _ = cluster.migrations.set(migrations.clone());
@@ -2289,18 +2297,28 @@ pub async fn start_with(
         let _ = cluster.queue.set(queue_db.clone());
         let _ = cluster.services.set(service_table.clone());
         let standby_deno = deno_migrations.clone();
-        let _ = cluster.is_warm.set(Arc::new(move |service| standby_deno.is_warm(service)));
+        let _ = cluster
+            .is_warm
+            .set(Arc::new(move |service| standby_deno.is_warm(service)));
         let migration_metrics = metrics.clone();
         let _ = migrations.observer.set(Arc::new(move |observation| {
             use crate::cluster::migration::MigrationObservation;
             match observation {
                 MigrationObservation::Phase { phase, seconds } => {
                     let phase = format!("{phase:?}");
-                    migration_metrics.migration_phase_seconds.with_label_values(&[&phase]).observe(seconds);
+                    migration_metrics
+                        .migration_phase_seconds
+                        .with_label_values(&[&phase])
+                        .observe(seconds);
                 }
                 MigrationObservation::Pause { seconds } => migration_metrics.migration_pause_seconds.observe(seconds),
-                MigrationObservation::Result { result } => migration_metrics.migration_total.with_label_values(&[result]).inc(),
-                MigrationObservation::Bytes { kind, bytes } => migration_metrics.migration_bytes_copied.with_label_values(&[kind]).inc_by(bytes),
+                MigrationObservation::Result { result } => {
+                    migration_metrics.migration_total.with_label_values(&[result]).inc()
+                }
+                MigrationObservation::Bytes { kind, bytes } => migration_metrics
+                    .migration_bytes_copied
+                    .with_label_values(&[kind])
+                    .inc_by(bytes),
                 MigrationObservation::Catchup => migration_metrics.migration_catchup_rounds.inc(),
             }
         }));
@@ -2313,7 +2331,11 @@ pub async fn start_with(
             invoke_router(state.clone(), Listener::Public),
             control_router(state.clone()).layer(barrier.clone()),
         );
-        cluster.set_peer_routes(peer_routes.merge(migrations.routes()).merge(cluster.data_plane_routes()));
+        cluster.set_peer_routes(
+            peer_routes
+                .merge(migrations.routes())
+                .merge(cluster.data_plane_routes()),
+        );
         crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
         if cluster.is_member() {
             cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;

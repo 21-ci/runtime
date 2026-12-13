@@ -4245,6 +4245,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::telemetry::telemetry_preview, crate::telemetry::telemetry_console,
         crate::sockets::service_sockets_close,
         hosts_list, hosts_get, hosts_put, hosts_verify, hosts_delete,
+        crate::certs::certificate_put, crate::certs::certificate_get, crate::certs::certificate_delete,
         schedules_list, schedules_once_list, schedules_create, schedules_patch, schedules_delete,
         queue_enqueue, queue_stats, dlq_list, dlq_redrive, dlq_purge,
         logs_get, stats_get, events_get, data_export, data_export_hint,
@@ -4267,7 +4268,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         CreateKeyBody, CreateTokenBody, KeyView, KeyCreated,
         CreateProjectBody, CreateEnvironmentBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
         CreateServiceBody, PatchServiceBody, ServiceStatus, AdmissionView, ServiceView, ServicePage,
-        VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView, HostBody,
+        VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView, HostBody, crate::certs::CertificateBody, crate::dto::TlsView,
         ScheduleBody, ScheduleView, OnceScheduleView, OncePage, EnqueueBody, Enqueued, QueueStatsView, Redriven,
         LogView, LogsPage, EventView, EventsPage,
     )),
@@ -4457,6 +4458,12 @@ pub fn control_router(state: ApiState) -> Router {
             put(secrets_put).delete(secrets_delete),
         )
         .route("/v1/services/{s}/hosts/{host}/verify", post(hosts_verify))
+        .route(
+            "/v1/services/{s}/hosts/{host}/certificate",
+            get(crate::certs::certificate_get)
+                .put(crate::certs::certificate_put)
+                .delete(crate::certs::certificate_delete),
+        )
         .route("/v1/services/{s}/hosts", get(hosts_list))
         .route(
             "/v1/services/{s}/hosts/{host}",

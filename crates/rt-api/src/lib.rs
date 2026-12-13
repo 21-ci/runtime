@@ -19,6 +19,7 @@ pub mod apply;
 pub mod assets;
 pub mod assets_serve;
 pub mod auth;
+pub mod certs;
 pub mod backups;
 pub mod branches;
 pub mod cluster;

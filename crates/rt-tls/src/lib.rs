@@ -19,6 +19,6 @@ mod resolver;
 
 pub use challenges::Challenges;
 pub use error::TlsError;
-pub use manager::{AcmeManager, AcmeSettings, CertState, ACCOUNT_SECRET};
-pub use pem::{parse_chain, ParsedCert};
+pub use manager::{AcmeManager, AcmeSettings, CertState, HostPolicy, ACCOUNT_SECRET, CUSTOM_STATUS};
+pub use pem::{covers, parse_chain, ParsedCert};
 pub use resolver::{CertResolver, ACME_TLS_ALPN};

@@ -42,9 +42,48 @@ pub fn parse_chain(chain_pem: &str, key_pem: &str) -> Result<ParsedCert, TlsErro
     })
 }
 
+/// Whether the leaf of `chain_pem` names `host` (a DNS SAN, exact or a one-label `*.` wildcard;
+/// the subject CN is not consulted).
+pub fn covers(chain_pem: &str, host: &str) -> Result<bool, TlsError> {
+    use x509_parser::extensions::GeneralName;
+    let chain = rustls_pemfile::certs(&mut chain_pem.as_bytes())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| TlsError::Cert(format!("chain: {e}")))?;
+    let Some(leaf) = chain.first() else {
+        return Err(TlsError::Cert("empty chain".into()));
+    };
+    let (_, x509) = x509_parser::parse_x509_certificate(leaf).map_err(|e| TlsError::Cert(format!("leaf: {e}")))?;
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let wild = host.split_once('.').map(|(_, rest)| format!("*.{rest}"));
+    let san = x509
+        .subject_alternative_name()
+        .map_err(|e| TlsError::Cert(format!("subject alternative names: {e}")))?;
+    Ok(san.is_some_and(|ext| {
+        ext.value.general_names.iter().any(|n| match n {
+            GeneralName::DNSName(d) => {
+                let d = d.to_ascii_lowercase();
+                d == host || wild.as_deref() == Some(d.as_str())
+            }
+            _ => false,
+        })
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn covers_matches_exact_and_one_label_wildcard() {
+        let (c, _) = pair("a.test");
+        assert!(covers(&c, "A.test.").unwrap());
+        assert!(!covers(&c, "b.test").unwrap());
+        let (w, _) = pair("*.w.test");
+        assert!(covers(&w, "x.w.test").unwrap());
+        assert!(!covers(&w, "w.test").unwrap());
+        assert!(!covers(&w, "x.y.w.test").unwrap());
+        assert!(covers("", "a.test").is_err());
+    }
 
     fn pair(host: &str) -> (String, String) {
         let key = rcgen::KeyPair::generate().unwrap();

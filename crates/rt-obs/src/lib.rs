@@ -33,7 +33,9 @@ pub fn observe_dispatch(metrics: Option<&Metrics>, runtime: &'static str) {
         if let Some(from) = last.replace(Some(runtime)) {
             if from != runtime {
                 if let Some(m) = metrics {
-                    m.dispatch_runtime_switch_total.with_label_values(&[from, runtime]).inc();
+                    m.dispatch_runtime_switch_total
+                        .with_label_values(&[from, runtime])
+                        .inc();
                 }
             }
         }

@@ -42,6 +42,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (8, include_str!("../migrations/meta_0008_telemetry.sql")),
     (9, include_str!("../migrations/meta_0009_project_config.sql")),
     (10, include_str!("../migrations/meta_0010_public_block.sql")),
+    (11, include_str!("../migrations/meta_0011_tls_custom.sql")),
 ];
 
 /// The persisted part of the anonymous daily report.
