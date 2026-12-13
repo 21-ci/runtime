@@ -1707,6 +1707,84 @@ mod tests {
         assert_eq!(a.node_id(), None);
     }
 
+    /// The peer listener's routes on a node that does not lead: `/blob` answers what the store
+    /// holds (204 for an artifact it lacks), the replication routes refuse an unauthenticated peer
+    /// (403) and a non-leader (503), and `/forward` reaches the control or the public router.
+    #[tokio::test]
+    async fn peer_routes_answer_blobs_and_guard_replication() {
+        use rt_store::LocalArtifactStore;
+        let (a, dir) = single().await;
+        let meta = SqliteMetaStore::open(&dir.path().join("m.db")).expect("meta");
+        let artifacts: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("art")).expect("art");
+        let data = LocalServiceData::open(rt_store::DataConfig::new(dir.path().join("data"))).expect("data");
+        let sync = Arc::new(ReplicationSync::with_leader(Box::new(|| false), meta.clone()));
+        let control = Router::new().route("/v1/ping", get(|| async { "control" }));
+        let public = Router::new().route("/hello", get(|| async { "public" }));
+        let app = peer_routes(a.node.clone(), data, artifacts.clone(), meta, sync, public, control);
+        let send = |method: &str, uri: String, san: Option<&str>, body: &'static str| {
+            let mut req = AxRequest::builder()
+                .method(method)
+                .uri(uri)
+                .body(Body::from(body))
+                .expect("req");
+            if let Some(s) = san {
+                req.extensions_mut().insert(PeerSan(Some(s.to_string())));
+            }
+            let app = app.clone();
+            async move {
+                let resp = app.oneshot(req).await.expect("resp");
+                let status = resp.status();
+                let body = axum::body::to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+                (status, body)
+            }
+        };
+
+        let stored = artifacts.put(Bytes::from_static(b"wasm bytes")).await.expect("put");
+        let blob = |d: &Digest| BLOB_PATH.replace("{sha256}", &d.hex());
+        let (s, b) = send("GET", blob(&stored), None, "").await;
+        assert_eq!((s, &b[..]), (StatusCode::OK, &b"wasm bytes"[..]));
+        let (s, b) = send("GET", blob(&Digest::of(b"absent")), None, "").await;
+        assert_eq!(s, StatusCode::NO_CONTENT);
+        assert!(b.is_empty());
+        let (s, _) = send("GET", BLOB_PATH.replace("{sha256}", "not-hex"), None, "").await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+
+        let wal = WAL_PATH.replace("{db}", &ServiceId::new().to_string());
+        for path in [wal.as_str(), SYNC_PATH, CATALOG_PATH] {
+            let (s, _) = send("POST", path.to_string(), None, "{}").await;
+            assert_eq!(s, StatusCode::FORBIDDEN, "{path} without a peer certificate");
+            let (s, _) = send("POST", path.to_string(), Some("node-b"), "{}").await;
+            assert_eq!(s, StatusCode::SERVICE_UNAVAILABLE, "{path} on a non-leader");
+        }
+
+        let (s, b) = send("GET", format!("{FORWARD_PATH}/v1/ping"), None, "").await;
+        assert_eq!((s, &b[..]), (StatusCode::OK, &b"control"[..]));
+        let (s, b) = send("GET", format!("{FORWARD_PATH}/hello"), None, "").await;
+        assert_eq!((s, &b[..]), (StatusCode::OK, &b"public"[..]));
+    }
+
+    /// Malformed catalog polls are refused; a catalog answer that does not restore is not applied.
+    #[tokio::test]
+    async fn malformed_catalog_traffic_is_refused() {
+        use rt_store::LocalArtifactStore;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let meta = SqliteMetaStore::open(&dir.path().join("m.db")).expect("meta");
+        let req = AxRequest::builder()
+            .uri(CATALOG_PATH)
+            .body(Body::from("not json"))
+            .expect("req");
+        assert_eq!(catalog_answer(&meta, 1, req).await.status(), StatusCode::BAD_REQUEST);
+
+        let art: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("a")).expect("art");
+        let hook: CatalogHook = Arc::new(|| Box::pin(async {}));
+        let none = |_: Digest| async { Fetched::Failed };
+        let mut answer = vec![0u8; CATALOG_HEADER];
+        answer.extend_from_slice(b"this is not a sqlite database");
+        assert!(apply_catalog(&answer, &meta, art.as_ref(), &none, &hook)
+            .await
+            .is_none());
+    }
+
     #[tokio::test]
     async fn forward_without_leader_is_503() {
         let (a, _d) = single().await;
@@ -1714,6 +1792,41 @@ mod tests {
         let err = a.forward(req).await.unwrap_err();
         assert_eq!(err.status, 503);
         assert_eq!(err.code, "not_leader");
+    }
+
+    /// The real replication loop on a node outside any cluster holds no data and makes no copy
+    /// read-only; it keeps waiting until it is stopped.
+    #[tokio::test]
+    async fn replication_idles_outside_a_cluster() {
+        use rt_store::LocalArtifactStore;
+        let (a, dir) = single().await;
+        let meta = SqliteMetaStore::open(&dir.path().join("m.db")).expect("meta");
+        let artifacts: Arc<dyn ArtifactStore> = LocalArtifactStore::open(&dir.path().join("art")).expect("art");
+        let data = LocalServiceData::open(rt_store::DataConfig::new(dir.path().join("data"))).expect("data");
+        let reloads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hook: CatalogHook = {
+            let reloads = reloads.clone();
+            Arc::new(move || {
+                reloads.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async {})
+            })
+        };
+        let task = tokio::spawn(run_replication(
+            Arc::new(a),
+            data,
+            Services::default(),
+            meta,
+            artifacts,
+            hook,
+        ));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!task.is_finished());
+        assert_eq!(
+            reloads.load(Ordering::Relaxed),
+            0,
+            "no catalog pulled outside a cluster"
+        );
+        task.abort();
     }
 
     #[tokio::test]
