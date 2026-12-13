@@ -35,18 +35,20 @@ fn ac_wsm_09_container_2g_pool_slots_derive_from_the_budget() {
 fn ac_wsm_09_slots_scale_with_budget_and_plan_maximum() {
     let slots = |budget: u64, max_mem: u64| PoolSizing::from_budget(budget, max_mem, 0).slots;
     assert_eq!(slots(GIB, 128 * MIB), 128);
-    assert_eq!(slots(4 * GIB, 128 * MIB), 512);
-    assert_eq!(slots(4 * GIB, 256 * MIB), 512, "the plan maximum does not shrink the pool");
-    assert_eq!(slots(4 * GIB, 4 * MIB), 1024, "a plan maximum below the footprint is the footprint");
+    assert_eq!(slots(GIB / 2, 128 * MIB), 64);
+    assert_eq!(slots(GIB / 2, 256 * MIB), 64, "the plan maximum does not shrink the pool");
+    assert_eq!(slots(GIB / 2, 4 * MIB), 128, "a plan maximum below the footprint is the footprint");
     assert_eq!(
-        PoolSizing::from_budget(4 * GIB, 128 * MIB, 16 * MIB).slots,
-        256,
+        PoolSizing::from_budget(GIB / 2, 128 * MIB, 16 * MIB).slots,
+        32,
         "memory kept resident per released slot is budgeted"
     );
     // never zero, never above the cap
     assert_eq!(slots(MIB, 128 * MIB), 1);
     assert_eq!(slots(0, 128 * MIB), 1);
     assert_eq!(u64::from(slots(1 << 50, MIB)), MAX_POOL_SLOTS);
+    // the cap keeps one node's pool under ~1 TiB of address space
+    assert_eq!(slots(4 * GIB, 128 * MIB), 254);
 }
 
 /// A 1 GB box (OCI E2.1.Micro): with slots sized by the 128 MB plan maximum the budget gave one

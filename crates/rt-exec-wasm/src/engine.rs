@@ -18,8 +18,17 @@ use std::time::Duration;
 
 use wasmtime::{Config, Engine, InstanceAllocationStrategy, OptLevel, PoolingAllocationConfig};
 
-/// Upper bound on pool slots regardless of budget.
-pub const MAX_POOL_SLOTS: u64 = 10_000;
+/// Virtual address space one slot's linear memory reserves: wasmtime's 4 GiB reservation (bounds
+/// checks elided by guard pages) plus its 32 MiB guard region, both set explicitly in
+/// [`build_engine`].
+pub const SLOT_VA_BYTES: u64 = MEMORY_RESERVATION + MEMORY_GUARD;
+const MEMORY_RESERVATION: u64 = 4 << 30;
+const MEMORY_GUARD: u64 = 32 << 20;
+/// Address space the pool of one node may reserve (~1 TiB): several nodes, or test harnesses
+/// running dozens of nodes in one process, must fit the 128 TiB user address space.
+pub const POOL_VA_LIMIT: u64 = 1 << 40;
+/// Upper bound on pool slots regardless of budget: what fits [`POOL_VA_LIMIT`] (254).
+pub const MAX_POOL_SLOTS: u64 = POOL_VA_LIMIT / SLOT_VA_BYTES;
 
 /// Resident memory one pool slot is budgeted for: a small instance's state plus what stays
 /// resident after release. A slot only reserves *address space* for the plan-maximum memory;
@@ -113,12 +122,20 @@ pub fn build_engine(cfg: &WasmEngineConfig) -> wasmtime::Result<Engine> {
     // SECURITY.md "WASM sandbox": a table holds at most this many elements (WLOAD-005).
     pool.table_elements(MAX_TABLE_ELEMENTS);
     pool.max_memory_size(cfg.pool.max_memory_bytes);
+    c.memory_reservation(MEMORY_RESERVATION);
+    c.memory_guard_size(MEMORY_GUARD);
     pool.linear_memory_keep_resident(cfg.pool.keep_resident);
     pool.max_unused_warm_slots(cfg.pool.max_unused_warm_slots.min(cfg.pool.slots));
     pool.total_stacks(cfg.pool.total_stacks());
     c.allocation_strategy(InstanceAllocationStrategy::Pooling(pool));
 
-    let engine = Engine::new(&c)?;
+    let engine = Engine::new(&c).map_err(|e| {
+        e.context(format!(
+            "pooling allocator: {} slots x {} MiB of address space",
+            cfg.pool.slots,
+            SLOT_VA_BYTES >> 20
+        ))
+    })?;
     let mut entries = admissions().lock();
     entries.retain(|(weak, _)| weak.upgrade().is_some());
     entries.push((

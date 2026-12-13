@@ -1782,7 +1782,7 @@ pub async fn start_with(
         pool: sizing,
         fuel: cfg.wasm.fuel,
     })
-    .map_err(startup("wasmtime engine"))?;
+    .map_err(|e| ServerError::Startup(format!("wasmtime engine: {e:#}")))?;
     // Idle (reusable / warm) WASM instances of all Machines hold at most half the pool's slots.
     let idle_slots = IdleSlots::for_pool(&sizing);
     let ticker = EpochTicker::spawn(engine.clone(), EPOCH_TICK);

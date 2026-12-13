@@ -391,7 +391,7 @@ max_unused_warm_slots = 100     # Pool slots kept warm (affine to their module) 
                                  # Profile-scoped: max_density=0, min_latency=1000
 ```
 
-The pooling allocator is sized at startup: `slots = wasm budget / 8 MiB per-slot footprint` (or `linear_memory_keep_resident` if larger; at most 10,000)
+The pooling allocator is sized at startup: `slots = wasm budget / 8 MiB per-slot footprint` (or `linear_memory_keep_resident` if larger; at most 254, so the pool reserves no more than ~1 TiB of address space at 4 GiB + 32 MiB per slot)
 component instances, memories and async stacks (`total_stacks = slots`: each running task holds one slot
 and at most one stack). `max_unused_warm_slots` and `linear_memory_keep_resident` decide how much of a
 released slot stays warm: more for `min_latency` (faster re-instantiation, more RSS), none for
