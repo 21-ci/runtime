@@ -10,6 +10,15 @@ isolation. It is for operators tuning a node and for developers who want to know
 The cost model behind it is in [Performance characteristics](../concepts/performance.md); how to size a node and
 measure the cost of your own services is in [Resource requirements](resources.md).
 
+## Reproducible tier comparisons
+
+The operator harness in `tests/bench/tiers/` records calibration, per-run raw evidence and
+median/range tables for rt-Deno, rt-WASM, workerd and OpenWorkers. Read its `README.md`
+before installing or running it: a three-second local dry run validates plumbing, not capacity.
+Standalone engine rows without equivalent storage APIs are explicitly N/A; compute-only
+context-switch rows must not be compared as equivalent work to rt's KV-backed case.
+No three-tier performance result is implied by the harness itself.
+
 ## Where the time goes
 
 Every request passes the same phases, and every response reports them in the `server-timing` header:

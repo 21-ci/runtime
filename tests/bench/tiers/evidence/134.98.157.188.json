@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "retrieved_utc": "2026-12-13T05:44:06Z",
+  "hostname": "instance-20261213-0139",
+  "kernel": "6.8.0-1062-oracle",
+  "arch": "x86_64",
+  "cpu": "AMD EPYC 7551 32-Core Processor",
+  "vcpus": 2,
+  "ram_bytes": 1002917888,
+  "available_ram_bytes": 385515520,
+  "disk_total_bytes": 48274628608,
+  "disk_free_bytes": 45670113280,
+  "kind": null,
+  "rss_bytes": null,
+  "instance_rss_bytes": null,
+  "per_service_disk_bytes": null,
+  "suggested_level_cap": null,
+  "notes": [
+    "Cap unavailable until measured RSS/disk deltas are supplied; do not infer capacity from idle inventory."
+  ]
+}
