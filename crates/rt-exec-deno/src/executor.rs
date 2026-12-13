@@ -1441,6 +1441,12 @@ impl Driver {
         if over(charged, baseline) {
             return Err("refused_memory");
         }
+        {
+            let _entered = iso.enter();
+            let rt = &mut iso.runtime;
+            deno_core::scope!(scope, rt);
+            iso.mem.0.settle_idle(scope);
+        }
         let mut s = op_state.borrow_mut();
         if let Some(t) = s.try_take::<TaskOps>() {
             if let (true, Some(Ok(env))) = (t.env_read, &t.env) {

@@ -170,8 +170,8 @@ semantics:
   `{category="wasm_reuse"}`). They are dropped first when memory pressure reaches `High`.
 
 How many are kept: the autoscaler publishes a warm target per service from recent demand, capped by
-`sched.warm_share` of the memory budget. Without a target, Deno keeps up to `deno.reuse_max_idle` (4) per service
-version and machine, `deno.reuse_max_idle_total` (16) per machine overall; WASM up to `wasm.reuse_max_idle` (8) per
+`sched.warm_share` of the memory budget. Without a target, Deno keeps up to `deno.reuse_max_idle` (32) per service
+version and machine, `deno.reuse_max_idle_total` (auto from the budget, e.g. 104 on a 13 GB, 8-machine node) per machine overall; WASM up to `wasm.reuse_max_idle` (8) per
 service and processor.
 
 ## First-request cost

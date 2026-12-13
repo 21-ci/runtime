@@ -361,7 +361,8 @@ section! {
         /// Kept isolates per service version on one Machine when the scheduler publishes no
         /// warm target for it.
         pub reuse_max_idle: u32,
-        /// Kept isolates per Machine across services (the oldest go first).
+        /// Kept isolates per Machine across services (the oldest go first). 0 = derived from the
+        /// memory budget: a quarter of it over a few MB per kept isolate, split across Machines.
         pub reuse_max_idle_total: u32,
         /// A kept isolate unused this long is disposed.
         #[serde(with = "serde_duration")]
@@ -380,8 +381,8 @@ impl Default for DenoConfig {
             max_bound_per_m: None,
             isolate_pool_per_p: None,
             reuse_isolates: None,
-            reuse_max_idle: 4,
-            reuse_max_idle_total: 16,
+            reuse_max_idle: 32,
+            reuse_max_idle_total: 0,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
         }

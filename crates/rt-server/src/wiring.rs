@@ -1760,7 +1760,8 @@ pub async fn start_with(
     .with_streams(late_events.clone());
 
     // 6. engines and caches
-    let dcfg = DenoExecutorConfig::from_config(&cfg);
+    let machines = cfg.resolve_processors(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+    let dcfg = DenoExecutorConfig::from_config(&cfg).with_budget(budget.bytes, machines);
     rt_exec_deno::init_v8_once(&dcfg);
     let deno_fp = rt_exec_deno::engine_fingerprint(&dcfg.v8_flags);
     let max_memory = u64::from(

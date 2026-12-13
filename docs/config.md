@@ -361,9 +361,9 @@ reuse_isolates = false          # Keep an isolate with the evaluated module for 
                                  # request of the same service version (module state persists).
                                  # Service-scoped default:
                                  # max_density=false, min_latency=true
-reuse_max_idle = 4              # Kept isolates per service version per machine when the
+reuse_max_idle = 32             # Kept isolates per service version per machine when the
                                  # scheduler publishes no warm target (0 = keep none)
-reuse_max_idle_total = 16       # Kept isolates per machine, all services (oldest go first)
+reuse_max_idle_total = 0        # Kept isolates per machine, all services (oldest go first); 0 = budget/4 ÷ 4 MB ÷ machines, 16–1024
 reuse_idle_ttl = "60s"          # A kept isolate unused this long is disposed (not the published warm target's worth)
 reuse_max_uses = 1000           # Requests one kept isolate serves before it is replaced
 ```

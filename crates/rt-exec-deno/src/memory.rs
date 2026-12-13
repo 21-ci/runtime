@@ -322,6 +322,23 @@ impl MemAccount {
         !s.admit(total)
     }
 
+    /// The isolate is kept idle for reuse: charge the governor what it measurably holds (V8's
+    /// committed heap pages plus backing stores, wasm memories and blob parts), not its heap
+    /// limit. An idle isolate runs no code, so it cannot grow; the next task's `attach` charges
+    /// the full usage (heap limit included) to that task's reservation again.
+    pub fn settle_idle(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        let physical = scope.get_heap_statistics().total_physical_size() as u64;
+        let mut s = self.state.lock();
+        let held = physical
+            .saturating_add(s.buffers.max(s.external))
+            .saturating_add(s.wasm)
+            .saturating_add(s.blobs);
+        if let Some(r) = s.reservation.as_mut() {
+            let over = r.bytes().saturating_sub(held);
+            r.shrink(over);
+        }
+    }
+
     /// The isolate is gone: release the reservation now (backing stores Rust still holds are no
     /// longer the task's) and forget the wasm memories. Runs on the isolate's thread.
     pub fn close(&self) {

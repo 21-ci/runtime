@@ -557,16 +557,16 @@
       },
       "reuse_max_idle": {
         "type": "int",
-        "default": 4,
+        "default": 32,
         "min": 0,
         "help": "Kept isolates per service version per machine when no warm target is published (0 = keep none)",
         "profile_scoped": false
       },
       "reuse_max_idle_total": {
         "type": "int",
-        "default": 16,
+        "default": 0,
         "min": 0,
-        "help": "Kept isolates per machine across services; the oldest go first",
+        "help": "Kept isolates per machine across services; the oldest go first; 0 = derived from the memory budget (a quarter of it at ~4 MB per isolate, split across machines, 16-1024)",
         "profile_scoped": false
       },
       "reuse_idle_ttl": {

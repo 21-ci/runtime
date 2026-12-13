@@ -88,8 +88,8 @@ v8_flags = ["--single-threaded-gc"]
 max_bound_per_m = 32            # Fewer, longer-lived isolates
 isolate_pool_per_p = 4          # Large pool per processor
 reuse_isolates = true           # Keep evaluated isolates per service version
-reuse_max_idle = 4
-reuse_max_idle_total = 16
+reuse_max_idle = 32
+reuse_max_idle_total = 0
 reuse_idle_ttl = "60s"
 reuse_max_uses = 1000
 

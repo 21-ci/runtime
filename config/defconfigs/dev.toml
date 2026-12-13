@@ -88,8 +88,8 @@ v8_flags = ["--single-threaded-gc", "--inspect=127.0.0.1:9229"]
 max_bound_per_m = 16
 isolate_pool_per_p = 0
 reuse_isolates = false
-reuse_max_idle = 4
-reuse_max_idle_total = 16
+reuse_max_idle = 32
+reuse_max_idle_total = 0
 reuse_idle_ttl = "60s"
 reuse_max_uses = 1000
 
