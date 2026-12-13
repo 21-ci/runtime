@@ -269,7 +269,7 @@ pub struct Metrics {
     pub async_throttled_total: IntCounter,
     pub async_finished_total: IntCounterVec, // condition = success|retries_exhausted|event_age_exceeded|unreadable
     pub async_failed_evicted_total: IntCounter,
-    pub instance_keepalive_total: IntCounterVec, // kind = deno|wasm, outcome = kept|handoff|disposed|reused|expired|shed
+    pub instance_keepalive_total: IntCounterVec, // kind = deno|wasm, outcome = kept|handoff|disposed|reused|expired|shed|refused_<reason>
     // Opt-in per-service
     pub service_requests_total: Option<IntCounterVec>, // service, status_class
     pub service_duration_seconds: Option<HistogramVec>, // service

@@ -1360,9 +1360,17 @@ impl Driver {
             self.handle.charge_cpu(guard.used().saturating_sub(at_head));
         }
         iso.loader.flush_cache_stats(self.metrics.as_deref());
+        let refused = match (self.warm_id, reusable) {
+            (None, _) => None,
+            (Some(_), false) => Some("refused_pending"),
+            (Some(_), true) => self.keep(&mut iso, &op_state).err(),
+        };
         let kept = match self.warm_id {
-            Some(id) if reusable && self.keep(&mut iso, &op_state) => self.park(id, iso),
+            Some(id) if refused.is_none() => self.park(id, iso),
             _ => {
+                if let Some(reason) = refused {
+                    keepalive(self.metrics.as_deref(), reason, 1);
+                }
                 dispose_later(&self.shared, self.cfg.dispose_backlog, iso);
                 false
             }
@@ -1388,14 +1396,21 @@ impl Driver {
     /// charged memory within 3/4 of the task limit and not grown more than [`REUSE_MAX_GROWTH`]
     /// (or half) past what it held after its first task. If so, the task context is removed
     /// (remembering whether the guest read env) and what the task left open is closed.
-    fn keep(&self, iso: &mut Isolate, op_state: &Rc<RefCell<deno_core::OpState>>) -> bool {
+    /// Refusals are named for `rt_instance_keepalive_total{outcome}`.
+    fn keep(&self, iso: &mut Isolate, op_state: &Rc<RefCell<deno_core::OpState>>) -> Result<(), &'static str> {
         let killed = self.kill_reason.lock().is_some()
             || self.guard.tripped()
             || iso.oom()
             || iso.mem.0.buffers_refused()
             || iso.handle.is_execution_terminating();
-        if killed || iso.reuse.uses >= self.cfg.reuse_max_uses || self.host.deps().mem.pressure() >= Pressure::High {
-            return false;
+        if killed {
+            return Err("refused_killed");
+        }
+        if iso.reuse.uses >= self.cfg.reuse_max_uses {
+            return Err("refused_uses");
+        }
+        if self.host.deps().mem.pressure() >= Pressure::High {
+            return Err("refused_pressure");
         }
         let limit = self.limit_bytes;
         let over = |charged: u64, baseline: u64| {
@@ -1410,7 +1425,7 @@ impl Driver {
             iso.mem.0.check(scope)
         };
         if !within {
-            return false; // LCOV_EXCL_LINE: the last poll's sample already killed a task over its limit
+            return Err("refused_memory"); // LCOV_EXCL_LINE: the last poll's sample already killed a task over its limit
         }
         let mut charged = iso.mem.0.charged();
         if over(charged, iso.reuse.baseline.unwrap_or(charged)) && iso.mem.0.buffer_bytes() > BUFFER_ALLOWANCE {
@@ -1424,7 +1439,7 @@ impl Driver {
         }
         let baseline = *iso.reuse.baseline.get_or_insert(charged);
         if over(charged, baseline) {
-            return false;
+            return Err("refused_memory");
         }
         let mut s = op_state.borrow_mut();
         if let Some(t) = s.try_take::<TaskOps>() {
@@ -1445,7 +1460,7 @@ impl Driver {
                 r.close();
             }
         }
-        true
+        Ok(())
     }
 
     /// Keep a reusable isolate per the service's `min_run_time` (`rt_sched::after_answer`): unset,
