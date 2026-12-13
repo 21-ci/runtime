@@ -123,7 +123,7 @@ The three endpoints need no credentials: keep the metrics listener private. Node
 | Backups | `rt_backup_last_success_timestamp`, `rt_backup_duration_seconds`, `rt_backup_peak_wal_bytes` |
 | Memory | `rt_mem_budget_bytes`, `rt_mem_committed_bytes{category}`, `rt_mem_rss_bytes`, `rt_mem_fragmentation_ratio`, `rt_mem_pressure_level` |
 | Cache | `rt_cache_entries{tier}`, `rt_cache_bytes{tier}`, `rt_cache_hits_total{tier}`, `rt_cache_misses_total{tier}`, `rt_cache_evictions_total{tier,reason}`, `rt_cache_unreserved_inserts_total` (T1 inserts held without a memory reservation: the governor refused and nothing was evictable) |
-| Executors | `rt_deno_isolate_create_seconds`, `rt_deno_code_cache_total{result}`, `rt_wasm_instantiate_seconds`, `rt_wasm_pool_slots` |
+| Executors | `rt_deno_isolate_create_seconds`, `rt_deno_code_cache_total{result}`, `rt_wasm_instantiate_seconds`, `rt_wasm_pool_slots`, `rt_dispatch_runtime_switch_total{from,to}`, `rt_dispatch_to_start_seconds{runtime,source}` |
 | Build | `rt_build_total{kind,result}`, `rt_build_seconds{kind}` |
 | I/O | `rt_http_requests_total{listener,status_class}`, `rt_ingress_conn_rejected_total` (connections closed at accept by `ingress.max_conns_per_ip`), `rt_ingress_rate_limited_total{rule}` (requests refused by an `ingress.rate_rules` entry, by its index), `rt_egress_requests_total{result}`, `rt_egress_bytes_total` |
 | Triggers | `rt_schedule_fires_total`, `rt_schedule_skipped_total`, `rt_schedule_denied_total` (fires dropped because the tenant's plan no longer allows `interval` / `cron`), `rt_queue_depth` (ready messages over all services), `rt_queue_dlq_total` |
