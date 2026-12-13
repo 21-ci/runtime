@@ -35,6 +35,29 @@ lines+=['','## Startup and calibration','','| Source | Target | Level | Startup 
 for root in a.inputs:
     if root.is_dir():
         for path in sorted(root.rglob('startup.json')):
-            r=json.loads(path.read_text());lines.append(f'| {path} | {r["target"]} | {r["level"]} | {r["startup_ms"]:.2f} | {r["rss_bytes"]/1024**2:.2f} |')
-lines+=['','## Missing evidence','','Creates: N/A where no counter is exposed; rt Prometheus snapshots retain available counters.','Fresh/reuse/cold counts and init p99: retained by class in each raw JSON/result row; classification uses server-timing, unavailable engines are no_timing.','Disk reports allocated bytes of owned target directories; Docker writable-layer/volume disk is not included and therefore OpenWorkers disk is incomplete.','No medium/big/small capacity or ranking claim is justified by a 3-second local dry run.','Small two-node cluster: no results unless explicitly exercised; do not infer from single-node results.','']
+            r=json.loads(path.read_text());lines.append(f'| {path} | {r["target"]} | {r["level"]} | {fmt(r["startup_ms"])} | {fmt(r["rss_bytes"]/1024**2 if r["rss_bytes"] is not None else None)} |')
+lines+=['','## Creates and fresh/reuse classification','','Counts are summed across repetitions; latency values are medians of per-run class percentiles, not pooled percentiles.','Creates are Prometheus counter deltas; fresh/reuse are server-timing classifications (init threshold 0.5 ms), not interchangeable counts.','','| Tier | Target | Case | Level | Mix | c | Mode | n | Creates total | Fresh | Reuse | Cold disk | Cold scratch | Errors | No timing | Init p99 fresh/reuse ms | N/A reason / scope |','|---|---|---|---:|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---|']
+for key,rs in sorted(groups.items(),key=lambda x:str(x[0])):
+    if 'na_reason' in rs[0]: continue
+    counts=collections.Counter()
+    for r in rs:
+        counts.update({name:c['count'] for name,c in r.get('classes',{}).items()})
+    creates=[r.get('creates') for r in rs]
+    complete=all(v is not None for v in creates)
+    inits=[]
+    for cls in ('hot_fresh','hot_reuse'):
+        values=[r.get('classes',{}).get(cls,{}).get('init_p99') for r in rs]
+        values=[v for v in values if v is not None]
+        inits.append(fmt(statistics.median(values) if values else None))
+    notes=sorted({r.get('creates_reason') or r.get('creates_scope','') for r in rs})
+    tail=[str(len(rs)),str(sum(creates)) if complete else 'N/A',*[str(counts[name]) for name in ('hot_fresh','hot_reuse','cold_disk','cold_scratch','error','no_timing')],'/'.join(inits),'; '.join(notes)]
+    lines.append('| '+' | '.join([str(v) if v is not None else '—' for v in key]+tail)+' |')
+lines+=['','## Disk accounting','','| Tier | Target | Case | Level | Mix | c | Mode | Data peak MiB | Image footprint MiB (shared) | Scope |','|---|---|---|---:|---|---:|---|---:|---:|---|']
+for key,rs in sorted(groups.items(),key=lambda x:str(x[0])):
+    if 'na_reason' in rs[0]: continue
+    data=[r['disk_bytes'] for r in rs if r.get('disk_bytes') is not None]
+    images=[r['docker_image_bytes'] for r in rs if r.get('docker_image_bytes') is not None]
+    tail=[fmt(max(data)/1024**2 if data else None),fmt(max(images)/1024**2 if images else None),'; '.join(sorted({r.get('disk_scope','legacy evidence: owned directories only') for r in rs}))]
+    lines.append('| '+' | '.join([str(v) if v is not None else '—' for v in key]+tail)+' |')
+lines+=['','## Missing evidence','','N/A creates are not zeros: missing/reset counters and legacy evidence retain their reason.','OpenWorkers disk includes owned Docker writable layers and allocated mounted volume bytes; shared image footprints are separate and deduplicated by image ID.','Cluster CPU/RSS/create counters and disk include pre-existing activity; no exclusivity is inferred.','No medium/big/small capacity or ranking claim is justified by a 3-second local dry run.','Two-node evidence exists only when small-cluster rows were actually collected.','']
 a.output.write_text('\n'.join(lines));print(a.output)

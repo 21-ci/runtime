@@ -6,6 +6,7 @@ STAGE="${STAGE:-/root/compare-tiers/stage}"
 [[ "$(hostname -I) " == *'2.29.181.252 '* ]] || { echo 'stage.sh is restricted to 2.29.181.252' >&2; exit 1; }
 export PATH=/root/.cargo/bin:$PATH
 mkdir -p "$STAGE/wasm"
+docker images --no-trunc --format '{{.ID}}' | sort -u >"$STAGE/images-before.txt"
 # Resolve stable upstream release/tag at preparation time, save metadata with assets.
 curl -fsSL https://api.github.com/repos/cloudflare/workerd/releases/latest >"$STAGE/workerd-release.json"
 url="$(jq -r '.assets[]|select(.name=="workerd-linux-64.gz")|.browser_download_url' "$STAGE/workerd-release.json")"
@@ -26,6 +27,15 @@ ow="$(docker inspect --format '{{index .RepoDigests 0}}' "ghcr.io/openworkers/op
 pg="$(docker inspect --format '{{index .RepoDigests 0}}' "postgres:$pg")"
 jq -n --arg workerd "$wd" --arg ow "$ow" --arg pg "$pg" --arg rt "$("$STAGE/rt" --version)" --arg cli "$("$STAGE/ow" --version)" '{workerd:$workerd,openworkers_image:$ow,postgres_image:$pg,rt:$rt,ow_cli:$cli}' >"$STAGE/versions.json"
 sha256sum "$STAGE/rt" "$STAGE/workerd" "$STAGE/ow" >"$STAGE/SHA256SUMS"
+python3 - "$STAGE" <<'PY'
+import json,pathlib,subprocess,sys
+stage=pathlib.Path(sys.argv[1]);before=set((stage/'images-before.txt').read_text().splitlines())
+versions=json.loads((stage/'versions.json').read_text());installed=[]
+for ref in [versions['openworkers_image'],versions['postgres_image']]:
+    image=subprocess.check_output(['docker','image','inspect','--format','{{.Id}}',ref],text=True).strip()
+    if image not in before: installed.append(ref)
+(stage/'ownership.json').write_text(json.dumps({'installed_images':installed},indent=2)+'\n')
+PY
 # Remote-only Rust builds, with own target directory and required shared build lock.
 export CARGO_TARGET_DIR="$STAGE/wasm-target"
 flock /root/gate.lock true
