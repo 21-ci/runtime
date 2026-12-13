@@ -374,8 +374,12 @@ impl DenoExecutor {
         let Ok(reservation) = self.host.deps().mem.reserve(MemCategory::DenoHeap, base, Owner::NONE) else {
             return false;
         };
+        let t = Instant::now();
         match create_isolate(&self.cfg, Some(reservation)) {
             Ok(iso) => {
+                if let Some(m) = self.metrics.as_deref() {
+                    m.deno_isolate_create_seconds.observe(t.elapsed().as_secs_f64());
+                }
                 self.shared.borrow_mut().pool.push_back(iso);
                 true
             }
@@ -1500,6 +1504,7 @@ impl Driver {
                 .park(&id, iso, now, expires, handoff, bound, total, |i| target_of(cfg, i))
         };
         keepalive(metrics, if handoff { "handoff" } else { "kept" }, 1);
+        keepalive(metrics, "evicted", out.len());
         for i in out {
             dispose_later(&self.shared, cfg.dispose_backlog, i);
         }
