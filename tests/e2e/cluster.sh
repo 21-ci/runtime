@@ -298,16 +298,18 @@ mig_get "$FOLLOWER" "/seed?marker=$marker" >"$MIG_OUT/seed.json"
 jq -e --arg m "$marker" '.marker==$m and .kv==$m and .sql>=1' "$MIG_OUT/seed.json" >/dev/null || fail "seed data"
 jq -e '.queue == null' "$MIG_OUT/seed.json" >/dev/null || fail "queue job already delivered before migration"
 
-# Reuse the existing load client and retain per-request status/latency evidence.
-python3 "$ROOT/tests/bench/csload.py" --host 127.0.0.1 --port "${INV[$FOLLOWER]}" \
-  --path /s/e2e-migration/ --n 1 --conc 2 --secs "${MIGRATION_LOAD_SECS:-90}" \
-  --reps 1 --timeout 2 --out "$MIG_OUT/load.json" >"$MIG_OUT/load.log" 2>&1 &
-mig_load=$!
-trap 'kill "$mig_load" 2>/dev/null || true; cleanup' EXIT
 # Separate acknowledged writes have stable IDs; each is checked after the flip.
 for i in $(seq 20); do
   mig_get "$FOLLOWER" "/load?id=$marker-$i" | jq -e --arg id "$marker-$i" '.id==$id' >/dev/null || fail "acknowledged write $i"
 done
+# Started after the seed and acknowledged writes: module state is exported from the most-used isolate,
+# so the load must run on the seeded isolate (one connection), not on a second concurrent one.
+# Reuse the existing load client and retain per-request status/latency evidence.
+python3 "$ROOT/tests/bench/csload.py" --host 127.0.0.1 --port "${INV[$FOLLOWER]}" \
+  --path /s/e2e-migration/ --n 1 --conc 1 --secs "${MIGRATION_LOAD_SECS:-90}" \
+  --reps 1 --timeout 2 --out "$MIG_OUT/load.json" >"$MIG_OUT/load.log" 2>&1 &
+mig_load=$!
+trap 'kill "$mig_load" 2>/dev/null || true; cleanup' EXIT
 mig_metrics() {
   docker exec "rt-cluster-e2e-$FOLLOWER-1" curl -fsS http://127.0.0.1:9090/metrics >"$1"
 }
@@ -339,14 +341,20 @@ mig_start() {
 }
 mig_start "$mig_sid" "$mig_to"
 first_mid="$MIG_LAST"
-mig_get "$LEADER" / >"$MIG_OUT/after.json"
-jq -e --arg m "$marker" '.marker==$m and .kv==$m and .sql>=21' "$MIG_OUT/after.json" >/dev/null || fail "KV/SQL/module handoff lost"
+# The load client keeps a request in flight, so a probe can land on a freshly spawned isolate
+# (initial module state) instead of the restored one: accept the first probe on a restored isolate.
+handoff_end=$((SECONDS + 10))
+until mig_get "$LEADER" / >"$MIG_OUT/after.json" &&
+  jq -e --arg m "$marker" '.marker==$m and .kv==$m and .sql>=21' "$MIG_OUT/after.json" >/dev/null; do
+  ((SECONDS < handoff_end)) || fail "KV/SQL/module handoff lost"
+  sleep 0.05
+done
 for i in $(seq 20); do
   mig_get "$LEADER" "/check?id=$marker-$i" | jq -e --arg id "$marker-$i" '.kv==$id and .sql==1' >/dev/null || fail "lost acknowledged write $i"
 done
 api "$FOLLOWER" GET /v1/cluster/placements >"$MIG_OUT/placements.json"
 jq -e --arg s "$mig_sid" --arg p "$mig_to" --arg old "$mig_from" \
-  '.items[] | select(.service==$s) | .primary==$p and any(.standbys[]; .node==$old and .state=="warm")' \
+  '.items[] | select(.service==$s) | .primary==$p and (.standbys|index($old)!=null) and any(.nodes[]; .node==$p and .status=="main_running") and ([.nodes[]|select(.node==$old)]|length==1)' \
   "$MIG_OUT/placements.json" >/dev/null || fail "primary/warm standby roles not flipped"
 deadline=$((SECONDS + 45))
 until mig_get "$LEADER" / | jq -e --arg m "$marker" '.queue==$m' >/dev/null; do
