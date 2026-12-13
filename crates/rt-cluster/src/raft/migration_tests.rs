@@ -85,6 +85,63 @@ fn flip_requires_frozen_source_and_is_atomic() {
     assert_eq!(serde_json::from_slice::<MigrationAuthority>(&bytes).unwrap(), a);
 }
 #[test]
+fn source_resumption_requires_quorum_abort_authorization() {
+    let service = ServiceId::new();
+    let mut a = MigrationAuthority::default();
+    a.apply(
+        MigrationCommand::Start {
+            migration: pending(service),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    for state in [
+        MigrationState::Preparing,
+        MigrationState::CopyingData,
+        MigrationState::CatchingUp,
+        MigrationState::Warming,
+        MigrationState::Freezing,
+        MigrationState::FinalSync,
+    ] {
+        transition(&mut a, state).unwrap();
+    }
+    a.apply(
+        MigrationCommand::Revoke {
+            service,
+            generation: 0,
+            owner: "a".into(),
+        },
+        Some("a"),
+    )
+    .unwrap();
+    let current = a.migration("migration-test").unwrap();
+    assert!(a
+        .apply(
+            MigrationCommand::Resume {
+                id: current.id,
+                expected_revision: current.revision
+            },
+            Some("a")
+        )
+        .is_err());
+    assert!(a.revoked(service, 0));
+    transition(&mut a, MigrationState::Aborting).unwrap();
+    let current = a.migration("migration-test").unwrap();
+    a.apply(
+        MigrationCommand::Resume {
+            id: current.id,
+            expected_revision: current.revision,
+        },
+        Some("a"),
+    )
+    .unwrap();
+    assert!(!a.revoked(service, 0));
+    assert_eq!(a.migration("migration-test").unwrap().state, MigrationState::Aborting);
+    let bytes = serde_json::to_vec(&a).unwrap();
+    assert_eq!(serde_json::from_slice::<MigrationAuthority>(&bytes).unwrap(), a);
+}
+
+#[test]
 fn competing_migration_and_stale_revision_leave_state_unchanged() {
     let service = ServiceId::new();
     let mut a = MigrationAuthority::default();

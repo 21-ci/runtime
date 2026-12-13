@@ -935,6 +935,11 @@ impl ClusterNode {
             .is_some_and(|m| m.raft.is_leader() && m.raft.bumped_leader().as_deref() == Some(m.node_id.as_str()))
     }
 
+    /// Lifecycle events contain identifiers and timings, never application-state bytes.
+    pub fn migration_event(&self, kind: &str, detail: serde_json::Value) {
+        self.inner.push_event(kind, Some(self.view().node_id), detail);
+    }
+
     /// Last locally applied quorum-committed service ownership state.
     pub fn migration_authority(&self) -> crate::raft::migration::MigrationAuthority {
         self.inner

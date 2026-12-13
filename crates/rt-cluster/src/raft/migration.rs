@@ -30,6 +30,17 @@ pub enum MigrationCommand {
         generation: u64,
         owner: String,
     },
+    Progress {
+        id: String,
+        expected_revision: u64,
+        progress: rt_types::migration::MigrationProgress,
+        now_ms: i64,
+    },
+    /// Quorum authorization to restore the source during a pre-cutover abort.
+    Resume {
+        id: String,
+        expected_revision: u64,
+    },
     Flip {
         id: String,
         expected_revision: u64,
@@ -46,6 +57,14 @@ fn invalid(code: &str) -> ClusterError {
     ClusterError::Invalid(code.to_owned())
 }
 impl MigrationAuthority {
+    pub fn active_migrations(&self) -> Vec<Migration> {
+        self.migrations
+            .values()
+            .filter(|m| !m.state.terminal())
+            .cloned()
+            .collect()
+    }
+
     pub fn placements(&self) -> Vec<ServicePlacement> {
         self.placements.values().cloned().collect()
     }
@@ -180,6 +199,32 @@ impl MigrationAuthority {
                     return Err(invalid("source_not_frozen"));
                 }
                 self.revoked.insert(service, generation);
+                Ok(())
+            }
+            Progress {
+                id,
+                expected_revision,
+                progress,
+                now_ms,
+            } => {
+                let m = self
+                    .migrations
+                    .get_mut(&id)
+                    .ok_or_else(|| invalid("migration_not_found"))?;
+                if m.revision != expected_revision || m.state.terminal() || m.state == MigrationState::Flipping {
+                    return Err(invalid("migration_revision_changed"));
+                }
+                m.progress = progress;
+                m.updated_at = now_ms;
+                m.revision += 1;
+                Ok(())
+            }
+            Resume { id, expected_revision } => {
+                let m = self.migrations.get(&id).ok_or_else(|| invalid("migration_not_found"))?;
+                if m.state != MigrationState::Aborting || m.revision != expected_revision {
+                    return Err(invalid("invalid_migration_transition"));
+                }
+                self.revoked.remove(&m.service);
                 Ok(())
             }
             Flip {

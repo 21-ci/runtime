@@ -157,6 +157,16 @@ mod tests {
         }
     }
     #[test]
+    fn request_options_default_without_changing_target() {
+        let request: MigrationRequest = serde_json::from_str(r#"{"to":"target-node"}"#).unwrap();
+        assert_eq!(request.to, "target-node");
+        assert_eq!(request.opts, MigrationOptions::default());
+        let request: MigrationRequest =
+            serde_json::from_str(r#"{"to":"target-node","max_hold_ms":150,"handoff":false}"#).unwrap();
+        assert_eq!(request.opts.max_hold_ms, 150);
+        assert!(!request.opts.handoff);
+    }
+    #[test]
     fn irreversible_commit_boundary() {
         use MigrationState::*;
         let states = [
