@@ -164,7 +164,7 @@ libc = "0.2.177"
 # --- build pipeline --------------------------------------------------------
 tar = "0.4.44"
 zstd = "0.13.3"
-zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 flate2 = "1.1.5"
 
 # --- WASM ------------------------------------------------------------------
