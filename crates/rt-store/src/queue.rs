@@ -4,7 +4,7 @@
 //! jitter) is computed by `rt-triggers`; this store only persists attempt counts and
 //! visibility. After `max_attempts` a message moves to the per-service DLQ.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -22,6 +22,8 @@ use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 /// Read-only connections of a file-backed `queue.db`.
 const QUEUE_READERS: usize = 2;
+
+const SERVICE_TABLES: [&str; 5] = ["messages", "dlq", "dedup", "delayed", "invocations"];
 
 pub const MIGRATIONS: &[(u32, &str)] = &[
     (1, include_str!("../migrations/queue_0001_init.sql")),
@@ -198,6 +200,7 @@ pub struct SqliteQueueStore {
     pub(crate) db: Arc<Db>,
     max_attempts: u16,
     due: DueHint,
+    pub(crate) inactive: Arc<Mutex<HashSet<ServiceId>>>,
     /// Times `services_with_ready` went to the database (diagnostics, tests).
     scans: AtomicU64,
     /// Failed invocations evicted by the per-service cap, not yet taken by the engine.
@@ -252,9 +255,119 @@ impl SqliteQueueStore {
             db: Db::new("rt-queue", conn, readers)?,
             max_attempts: max_attempts.max(1),
             due: Arc::new(Mutex::new(due)),
+            inactive: Arc::new(Mutex::new(HashSet::new())),
             scans: AtomicU64::new(0),
             evicted: AtomicU64::new(0),
         }))
+    }
+
+    /// Hold new deliveries without disturbing deliveries already in flight.
+    pub fn set_service_active(&self, service: ServiceId, active: bool) {
+        let mut inactive = self.inactive.lock();
+        if active {
+            inactive.remove(&service);
+        } else {
+            inactive.insert(service);
+        }
+    }
+
+    /// Export one consistent snapshot, including absolute visibility and schedule times.
+    pub async fn export_service(&self, service: ServiceId) -> Result<serde_json::Value> {
+        self.db
+            .call(move |c| {
+                let tx = c.transaction()?;
+                let mut snapshot = serde_json::Map::new();
+                for table in SERVICE_TABLES {
+                    let mut stmt = tx.prepare(&format!("SELECT * FROM {table} WHERE service_id = ?1 ORDER BY 1, 2"))?;
+                    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+                    let rows = stmt
+                        .query_map([service.to_string()], |row| {
+                            let mut object = serde_json::Map::new();
+                            for (i, name) in columns.iter().enumerate() {
+                                let value = match row.get_ref(i)? {
+                                    rusqlite::types::ValueRef::Null => serde_json::Value::Null,
+                                    rusqlite::types::ValueRef::Integer(n) => n.into(),
+                                    rusqlite::types::ValueRef::Real(n) => n.into(),
+                                    rusqlite::types::ValueRef::Text(s) => {
+                                        String::from_utf8_lossy(s).into_owned().into()
+                                    }
+                                    rusqlite::types::ValueRef::Blob(b) => serde_json::json!(b),
+                                };
+                                object.insert(name.clone(), value);
+                            }
+                            Ok(serde_json::Value::Object(object))
+                        })?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    snapshot.insert(table.to_owned(), rows.into());
+                }
+                tx.commit()?;
+                Ok(snapshot.into())
+            })
+            .await
+    }
+
+    /// Replace one service's snapshot atomically. Repeated imports never duplicate jobs.
+    /// Imported rows are always scoped to `service`, not to an identity supplied in the payload.
+    pub async fn import_service(&self, service: ServiceId, snapshot: serde_json::Value) -> Result<()> {
+        let due = self.due.clone();
+        self.db
+            .call(move |c| {
+                let invalid = || StoreError::Invalid("invalid queue service snapshot".into());
+                let tx = c.transaction()?;
+                for table in SERVICE_TABLES {
+                    let rows = snapshot
+                        .get(table)
+                        .and_then(serde_json::Value::as_array)
+                        .ok_or_else(invalid)?;
+                    let columns = tx
+                        .prepare(&format!("PRAGMA table_info({table})"))?
+                        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    let names = columns
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let placeholders = vec!["?"; columns.len()].join(",");
+                    tx.execute(
+                        &format!("DELETE FROM {table} WHERE service_id = ?1"),
+                        [service.to_string()],
+                    )?;
+                    let mut stmt = tx.prepare(&format!("INSERT INTO {table} ({names}) VALUES ({placeholders})"))?;
+                    for row in rows {
+                        let mut values = Vec::with_capacity(columns.len());
+                        for (name, ty) in &columns {
+                            let value = if name == "service_id" {
+                                rusqlite::types::Value::Text(service.to_string())
+                            } else {
+                                let value = row.get(name).ok_or_else(invalid)?;
+                                match value {
+                                    serde_json::Value::Null => rusqlite::types::Value::Null,
+                                    serde_json::Value::String(s) if ty == "TEXT" => {
+                                        rusqlite::types::Value::Text(s.clone())
+                                    }
+                                    serde_json::Value::Number(n) if ty == "INTEGER" => {
+                                        rusqlite::types::Value::Integer(n.as_i64().ok_or_else(invalid)?)
+                                    }
+                                    serde_json::Value::Array(bytes) if ty == "BLOB" => rusqlite::types::Value::Blob(
+                                        bytes
+                                            .iter()
+                                            .map(|n| n.as_u64().and_then(|n| u8::try_from(n).ok()).ok_or_else(invalid))
+                                            .collect::<Result<Vec<_>>>()?,
+                                    ),
+                                    _ => return Err(invalid()),
+                                }
+                            };
+                            values.push(value);
+                        }
+                        stmt.execute(rusqlite::params_from_iter(values))?;
+                    }
+                }
+                tx.commit()?;
+                refresh_due(&due, c, service)?;
+                Ok(())
+            })
+            .await
     }
 
     /// Drop everything queue.db holds for a deleted service: messages, dead letters, dedup ids and
@@ -505,8 +618,13 @@ impl QueueStore for SqliteQueueStore {
 
     async fn lease(&self, s: ServiceId, max: usize, visibility: Duration) -> Result<Vec<Leased>> {
         let (max_attempts, due) = (self.max_attempts, self.due.clone());
+        let inactive = self.inactive.clone();
         self.db
             .call(move |c| {
+                let held = inactive.lock();
+                if held.contains(&s) {
+                    return Ok(Vec::new());
+                }
                 let leased = lease_tx(c, max_attempts, s, max, visibility)?;
                 // Leased messages are invisible until their lease ends; the rest may be due now.
                 refresh_due(&due, c, s)?;
@@ -737,13 +855,15 @@ impl QueueStore for SqliteQueueStore {
         }
         self.scans.fetch_add(1, Ordering::Relaxed);
         let due = self.due.clone();
+        let inactive = self.inactive.clone();
         // On the writer thread: setting a hint exactly must not race with the commits that lower it.
         self.db
             .call(move |c| {
                 let now = now_ms();
                 let mut ready = Vec::new();
+                let held = inactive.lock();
                 for s in candidates {
-                    if refresh_due(&due, c, s)?.is_some_and(|at| at <= now) {
+                    if !held.contains(&s) && refresh_due(&due, c, s)?.is_some_and(|at| at <= now) {
                         ready.push(s);
                     }
                 }
@@ -757,6 +877,198 @@ impl QueueStore for SqliteQueueStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::delayed::{DelayedStore, NewDelayed};
+    use rt_types::InvocationId;
+
+    async fn migration_fixture() -> (Arc<SqliteQueueStore>, ServiceId) {
+        let q = SqliteQueueStore::open_in_memory(1).unwrap();
+        let service = ServiceId::new();
+        let mut message = NewMessage::new(Bytes::from_static(b"queued"));
+        message.dedup_id = Some("dedup".into());
+        q.enqueue(service, message).await.unwrap();
+        let leased = QueueStore::lease(&*q, service, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        QueueStore::retry(&*q, leased[0].id, Duration::ZERO).await.unwrap();
+        q.enqueue(service, NewMessage::new(Bytes::from_static(b"waiting")))
+            .await
+            .unwrap();
+        q.put(
+            service,
+            NewDelayed {
+                id: "later".into(),
+                run_at_ms: now_ms() + 60_000,
+                payload: Bytes::from_static(b"{\"job\":1}"),
+            },
+        )
+        .await
+        .unwrap();
+        q.accept(
+            NewInvocation {
+                id: InvocationId::new(),
+                service,
+                method: "POST".into(),
+                uri: "/job".into(),
+                sealed_headers: vec![0, 255],
+                sealed_body: vec![1, 128],
+                body_bytes: 2,
+                max_age: Duration::from_secs(600),
+                max_attempts: 3,
+                idempotency_key: Some("async-dedup".into()),
+                request_hash: "hash".into(),
+            },
+            100,
+        )
+        .await
+        .unwrap();
+        (q, service)
+    }
+
+    #[tokio::test]
+    async fn service_snapshot_round_trip_and_double_import() {
+        let (source, service) = migration_fixture().await;
+        let snapshot = source.export_service(service).await.unwrap();
+        for table in SERVICE_TABLES {
+            assert!(!snapshot[table].as_array().unwrap().is_empty(), "{table}");
+        }
+        let target = SqliteQueueStore::open_in_memory(1).unwrap();
+        let other = ServiceId::new();
+        let other_id = target
+            .enqueue(other, NewMessage::new(Bytes::from_static(b"unrelated")))
+            .await
+            .unwrap();
+        target.set_service_active(service, false);
+        target.import_service(service, snapshot.clone()).await.unwrap();
+        assert_eq!(target.export_service(service).await.unwrap(), snapshot);
+        target.import_service(service, snapshot.clone()).await.unwrap();
+        assert_eq!(target.export_service(service).await.unwrap(), snapshot);
+        assert_eq!(
+            QueueStore::lease(&*target, other, 1, Duration::from_secs(60))
+                .await
+                .unwrap()[0]
+                .id,
+            other_id
+        );
+        // A later complete snapshot must also remove work acknowledged on the source.
+        let leased = QueueStore::lease(&*source, service, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        source.ack(&[leased[0].id]).await.unwrap();
+        let final_snapshot = source.export_service(service).await.unwrap();
+        target.import_service(service, final_snapshot.clone()).await.unwrap();
+        assert_eq!(target.export_service(service).await.unwrap(), final_snapshot);
+    }
+
+    #[tokio::test]
+    async fn service_hold_blocks_all_new_deliveries_and_allows_settlement() {
+        let (q, service) = migration_fixture().await;
+        let in_flight = QueueStore::lease(&*q, service, 1, Duration::from_secs(60))
+            .await
+            .unwrap();
+        q.enqueue(service, NewMessage::new(Bytes::from_static(b"next")))
+            .await
+            .unwrap();
+        q.put(
+            service,
+            NewDelayed {
+                id: "due".into(),
+                run_at_ms: 1,
+                payload: Bytes::from_static(b"{}"),
+            },
+        )
+        .await
+        .unwrap();
+        q.set_service_active(service, false);
+        q.ack(&[in_flight[0].id]).await.unwrap();
+        assert!(QueueStore::lease(&*q, service, 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(q
+            .lease_invocations(service, 10, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(DelayedStore::lease(&*q, now_ms(), Duration::from_secs(60), 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(!q.services_with_ready().await.unwrap().contains(&service));
+        assert!(!q.services_with_invocations().await.unwrap().contains(&service));
+        q.set_service_active(service, true);
+        assert_eq!(
+            QueueStore::lease(&*q, service, 10, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            q.lease_invocations(service, 10, Duration::from_secs(60))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            DelayedStore::lease(&*q, now_ms(), Duration::from_secs(60), 10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn invalid_snapshot_rolls_back_all_tables() {
+        let (q, service) = migration_fixture().await;
+        let before = q.export_service(service).await.unwrap();
+        let mut invalid = before.clone();
+        invalid["invocations"][0]["body"] = serde_json::json!([256]);
+        assert!(q.import_service(service, invalid).await.is_err());
+        assert_eq!(q.export_service(service).await.unwrap(), before);
+    }
+
+    #[tokio::test]
+    async fn held_schedules_do_not_starve_another_service() {
+        let q = SqliteQueueStore::open_in_memory(1).unwrap();
+        let held = ServiceId::new();
+        let active = ServiceId::new();
+        for (service, at) in [(held, 1), (active, 2)] {
+            q.put(
+                service,
+                NewDelayed {
+                    id: "due".into(),
+                    run_at_ms: at,
+                    payload: Bytes::from_static(b"{}"),
+                },
+            )
+            .await
+            .unwrap();
+        }
+        q.set_service_active(held, false);
+        let jobs = DelayedStore::lease(&*q, 3, Duration::from_secs(60), 1).await.unwrap();
+        assert_eq!(jobs[0].0, active);
+    }
+
+    #[tokio::test]
+    async fn imported_delayed_jobs_preserve_exact_due_times() {
+        let (source, service) = migration_fixture().await;
+        let target = SqliteQueueStore::open_in_memory(1).unwrap();
+        let due = source.list(service, None, 10).await.unwrap()[0].run_at_ms;
+        target
+            .import_service(service, source.export_service(service).await.unwrap())
+            .await
+            .unwrap();
+        assert!(DelayedStore::lease(&*target, due - 1, Duration::from_secs(60), 10)
+            .await
+            .unwrap()
+            .is_empty());
+        let jobs = DelayedStore::lease(&*target, due, Duration::from_secs(60), 10)
+            .await
+            .unwrap();
+        assert_eq!(jobs[0].1.run_at_ms, due);
+    }
 
     #[test]
     fn the_readiness_lookup_is_answered_by_the_covering_index() {
