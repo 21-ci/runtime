@@ -595,7 +595,7 @@ impl MigrationRuntime {
                 timeout,
             )
             .await
-            .map_err(store_error)?;
+            .map_err(|e| store_error(format!("migration {action}: {e}")))?;
         let value: Value = serde_json::from_slice(&bytes).map_err(store_error)?;
         if let Some(e) = value.get("error") {
             return Err(failure(

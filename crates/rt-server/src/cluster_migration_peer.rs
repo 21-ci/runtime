@@ -266,6 +266,7 @@ impl MigrationRuntime {
                             .get_bytes(&addr, &BLOB_PATH.replace("{sha256}", &digest.hex()))
                             .await
                         {
+                            Ok(b) if b.is_empty() && Digest::of(&b) != digest => Fetched::Absent,
                             Ok(b) => Fetched::Bytes(b),
                             Err(_) => Fetched::Failed,
                         }

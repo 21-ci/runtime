@@ -372,12 +372,13 @@ impl PeerClient {
             return Ok(resp);
         }
         let status = resp.status();
-        match resp.json::<WireError>().await {
+        let body = resp.bytes().await.map_err(|e| unreachable(addr, &e))?;
+        match serde_json::from_slice::<WireError>(&body) {
             Ok(w) => Err(w.into_error()),
-            Err(_) => Err({
-                tracing::debug!(%status, "peer answered without an error body");
-                ClusterError::Internal("peer answered with an error".to_string())
-            }),
+            Err(_) => Err(ClusterError::Internal(format!(
+                "peer answered with {status}: {}",
+                String::from_utf8_lossy(&body[..body.len().min(1024)])
+            ))),
         }
     }
 
