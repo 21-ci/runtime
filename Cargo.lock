@@ -5966,6 +5966,7 @@ dependencies = [
  "mimalloc",
  "parking_lot",
  "rand 0.8.5",
+ "rcgen",
  "reqwest",
  "rt-api",
  "rt-backup",

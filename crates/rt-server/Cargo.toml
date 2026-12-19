@@ -86,3 +86,4 @@ zstd.workspace = true
 rusqlite.workspace = true
 sha2.workspace = true
 flate2.workspace = true
+rcgen.workspace = true

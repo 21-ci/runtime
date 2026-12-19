@@ -643,4 +643,6 @@ pub(crate) async fn reconcile() -> Result<()> {
 #[cfg(test)]
 mod protocol_tests;
 #[cfg(test)]
+mod reconcile_tests;
+#[cfg(test)]
 mod tests;
