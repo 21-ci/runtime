@@ -285,6 +285,123 @@ pub(crate) fn size_label(pred_ns: u64) -> &'static str {
     }
 }
 
+/// Most history entries a performance snapshot returns.
+pub(crate) const PERF_HISTORY: usize = 64;
+
+/// One service's inputs of a performance snapshot.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PerfRow {
+    pub service: Option<ServiceId>,
+    pub ready: u32,
+    pub target: u32,
+    pub queued: u32,
+    pub running: u32,
+    pub limit: u32,
+    pub retention_ms: u64,
+    pub last_event: Option<&'static str>,
+}
+
+pub(crate) const fn lifecycle_name(e: crate::warm::WarmLifecycle) -> &'static str {
+    use crate::warm::WarmLifecycle::*;
+    match e {
+        TargetRaised => "target_raised",
+        TargetLowered => "target_lowered",
+        Setup => "setup",
+        Retain => "retain",
+        Expire => "expire",
+        Pressure => "pressure",
+        Invalidated => "invalidated",
+    }
+}
+
+/// Node pressure from the degradation mode and how full the admission bounds are.
+pub(crate) fn pressure_level(
+    mode: rt_types::DegradationMode,
+    queued: u32,
+    max_queued: u32,
+    inflight: u32,
+    max_inflight: u32,
+    waiting_memory: u32,
+) -> &'static str {
+    use rt_types::DegradationMode::*;
+    match mode {
+        Drain => return "drain",
+        Shed => return "shed",
+        Normal => {}
+    }
+    if waiting_memory > 0 || (max_queued > 0 && u64::from(queued) * 4 >= u64::from(max_queued) * 3) {
+        "high"
+    } else if queued > 0 || (max_inflight > 0 && u64::from(inflight) * 10 >= u64::from(max_inflight) * 9) {
+        "elevated"
+    } else {
+        "normal"
+    }
+}
+
+fn row_reason(r: &PerfRow) -> &'static str {
+    if r.queued > 0 && r.running >= r.limit {
+        "queueing_at_limit"
+    } else if r.queued > 0 {
+        "queueing"
+    } else if r.ready < r.target {
+        "warming"
+    } else if r.ready > r.target {
+        "draining_warm"
+    } else {
+        r.last_event.unwrap_or("steady")
+    }
+}
+
+/// Assemble the snapshot. `scoped` (one service asked for): pressure is redacted and `resources`
+/// (host data) is omitted. `events` are `(at_ms, service, event)`; history is newest first and
+/// bounded by [`PERF_HISTORY`].
+pub(crate) fn performance_json(
+    scoped: bool,
+    pressure: &str,
+    resources: serde_json::Value,
+    mut rows: Vec<PerfRow>,
+    mut events: Vec<(u64, ServiceId, &'static str)>,
+) -> serde_json::Value {
+    rows.sort_by_key(|r| r.service);
+    events.sort_by_key(|e| std::cmp::Reverse(e.0));
+    events.truncate(PERF_HISTORY);
+    let services: Vec<_> = rows
+        .iter()
+        .filter_map(|r| {
+            Some(serde_json::json!({
+                "service_id": r.service?.to_string(),
+                "ready": r.ready,
+                "target": r.target,
+                "queued": r.queued,
+                "running": r.running,
+                "limit": r.limit,
+                "retention_ms": r.retention_ms,
+                "reason": row_reason(r),
+            }))
+        })
+        .collect();
+    let history: Vec<_> = events
+        .iter()
+        .map(|(at, svc, ev)| {
+            let reason = if scoped {
+                (*ev).to_string()
+            } else {
+                format!("{svc}:{ev}")
+            };
+            serde_json::json!({"at_ms": at, "reason": reason})
+        })
+        .collect();
+    let mut out = serde_json::json!({
+        "pressure": if scoped { "redacted" } else { pressure },
+        "services": services,
+        "history": history,
+    });
+    if !scoped {
+        out["resources"] = resources;
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +509,59 @@ mod tests {
         sm.observe_aged_grants(3);
         sm.observe_aged_grants(5);
         assert_eq!(sm.admission_aged_grants_total.get(), 5);
+    }
+    #[test]
+    fn pressure_levels() {
+        use rt_types::DegradationMode as M;
+        assert_eq!(pressure_level(M::Normal, 0, 100, 1, 10, 0), "normal");
+        assert_eq!(pressure_level(M::Normal, 1, 100, 1, 10, 0), "elevated");
+        assert_eq!(pressure_level(M::Normal, 0, 100, 9, 10, 0), "elevated");
+        assert_eq!(pressure_level(M::Normal, 75, 100, 1, 10, 0), "high");
+        assert_eq!(pressure_level(M::Normal, 0, 100, 1, 10, 2), "high");
+        assert_eq!(pressure_level(M::Shed, 0, 100, 0, 10, 0), "shed");
+        assert_eq!(pressure_level(M::Drain, 0, 100, 0, 10, 0), "drain");
+    }
+
+    /// A scoped snapshot hides pressure and host resources and carries only the rows and
+    /// events it was given; the global one keeps both and bounds + orders history.
+    #[test]
+    fn performance_json_scope_and_bounds() {
+        let a = ServiceId::from_u128(1);
+        let row = PerfRow {
+            service: Some(a),
+            ready: 1,
+            target: 2,
+            queued: 0,
+            running: 0,
+            limit: 4,
+            ..PerfRow::default()
+        };
+        let events: Vec<_> = (0..200u64).map(|i| (i, a, "setup")).collect();
+        let res = serde_json::json!({"inflight": 3});
+        let scoped = performance_json(true, "high", res.clone(), vec![row.clone()], events.clone());
+        assert_eq!(scoped["pressure"], "redacted");
+        assert!(scoped.get("resources").is_none());
+        assert_eq!(scoped["services"][0]["reason"], "warming");
+        assert_eq!(scoped["history"][0]["reason"], "setup");
+        let global = performance_json(false, "high", res, vec![row], events);
+        assert_eq!(global["pressure"], "high");
+        assert_eq!(global["resources"]["inflight"], 3);
+        assert_eq!(global["history"].as_array().unwrap().len(), PERF_HISTORY);
+        assert_eq!(global["history"][0]["at_ms"], 199);
+        assert_eq!(global["history"][0]["reason"], format!("{a}:setup"));
+    }
+
+    #[test]
+    fn queue_reason_wins() {
+        let r = PerfRow {
+            service: Some(ServiceId::from_u128(2)),
+            queued: 3,
+            running: 4,
+            limit: 4,
+            ready: 1,
+            target: 2,
+            ..PerfRow::default()
+        };
+        assert_eq!(row_reason(&r), "queueing_at_limit");
     }
 }

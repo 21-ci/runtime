@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use rt_mem::{MemCategory, MemoryGovernor};
@@ -235,6 +235,8 @@ pub(crate) struct SchedInner {
     pub mode: AtomicU8,
     pub live: ArcSwap<LiveSchedConfig>,
     pub procs: Vec<Arc<Processor>>,
+    /// Same-kind external placement index; readers hold it through enqueue, re-kind writes it.
+    pub placement_procs: RwLock<[Vec<ProcId>; 3]>,
     pub machines: Vec<Arc<Machine>>,
     pub grq: [GlobalQueue<Arc<Task>>; 3],
     pub admission: Admission<Arc<Task>>,
@@ -340,6 +342,10 @@ impl SchedInner {
             machines.push(m);
         }
 
+        let mut placement_procs: [Vec<ProcId>; 3] = std::array::from_fn(|_| Vec::new());
+        for p in &procs {
+            placement_procs[p.kind().idx()].push(p.id);
+        }
         let start = o.clock.now();
         let trace = if o.sim || o.keep_trace {
             Some(Mutex::new(TraceLog {
@@ -369,6 +375,7 @@ impl SchedInner {
             mode: AtomicU8::new(0),
             live: ArcSwap::from_pointee(live),
             procs,
+            placement_procs: RwLock::new(placement_procs),
             machines,
             grq: [GlobalQueue::new(), GlobalQueue::new(), GlobalQueue::new()],
             admission,

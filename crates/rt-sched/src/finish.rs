@@ -21,7 +21,7 @@ impl SchedInner {
     ///
     /// Callers that own the task's future must drop it *before* calling this, so its memory
     /// reservation is released when the memory waiters are woken.
-    pub fn finish(&self, task: &Arc<Task>, outcome: Outcome, live: Option<&Arc<LiveTask>>, claimed: bool) {
+    pub fn finish(&self, task: &Arc<Task>, mut outcome: Outcome, live: Option<&Arc<LiveTask>>, claimed: bool) {
         if !claimed && !task.shared.state.mark_done() {
             return;
         }
@@ -57,6 +57,14 @@ impl SchedInner {
             }
             *t
         };
+        if let Outcome::Ok(reply) = &mut outcome {
+            reply.timings.merge_scheduler(&timings);
+            if let Some(info) = &info {
+                if reply.status.as_u16() != 101 {
+                    reply.body = rt_obs::track_stream(info.service, std::mem::take(&mut reply.body));
+                }
+            }
+        }
         match &outcome {
             Outcome::Killed(_) => self.trace(TraceEvent::Kill { task: task.id() }),
             Outcome::Rejected(r) => self.trace(TraceEvent::Reject {

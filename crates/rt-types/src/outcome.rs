@@ -217,6 +217,16 @@ pub struct TaskTimings {
 }
 
 impl TaskTimings {
+    /// Scheduler-owned pre-start phases replace executor defaults; guest init/exec stay intact.
+    pub fn merge_scheduler(&mut self, scheduler: &Self) {
+        self.queue = scheduler.queue;
+        self.wait_runtime = scheduler.wait_runtime;
+        self.cpu = self.cpu.max(scheduler.cpu);
+        self.polls = self.polls.max(scheduler.polls);
+        self.preemptions = self.preemptions.max(scheduler.preemptions);
+        self.steals = self.steals.max(scheduler.steals);
+        self.waits = self.waits.max(scheduler.waits);
+    }
     /// `server-timing` header value: `queue;dur=…, wait_runtime;dur=…, init;dur=…, exec;dur=…`
     /// (milliseconds with 3 decimals).
     pub fn server_timing(&self) -> String {
@@ -233,6 +243,38 @@ impl TaskTimings {
     /// Sum of the four reported phases.
     pub fn total(&self) -> Duration {
         self.queue + self.wait_runtime + self.init + self.exec
+    }
+}
+
+#[cfg(test)]
+mod scheduler_timing_tests {
+    use super::*;
+
+    #[test]
+    fn streamed_head_merges_only_scheduler_owned_phases_idempotently() {
+        let mut head = TaskTimings {
+            init: Duration::from_millis(7),
+            exec: Duration::from_millis(11),
+            ..TaskTimings::default()
+        };
+        let scheduler = TaskTimings {
+            queue: Duration::from_millis(31),
+            wait_runtime: Duration::from_millis(47),
+            init: Duration::from_millis(1),
+            exec: Duration::from_millis(900),
+            steals: 2,
+            ..TaskTimings::default()
+        };
+        head.merge_scheduler(&scheduler);
+        head.merge_scheduler(&scheduler);
+        assert_eq!(head.queue, Duration::from_millis(31));
+        assert_eq!(head.wait_runtime, Duration::from_millis(47));
+        assert_eq!(head.init, Duration::from_millis(7));
+        assert_eq!(head.exec, Duration::from_millis(11));
+        assert_eq!(head.steals, 2);
+        assert!(head
+            .server_timing()
+            .contains("queue;dur=31.000, wait_runtime;dur=47.000"));
     }
 }
 

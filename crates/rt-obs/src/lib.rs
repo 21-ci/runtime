@@ -6,6 +6,7 @@ pub mod log;
 pub mod metrics;
 pub mod schedtrace;
 pub mod stats;
+pub mod streams;
 pub mod tracing_init;
 
 use thiserror::Error;
@@ -21,6 +22,7 @@ pub use schedtrace::{format_schedtrace, format_schedtrace_detail};
 pub use stats::{
     HdrStatsStore, Percentiles, RingFootprint, SeriesPoint, SeriesStep, ServiceCounts, ServiceStats, StatsStore, Window,
 };
+pub use streams::{active_streams, track_stream, ActiveStreamGuard};
 pub use tracing_init::{init_tracing, TracingOptions};
 
 thread_local! {

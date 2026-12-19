@@ -184,6 +184,143 @@ fn placement_external_submit_prefers_the_shorter_of_two_lrqs() {
 }
 
 #[test]
+fn placement_ready_hint_breaks_an_idle_tie_without_waiting() {
+    let mut baseline = sim(2, 1);
+    let mut spec = d(90).finish();
+    spec.knobs.reuse_isolates = true;
+    let mut baseline_spec = d(90).finish();
+    baseline_spec.knobs.reuse_isolates = true;
+    let mut ordinary = admitted(baseline.submit_existing(baseline_spec));
+    let ps = baseline.procs_of(TaskKind::DENO);
+    let ready = ps.iter().copied().find(|p| baseline.snapshot().lrq(*p) == 0).unwrap();
+    baseline.run_until_idle();
+    assert_ok(baseline.outcome(&mut ordinary));
+
+    let mut sim = sim(2, 1);
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ready.0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(
+        sim.snapshot().lrq(ready),
+        1,
+        "ready Machine overrides the ordinary idle winner"
+    );
+    assert_eq!(ps.iter().map(|p| sim.snapshot().lrq(*p)).sum::<u32>(), 1);
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
+fn placement_without_kind_topology_uses_grq_and_keeps_deadline() {
+    let mut sim = sim(0, 1);
+    assert!(sim.procs_of(TaskKind::DENO).is_empty());
+    let mut spec = d(94).finish();
+    spec.knobs.queue_timeout = ms(10);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().grq_len(TaskKind::DENO), 1);
+    sim.advance(ms(20));
+    sim.run_for(ms(100));
+    assert_rejected(sim.outcome(&mut task), rt_types::RejectReason::QueueTimeout);
+}
+
+#[test]
+fn placement_stale_and_wrong_kind_ready_hints_fall_back() {
+    for rank in [u32::MAX, 2] {
+        let mut sim = sim(2, 1);
+        let mut spec = d(91).finish();
+        spec.knobs.reuse_isolates = true;
+        let warm = sim.scheduler().warm_targets();
+        rt_sched::set_machine_rank(Some(rank));
+        warm.observe_ready(
+            rt_sched::WarmKey {
+                service: spec.service.service,
+                key: key_of(&spec),
+            },
+            1,
+        );
+        rt_sched::set_machine_rank(None);
+        let mut task = admitted(sim.submit_existing(spec));
+        let place = sim
+            .trace()
+            .into_iter()
+            .find_map(|e| match e {
+                TraceEvent::Place { task: id, proc, .. } if id == task.id => Some(proc),
+                _ => None,
+            })
+            .expect("task placed");
+        assert!(sim
+            .procs_of(TaskKind::DENO)
+            .contains(&place.expect("eligible local queue")));
+        sim.run_until_idle();
+        assert_ok(sim.outcome(&mut task));
+    }
+}
+
+#[test]
+fn placement_ready_hint_without_cost_history_never_adds_queue_wait() {
+    let mut sim = sim(2, 1);
+    let ps = sim.procs_of(TaskKind::DENO);
+    let mut filler = admitted(sim.submit_existing_to_proc(ps[0], d(95).finish()));
+    let mut spec = d(96).finish();
+    spec.knobs.reuse_isolates = true;
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ps[0].0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().lrq(ps[0]), 1);
+    assert_eq!(
+        sim.snapshot().lrq(ps[1]),
+        1,
+        "unknown setup cost cannot justify extra wait"
+    );
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut filler));
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
+fn placement_full_ready_hint_uses_available_fallback() {
+    let mut sim = SimRuntime::new(fixed(2, 1).sched(|s| s.lrq_capacity = 4));
+    let ps = sim.procs_of(TaskKind::DENO);
+    for _ in 0..4 {
+        admitted(sim.submit_existing_to_proc(ps[0], d(92).finish()));
+    }
+    let mut spec = d(93).finish();
+    spec.knobs.reuse_isolates = true;
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ps[0].0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().lrq(ps[0]), 4);
+    assert_eq!(sim.snapshot().lrq(ps[1]), 1);
+    assert_eq!(sim.snapshot().grq_len(TaskKind::DENO), 0);
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
 fn placement_both_chosen_lrqs_full_goes_to_the_grq() {
     let mut sim = SimRuntime::new(fixed(2, 1).sched(|s| s.lrq_capacity = 4));
     let ps = sim.procs_of(TaskKind::DENO);
