@@ -538,6 +538,35 @@ impl MigrationRuntime {
         }
     }
 }
+// Checked only after acquiring the service operation lock: a queued request may
+// have crossed an abort, cutover, or coordinator change while waiting.
+fn action_in_phase(action: &str, state: MigrationState, final_sync: bool) -> bool {
+    use MigrationState::*;
+    match action {
+        "prepare_source" | "prepare" => state == Preparing,
+        "sync" => {
+            if final_sync {
+                state == FinalSync
+            } else {
+                matches!(state, CopyingData | CatchingUp)
+            }
+        }
+        "data" | "queue" | "blobs" | "blob" => {
+            if final_sync {
+                state == FinalSync
+            } else {
+                matches!(state, CopyingData | CatchingUp | FinalSync)
+            }
+        }
+        "warm" => state == Warming,
+        "freeze" => state == Freezing,
+        "handoff" => state == FinalSync,
+        "activate" | "release" => matches!(state, Flipping | Committed),
+        "resume" | "discard" => matches!(state, Aborting | Aborted | Failed),
+        _ => false,
+    }
+}
+
 async fn handler(
     State(runtime): State<Arc<MigrationRuntime>>,
     AxPath((mid, action)): AxPath<(String, String)>,
@@ -608,6 +637,15 @@ async fn handler(
     let Some(m) = runtime.node.migration_authority().migration(&mid) else {
         return StatusCode::CONFLICT.into_response();
     };
+    // Authorization is also time-sensitive; the original check preceded an await.
+    let allowed_now = if transfer {
+        peer == m.to || runtime.node.leader_id().as_deref() == Some(peer.as_str())
+    } else {
+        runtime.node.leader_id().as_deref() == Some(peer.as_str())
+    };
+    if !allowed_now || body.get("epoch").and_then(Value::as_u64) != Some(runtime.node.epoch().0) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     let own = runtime.node.view().node_id;
     let source = matches!(
         action.as_str(),
@@ -616,10 +654,14 @@ async fn handler(
     if (source && own != m.from) || (!source && own != m.to) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if m.state.terminal() && !matches!(action.as_str(), "release" | "resume" | "discard") {
+    if !action_in_phase(
+        &action,
+        m.state,
+        body.get("final").and_then(Value::as_bool).unwrap_or(false),
+    ) {
         return (
             StatusCode::CONFLICT,
-            axum::Json(json!({"error":"migration is terminal"})),
+            axum::Json(json!({"error":"migration operation is not valid in the current phase"})),
         )
             .into_response();
     }

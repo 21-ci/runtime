@@ -2,6 +2,150 @@ use super::*;
 use rt_store::{LocalArtifactStore, NewMessage, QueueStore};
 use rt_types::{CompileMode, NewService, NewTenant, NewVersion, RuntimeKind, ServiceConfig};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_balance_does_not_replay_owner_or_invent_placement() {
+    let (a, _b) = pair().await;
+    let service = a.service().await;
+    // Unplaced services are not balance candidates, even on a healthy leader.
+    a.runtime.balance_once().await;
+    a.runtime.balance_once().await;
+    assert!(a.runtime.node.migration_authority().migrations(service).is_empty());
+    assert!(a.runtime.node.migration_authority().placement(service).is_none());
+    assert!(a.adapter.admit_service(service).await.is_ok());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn freeze_waits_for_response_lifetime_and_abort_restores_admission() {
+    let (a, _b) = pair().await;
+    let service = a.service().await;
+    let stream = rt_obs::ActiveStreamGuard::new(service);
+    let error = a
+        .adapter
+        .migration_freeze(service, 0, Duration::from_millis(20), Duration::from_millis(50))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "drain_timeout");
+    drop(stream);
+    a.adapter.migration_resume(service, 0).await.unwrap();
+    assert!(a.adapter.admit_service(service).await.is_ok());
+    a.adapter
+        .migration_freeze(service, 0, Duration::from_millis(20), Duration::from_millis(50))
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_copy_budget_stops_after_accounting_actual_bytes() {
+    let (a, b) = pair().await;
+    let service = a.service().await;
+    let migration = pending(&a, &b, service);
+    a.runtime
+        .command(MigrationCommand::Start {
+            migration: migration.clone(),
+        })
+        .await
+        .unwrap();
+    a.runtime.copy_budgets.insert(migration.id.clone(), 8);
+    let error = a.runtime.progress(&migration.id, 9, 0).await.unwrap_err();
+    assert_eq!(error.code, "migration_copy_budget");
+    assert_eq!(
+        a.runtime.record(service, &migration.id).unwrap().progress.bytes_copied,
+        9
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_freeze_rechecks_abort_after_service_lock() {
+    let (a, b) = pair().await;
+    let service = a.service().await;
+    let mut m = pending(&a, &b, service);
+    a.runtime
+        .command(MigrationCommand::Start { migration: m.clone() })
+        .await
+        .unwrap();
+    for state in [
+        MigrationState::Preparing,
+        MigrationState::CopyingData,
+        MigrationState::CatchingUp,
+        MigrationState::Warming,
+        MigrationState::Freezing,
+    ] {
+        m = a.runtime.transition(&m.id, state, None, None).await.unwrap();
+    }
+    let operation = a
+        .runtime
+        .operations
+        .entry(service)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let guard = operation.lock().await;
+    let freeze = request(&a.runtime, &m, "freeze", Some(&m.from), json!({}));
+    tokio::pin!(freeze);
+    // Poll the handler into the held service lock, without timing assumptions.
+    tokio::select! {
+        biased;
+        response = &mut freeze => panic!("freeze bypassed operation lock: {}", response.status()),
+        _ = async {} => {}
+    }
+    a.runtime
+        .transition(&m.id, MigrationState::Aborting, None, None)
+        .await
+        .unwrap();
+    drop(guard);
+    assert_eq!(freeze.await.status(), StatusCode::CONFLICT);
+    assert!(a.adapter.admit_service(service).await.is_ok());
+    a.runtime.abort(&m.id).await.unwrap();
+    assert_eq!(a.runtime.record(service, &m.id).unwrap().state, MigrationState::Aborted);
+    assert_eq!(
+        request(&a.runtime, &m, "freeze", Some(&m.from), json!({}))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
+    assert!(a.adapter.admit_service(service).await.is_ok());
+}
+
+#[test]
+fn peer_phase_guard_allows_sync_and_cleanup_replay_only_in_safe_phases() {
+    use MigrationState::*;
+    for state in [Aborting, Aborted, Failed, Flipping, Committed] {
+        for action in [
+            "freeze",
+            "warm",
+            "prepare",
+            "prepare_source",
+            "sync",
+            "handoff",
+            "data",
+            "queue",
+            "blobs",
+            "blob",
+        ] {
+            assert!(!action_in_phase(action, state, false), "{action} in {state:?}");
+        }
+    }
+    for state in [CopyingData, CatchingUp] {
+        assert!(action_in_phase("sync", state, false));
+        assert!(action_in_phase("data", state, false));
+        assert!(!action_in_phase("sync", state, true));
+    }
+    assert!(action_in_phase("sync", FinalSync, true));
+    assert!(!action_in_phase("sync", FinalSync, false));
+    for state in [Aborting, Aborted, Failed] {
+        assert!(action_in_phase("resume", state, false));
+        assert!(action_in_phase("discard", state, false));
+        assert!(!action_in_phase("release", state, false));
+    }
+    for state in [Flipping, Committed] {
+        assert!(action_in_phase("activate", state, false));
+        assert!(action_in_phase("release", state, false));
+        assert!(!action_in_phase("resume", state, false));
+    }
+    assert!(action_in_phase("freeze", Freezing, false));
+    assert!(action_in_phase("warm", Warming, false));
+    assert!(action_in_phase("handoff", FinalSync, false));
+}
+
 struct Host {
     runtime: Arc<MigrationRuntime>,
     adapter: Arc<ClusterAdapter>,
@@ -224,7 +368,7 @@ async fn coordinator_copies_data_queue_and_handoff_then_fences_source() {
     let objects = a.runtime.data.blob_objects_dir(service);
     tokio::fs::create_dir_all(&objects).await.unwrap();
     let blob_name = "a-b-c";
-    tokio::fs::write(objects.join(&blob_name), b"migration blob")
+    tokio::fs::write(objects.join(blob_name), b"migration blob")
         .await
         .unwrap();
     a.runtime
@@ -284,7 +428,7 @@ async fn coordinator_copies_data_queue_and_handoff_then_fences_source() {
     );
     assert_eq!(a.adapter.placement_status().await.unwrap()["items"][0]["gen"], 1);
     assert_eq!(
-        tokio::fs::read(b.runtime.data.blob_objects_dir(service).join(&blob_name))
+        tokio::fs::read(b.runtime.data.blob_objects_dir(service).join(blob_name))
             .await
             .unwrap(),
         b"migration blob"
@@ -353,23 +497,20 @@ async fn follower_replication_reports_only_verified_generations() {
     })
     .await
     .unwrap();
-    assert!(
-        b.runtime
-            .meta
-            .get_service(TenantScope::Operator, service)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(b
+        .runtime
+        .meta
+        .get_service(TenantScope::Operator, service)
+        .await
+        .unwrap()
+        .is_some());
     b.adapter.is_warm.set(Arc::new(|_| true)).ok().unwrap();
     let reports = a.adapter.placement_status().await.unwrap();
-    assert!(
-        reports["items"][0]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["node"] == b.adapter.node_id && item["status"] == "cached_ready")
-    );
+    assert!(reports["items"][0]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["node"] == b.adapter.node_id && item["status"] == "cached_ready"));
     task.abort();
     let _ = task.await;
 }
@@ -487,13 +628,11 @@ async fn placement_configuration_and_dry_run_validate_without_starting() {
         .control(Some(service), request(b.adapter.node_id.clone()))
         .await
         .unwrap();
-    assert!(
-        check["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|check| check["ok"] == true)
-    );
+    assert!(check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|check| check["ok"] == true));
     assert_eq!(
         runtime.control(Some(service), MigrationAction::List).await.unwrap()["items"],
         json!([])
@@ -525,6 +664,14 @@ async fn peer_authorization_and_transfer_errors() {
             StatusCode::FORBIDDEN
         );
     }
+    a.runtime
+        .transition(&m.id, MigrationState::Preparing, None, None)
+        .await
+        .unwrap();
+    a.runtime
+        .transition(&m.id, MigrationState::CopyingData, None, None)
+        .await
+        .unwrap();
     assert_eq!(
         request(&a.runtime, &m, "queue", Some(&m.to), json!({})).await.status(),
         StatusCode::OK
