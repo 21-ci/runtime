@@ -3015,6 +3015,9 @@ pub async fn start_with(
         let gate_cluster = cluster.clone();
         let prefetch_node = node.clone();
         let cursor = Arc::new(Mutex::new(0usize));
+        // The interval fires at once: the first pass is skipped so a start is not warmed behind the
+        // preload settings; only the node's own lifetime (a full period) justifies a prefetch.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         background.push(spawn_healthy_maintenance(
             Duration::from_secs(10),
             Duration::from_secs(1),
@@ -3028,9 +3031,10 @@ pub async fn start_with(
             move || {
                 let node = prefetch_node.clone();
                 let cursor = cursor.clone();
+                let first = !started.swap(true, std::sync::atomic::Ordering::Relaxed);
                 async move {
                     let services = node.specs.services.load();
-                    if services.is_empty() {
+                    if first || services.is_empty() {
                         return Ok(());
                     }
                     let mut offset = cursor.lock();
