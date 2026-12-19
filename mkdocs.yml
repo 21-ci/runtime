@@ -197,6 +197,7 @@ nav:
           - Production deployment: guides/production.md
           - Resource requirements: guides/resources.md
           - Performance tuning: guides/performance.md
+          - Cluster scheduling and ingress: guides/cluster-operations.md
           - Benchmark methodology: guides/benchmark-method.md
           - Service migration: guides/migration.md
       - For providers:

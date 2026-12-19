@@ -1,5 +1,7 @@
 # Migration state hooks
 
+For operator placement fencing, pressure, ingress status and rollback, see [Cluster scheduling and ingress operations](cluster-operations.md). An ingress membership change is not a service migration; do not reopen both source and destination admission to recover a stalled move.
+
 Deno services can preserve small, in-memory module state when moving between nodes. Export optional named hooks alongside the normal request handler:
 
 ```typescript
