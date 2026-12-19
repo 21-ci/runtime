@@ -4,7 +4,7 @@ name: CI
 
 on:
   push:
-    branches: [main, "release/**"]
+    branches: [main, "release/**", feat/adaptive-ingress]
   pull_request:
   merge_group:
   workflow_dispatch:
@@ -62,7 +62,8 @@ jobs:
           missing=0
           for c in $(git rev-list --no-merges "$BASE..$HEAD"); do
             author=$(git log -1 --format='%ae' "$c")
-            if ! git log -1 --format='%B' "$c" | grep -qiE "^Signed-off-by: .+ <${author}>\$"; then
+            message=$(git log -1 --format='%B' "$c")
+            if ! grep -qiE "^Signed-off-by: .+ <${author}>\$" <<< "$message"; then
               echo "::error::commit $c has no 'Signed-off-by:' matching its author <$author> (git commit -s)"
               missing=1
             fi
@@ -155,7 +156,7 @@ jobs:
         with:
           name: wasm-fixtures
           path: fixtures/wasm/out
-      - name: cargo test -p ${{ matrix.crate }}
+      - name: Rust regression tests - cargo test -p ${{ matrix.crate }}
         env:
           CRATE: ${{ matrix.crate }}
         run: cargo test -p "$CRATE" --locked --no-fail-fast
@@ -180,6 +181,12 @@ jobs:
         with:
           python-version: "3.12"
       - run: make test-config
+      - name: Benchmark regression tests (Python)
+        run: python3 -m unittest discover -s tests/bench -p 'test_*.py'
+      - name: Packaging installer regressions
+        run: sh packaging/test-install.sh
+      - name: Cluster guide regressions
+        run: python3 docs/assets/test_cluster_guides.py
 
   smokes:
     name: sample smokes
@@ -333,7 +340,8 @@ jobs:
             [ "$(docker inspect -f '{{.State.Health.Status}}' rt-ci)" = healthy ] && break
             sleep 1
           done
-          docker inspect -f '{{.State.Health.Status}}' rt-ci | grep -qx healthy
+          health=$(docker inspect -f '{{.State.Health.Status}}' rt-ci)
+          [ "$health" = healthy ]
           curl -fsS http://127.0.0.1:9090/readyz
           docker run --rm 21ci:ci --version
       - name: Container logs
