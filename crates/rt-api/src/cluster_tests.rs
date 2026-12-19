@@ -45,6 +45,9 @@ fn fail_err(code: &'static str) -> ClusterApiError {
         "cluster_not_enabled" | "cluster_already_member" => 409,
         "not_leader" | "no_quorum" => 503,
         "node_not_found" => 404,
+        "stale_generation" => 409,
+        "disabled" => 503,
+        "invalid_instance" => 400,
         _ => 500,
     };
     ClusterApiError {
@@ -78,6 +81,33 @@ fn fake(clustered: bool, leader: bool, quorum: bool) -> Arc<Fake> {
     f.leader.store(leader, Ordering::SeqCst);
     f.quorum.store(quorum, Ordering::SeqCst);
     Arc::new(f)
+}
+
+#[tokio::test]
+async fn ingress_rejects_client_addresses_and_generation_conflicts_are_preserved() {
+    let f = fake(true, true, true);
+    let n = with_cluster(f.clone()).await;
+    let (status, _, _) = n
+        .call(
+            Method::PUT,
+            "/v1/cluster/ingress",
+            None,
+            Some(json!({"node_id":"n-2","enabled":true,"generation":0,"address":"127.0.0.1"})),
+        )
+        .await;
+    assert!(status.is_client_error(), "client cannot add arbitrary upstream URLs");
+    assert!(f.calls().is_empty());
+    *f.fail.lock() = Some("stale_generation");
+    let (status, _, body) = n
+        .call(
+            Method::PUT,
+            "/v1/cluster/ingress",
+            None,
+            Some(json!({"node_id":"n-2","enabled":true,"generation":0})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "stale_generation");
 }
 
 impl Fake {
@@ -125,6 +155,16 @@ impl Fake {
 }
 
 impl ClusterControl for Fake {
+    fn ingress(&self, update: Option<Value>) -> Out<'_, Value> {
+        if update.is_none() {
+            return done(Err(fail_err("disabled")));
+        }
+        self.calls.lock().push("ingress");
+        match *self.fail.lock() {
+            Some(code) => done(Err(fail_err(code))),
+            None => done(Ok(json!({"generation":1,"targets":[],"instances":[],"history":[]}))),
+        }
+    }
     fn owns_service(&self, _service: rt_types::ServiceId) -> bool {
         self.service_owner.lock().unwrap_or_else(|| self.is_leader())
     }
@@ -316,6 +356,13 @@ async fn non_operator_is_refused_on_every_cluster_route() {
 
     let routes: Vec<(Method, &str, Option<Value>)> = vec![
         (Method::GET, "/v1/cluster", None),
+        (Method::GET, "/v1/cluster/ingress", None),
+        (
+            Method::PUT,
+            "/v1/cluster/ingress",
+            Some(json!({"node_id":"n-2","enabled":true,"generation":0})),
+        ),
+        (Method::GET, "/v1/cluster/performance", None),
         (Method::POST, "/v1/cluster", Some(create_body(50))),
         (
             Method::POST,
@@ -380,6 +427,20 @@ async fn non_operator_is_refused_on_every_cluster_route() {
 }
 
 // ---- reads and validation ----------------------------------------------------------------------
+
+#[tokio::test]
+async fn ingress_is_disabled_without_a_configured_adapter_and_performance_is_private() {
+    let n = with_cluster(fake(false, false, false)).await;
+    let (status, _, body) = n.call(Method::GET, "/v1/cluster/ingress", None, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"]["code"], "disabled");
+    let (status, headers, body) = n.call(Method::GET, "/v1/cluster/performance", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers["cache-control"], "no-store");
+    assert!(body["services"].is_array());
+    let (status, _, _) = anon(&n, Method::GET, "/v1/cluster/performance", &[], None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
 
 #[tokio::test]
 async fn single_mode_view_reports_no_cluster() {

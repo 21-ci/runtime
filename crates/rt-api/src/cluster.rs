@@ -162,6 +162,9 @@ pub fn routes(state: &ApiState) -> Router<ApiState> {
         .route("/v1/cluster/promote", post(cluster_promote))
         .route("/v1/cluster/events", get(events_list))
         .route("/v1/cluster/heartbeat", get(heartbeat))
+        .route("/v1/cluster/ingress", get(ingress_get).put(ingress_put))
+        .route("/v1/cluster/performance", get(performance_get))
+        .route("/v1/services/{id}/performance", get(service_performance_get))
         .merge(leader_only)
         .merge(migration_api::routes(state))
 }
@@ -344,6 +347,123 @@ async fn gate(s: &ApiState, req: Request<Body>, next: Next, control: bool) -> Re
 }
 
 // ---- handlers -----------------------------------------------------------------------------------
+
+#[derive(Deserialize, serde::Serialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct IngressUpdate {
+    pub node_id: String,
+    pub enabled: bool,
+    pub generation: u64,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PerformanceHistory {
+    pub at_ms: u64,
+    pub reason: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IngressTarget {
+    pub name: String,
+    pub applied_generation: u64,
+    pub phase: String,
+    pub error: Option<String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IngressInstance {
+    pub node_id: String,
+    pub address: String,
+    pub enabled: bool,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct IngressStatus {
+    pub generation: u64,
+    pub targets: Vec<IngressTarget>,
+    pub instances: Vec<IngressInstance>,
+    pub history: Vec<PerformanceHistory>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct ServicePerformance {
+    pub service_id: String,
+    pub ready: u64,
+    pub target: u64,
+    pub queued: u64,
+    pub running: u64,
+    pub reason: String,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub struct PerformanceStatus {
+    pub pressure: String,
+    pub services: Vec<ServicePerformance>,
+    pub history: Vec<PerformanceHistory>,
+}
+
+#[utoipa::path(get, path = "/v1/cluster/ingress", tag = "cluster", responses(
+    (status = 200, body = IngressStatus), (status = 403, body = ErrorEnvelope),
+    (status = 503, description = "disabled", body = ErrorEnvelope)))]
+pub(crate) async fn ingress_get(State(s): State<ApiState>, a: Auth) -> R {
+    a.require_operator()?;
+    let view = s.cluster.ingress(None).await.map_err(|e| Reply(cluster_error(&s, e)))?;
+    Ok(no_store(Json(view).into_response()))
+}
+
+#[utoipa::path(put, path = "/v1/cluster/ingress", tag = "cluster", request_body = IngressUpdate, responses(
+    (status = 200, body = IngressStatus), (status = 400, description = "invalid_instance", body = ErrorEnvelope),
+    (status = 403, body = ErrorEnvelope), (status = 409, description = "stale_generation", body = ErrorEnvelope),
+    (status = 503, description = "disabled or authority unavailable", body = ErrorEnvelope)))]
+pub(crate) async fn ingress_put(State(s): State<ApiState>, a: Auth, ApiJson(update): ApiJson<IngressUpdate>) -> R {
+    a.require_operator()?;
+    if check_node_id(&update.node_id).is_err() {
+        return Err(Reply(envelope(
+            StatusCode::BAD_REQUEST,
+            "invalid_instance",
+            "invalid instance".into(),
+            json!({}),
+        )));
+    }
+    if !s.cluster.is_fenced_leader() {
+        return Err(Reply(cluster_error(
+            &s,
+            ClusterApiError::new(503, "not_leader", "leader authority required"),
+        )));
+    }
+    let data = serde_json::to_value(&update).map_err(|_| invalid("invalid instance"))?;
+    let view = s
+        .cluster
+        .ingress(Some(data.clone()))
+        .await
+        .map_err(|e| Reply(cluster_error(&s, e)))?;
+    audit(&s, &a, "cluster.ingress.update", None, None, data);
+    Ok(no_store(Json(view).into_response()))
+}
+
+#[utoipa::path(get, path = "/v1/cluster/performance", tag = "cluster", responses(
+    (status = 200, body = PerformanceStatus), (status = 403, body = ErrorEnvelope)))]
+pub(crate) async fn performance_get(State(s): State<ApiState>, a: Auth) -> R {
+    a.require_operator()?;
+    Ok(no_store(Json(s.scheduler.performance_snapshot(None)).into_response()))
+}
+
+#[utoipa::path(get, path = "/v1/services/{id}/performance", tag = "services",
+    params(("id" = String, Path, description = "Service id")), responses(
+    (status = 200, body = PerformanceStatus), (status = 403, body = ErrorEnvelope), (status = 404, body = ErrorEnvelope)))]
+pub(crate) async fn service_performance_get(
+    State(s): State<ApiState>,
+    a: Auth,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> R {
+    a.require_scope(rt_types::Scope::ServicesRead)?;
+    let service = crate::control::load_service(&s, &a, &id).await?;
+    let mut snapshot = s.scheduler.performance_snapshot(Some(service.id));
+    if !matches!(a.principal, Principal::Operator) {
+        snapshot["pressure"] = json!("redacted");
+    }
+    Ok(no_store(Json(snapshot).into_response()))
+}
 
 #[utoipa::path(get, path = "/v1/cluster", tag = "cluster", responses(
     (status = 200, description = "`ClusterView`", body = Object), (status = 403, body = ErrorEnvelope)))]

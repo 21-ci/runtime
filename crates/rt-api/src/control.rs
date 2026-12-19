@@ -47,8 +47,8 @@ use crate::error::{ApiError, ErrorBody, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::limits::limits_get;
 use crate::projects::{
-    check_environment_in_project, environments_add, environments_get, find_project, project_slug_of, projects_create, projects_delete,
-    projects_get, projects_list, projects_patch,
+    check_environment_in_project, environments_add, environments_get, find_project, project_slug_of, projects_create,
+    projects_delete, projects_get, projects_list, projects_patch,
 };
 use crate::promote::PromoteReq;
 use crate::state::{
@@ -1764,9 +1764,10 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
     };
     let scope = match (q.tenant.as_deref(), &a.principal) {
         (None, _) => a.scope,
-        (Some(t), Principal::Operator) => {
-            TenantScope::Tenant(t.parse().map_err(|_| ApiError::invalid("`tenant` is not a tenant id"))?)
-        }
+        (Some(t), Principal::Operator) => TenantScope::Tenant(
+            t.parse()
+                .map_err(|_| ApiError::invalid("`tenant` is not a tenant id"))?,
+        ),
         (Some(_), _) => return Err(ApiError::new("insufficient_scope", "operator token required")),
     };
     let filter = ServiceFilter {
@@ -1778,10 +1779,7 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
         hide_scratch: q.include.as_deref() != Some("scratch"),
         scratch_of: None,
     };
-    let page = s
-        .meta
-        .list_services(scope, filter, page_req(q.limit, q.cursor))
-        .await?;
+    let page = s.meta.list_services(scope, filter, page_req(q.limit, q.cursor)).await?;
     let mut items = Vec::new();
     for svc in &page.items {
         items.push(service_view(&s, svc).await?);
@@ -4221,6 +4219,8 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::cluster::nodes_delete, crate::cluster::tokens_issue, crate::cluster::settings_put,
         crate::cluster::leader_transfer, crate::cluster::cluster_promote, crate::cluster::events_list,
         crate::cluster::heartbeat,
+        crate::cluster::ingress_get, crate::cluster::ingress_put,
+        crate::cluster::performance_get, crate::cluster::service_performance_get,
         crate::cluster::migration_api::migrations_create,
         crate::cluster::migration_api::migrations_list,
         crate::cluster::migration_api::migrations_get,
@@ -4425,7 +4425,10 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/projects/{p}",
             get(projects_get).patch(projects_patch).delete(projects_delete),
         )
-        .route("/v1/projects/{p}/environments", get(environments_get).post(environments_add))
+        .route(
+            "/v1/projects/{p}/environments",
+            get(environments_get).post(environments_add),
+        )
         // services
         .route("/v1/services", post(services_create).get(services_list))
         .route(
@@ -4666,7 +4669,18 @@ mod tests {
             .iter()
             .filter_map(|p| p["name"].as_str())
             .collect();
-        assert_eq!(names, ["limit", "cursor", "slug", "project", "environment", "include"]);
+        assert_eq!(
+            names,
+            ["limit", "cursor", "slug", "project", "environment", "tenant", "include"]
+        );
+        let tenant = services
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "tenant")
+            .unwrap();
+        assert_eq!(tenant["in"], "query");
+        assert_ne!(tenant["required"], json!(true), "tenant filtering must remain optional");
     }
 
     #[test]

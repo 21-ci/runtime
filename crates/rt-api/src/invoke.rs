@@ -893,6 +893,8 @@ async fn invoke(
         None => None,
     };
 
+    // Capture before admission can finish: upgrade ownership must not leave a false drain gap.
+    let upgrade_lifetime = upgrade.then(|| rt_obs::ActiveStreamGuard::new(entry.service));
     // 7. submit and wait
     let mut handle = match s.scheduler.submit(spec) {
         Ok(h) => h,
@@ -924,6 +926,9 @@ async fn invoke(
     }
     let capacity = matches!(&outcome, Outcome::Rejected(r) if r.retry_after().is_some());
     let mut outcome = outcome;
+    if let Outcome::Ok(reply) = &mut outcome {
+        reply.timings.merge_scheduler(&timings);
+    }
     // An accept ticket travels in the response head; it never reaches the client.
     let ticket = match &mut outcome {
         Outcome::Ok(reply) => reply
@@ -944,6 +949,7 @@ async fn invoke(
             hold,
             client,
             task,
+            upgrade_lifetime,
         );
     }
     let mut resp = outcome_response(outcome, task, entry.version);
@@ -977,6 +983,7 @@ fn finish_upgrade(
     hold: Option<crate::serve::ConnHold>,
     client: Option<IpAddr>,
     task: TaskId,
+    upgrade_lifetime: Option<rt_obs::ActiveStreamGuard>,
 ) -> Response {
     let is_101 = matches!(&outcome, Outcome::Ok(reply) if reply.status == StatusCode::SWITCHING_PROTOCOLS);
     let (Some(ticket), true) = (ticket.clone(), is_101) else {
@@ -1004,7 +1011,12 @@ fn finish_upgrade(
     let remote = client.map(|ip| ip.to_string());
     tokio::spawn(async move {
         match on_upgrade.await {
-            Ok(upgraded) => hub.bind_io(claim, hyper_util::rt::TokioIo::new(upgraded), remote, Box::new(hold)),
+            Ok(upgraded) => hub.bind_io(
+                claim,
+                hyper_util::rt::TokioIo::new(upgraded),
+                remote,
+                Box::new((hold, upgrade_lifetime)),
+            ),
             Err(e) => tracing::debug!(error = %e, "websocket upgrade failed before the socket connected"),
         }
     });

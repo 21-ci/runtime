@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 
 use crate::auth::Auth;
 use crate::control::{audit, fingerprint, idem_replay, idem_store, page_req, value_resp};
-use crate::dto::{CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView};
+use crate::dto::{
+    CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView,
+};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::ApiState;
@@ -313,7 +315,10 @@ pub(crate) async fn environments_add(
     if !envs.contains(&b.name) {
         let plan = s.plans.plan_arc(cur.tenant_id);
         crate::limits::check_environment_count(&plan, envs.len() + 1, envs.len())?;
-        if s.meta.add_project_environment(cur.tenant_id, &cur.slug, &b.name).await? {
+        if s.meta
+            .add_project_environment(cur.tenant_id, &cur.slug, &b.name)
+            .await?
+        {
             status = StatusCode::CREATED;
             audit(
                 &s,
@@ -426,17 +431,36 @@ mod tests {
         let t = test_support::tenant(&node, "acme").await;
         let other = test_support::tenant(&node, "other").await;
         let (st, _, body) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
             .await;
         assert_eq!(st, StatusCode::CREATED, "{body}");
-        assert!(body["environments"].as_array().expect("envs").iter().any(|e| e == "staging"));
+        assert!(body["environments"]
+            .as_array()
+            .expect("envs")
+            .iter()
+            .any(|e| e == "staging"));
         let (st, _, again) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
             .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, again);
         let (st, _, _) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "Bad Name"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "Bad Name"})),
+            )
             .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -446,7 +470,12 @@ mod tests {
             .call(Method::GET, &format!("/v1/services?tenant={t}"), None, None)
             .await;
         assert_eq!(st, StatusCode::OK, "{list}");
-        let slugs: Vec<_> = list["items"].as_array().expect("items").iter().map(|x| x["slug"].clone()).collect();
+        let slugs: Vec<_> = list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|x| x["slug"].clone())
+            .collect();
         assert_eq!(slugs, vec![serde_json::json!("a-svc")]);
     }
 }

@@ -579,6 +579,18 @@ impl ClusterApiError {
 /// The node's cluster facade as the control API sees it; `rt-server` implements it over
 /// `rt_cluster::ClusterNode`. Mutations on a follower answer `not_leader`.
 pub trait ClusterControl: Send + Sync {
+    /// Private operator ingress projection; disabled unless explicitly configured server-side.
+    fn ingress(
+        &self,
+        _update: Option<serde_json::Value>,
+    ) -> ClusterFuture<'_, Result<serde_json::Value, ClusterApiError>> {
+        Box::pin(std::future::ready(Err(ClusterApiError::new(
+            503,
+            "disabled",
+            "ingress is disabled",
+        ))))
+    }
+
     /// Service ownership is independent of the control-plane leader.
     fn owns_service(&self, _service: rt_types::ServiceId) -> bool {
         self.is_fenced_leader()
