@@ -380,3 +380,95 @@ fn history_keeps_the_last_64_events_and_server_matching_treats_an_absent_flag_as
     assert!(!matches_server(&json!({"a":2}), &json!({"a":1})));
     assert!(!matches_server(&json!({"a":1}), &json!("scalar")));
 }
+
+fn private_file(dir: &Path, name: &str, body: &str, mode: u32) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let path = dir.join(name);
+    std::fs::write(&path, body).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+/// The one test that owns `RT_INGRESS_CONFIG`: it reads the operator's file, keeps the durable desired
+/// state across calls, fences updates by generation and reports an unreachable target as degraded.
+#[tokio::test]
+async fn the_operator_config_drives_a_durable_fenced_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let key = rcgen::KeyPair::generate().unwrap();
+    let cert = rcgen::CertificateParams::new(vec!["dpa.internal".into()])
+        .unwrap()
+        .self_signed(&key)
+        .unwrap();
+    let ca = private_file(dir.path(), "ca.pem", &cert.pem(), 0o644);
+    let crt = private_file(dir.path(), "cert.pem", &cert.pem(), 0o644);
+    let k = private_file(dir.path(), "key.pem", &key.serialize_pem(), 0o600);
+    let write_config = |instances: Value| {
+        let doc = json!({
+            "instances": instances,
+            "targets": [{"name":"dpa","url":"https://127.0.0.1:1/","ca":ca,"cert":crt,"key":k}],
+        });
+        private_file(dir.path(), "ingress.json", &doc.to_string(), 0o600)
+    };
+    // SAFETY: this is the only test of the process that touches `RT_INGRESS_CONFIG`.
+    let set = |path: &str| unsafe { std::env::set_var("RT_INGRESS_CONFIG", path) };
+    let good = json!([{"node_id":"n1","address":"10.0.0.2","enabled":true}]);
+    set(&write_config(good.clone()));
+
+    let first = ingress(None).await.unwrap();
+    assert_eq!(first["generation"], json!(0));
+    assert_eq!(
+        (
+            first["targets"][0]["phase"].clone(),
+            first["targets"][0]["error"].clone()
+        ),
+        (json!("degraded"), json!("unavailable"))
+    );
+    assert_eq!(
+        first["history"].as_array().unwrap().last().unwrap()["reason"],
+        json!("unavailable")
+    );
+
+    let flipped = ingress(Some(json!({"node_id":"n1","enabled":false,"generation":0})))
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            flipped["generation"].clone(),
+            flipped["instances"][0]["enabled"].clone()
+        ),
+        (json!(1), json!(false))
+    );
+    let stale = ingress(Some(json!({"node_id":"n1","enabled":true,"generation":0})))
+        .await
+        .unwrap_err();
+    assert_eq!(stale.to_string(), "stale_generation");
+    let unknown = ingress(Some(json!({"node_id":"zz","enabled":true,"generation":1})))
+        .await
+        .unwrap_err();
+    assert_eq!(unknown.to_string(), "invalid_instance");
+    // A reconcile pass keeps the durable choice instead of the file's default.
+    reconcile().await.unwrap();
+    let kept = ingress(None).await.unwrap();
+    assert_eq!(kept["instances"][0]["enabled"], json!(false));
+
+    // A config that names an unusable address disables the endpoint.
+    for bad in [
+        json!([{"node_id":"n1","address":"0.0.0.0","enabled":true}]),
+        json!([{"node_id":"n1","address":"10.0.0.2","enabled":true},{"node_id":"n1","address":"10.0.0.3","enabled":true}]),
+        json!([{"node_id":"bad id","address":"10.0.0.2","enabled":true}]),
+        json!([{"node_id":"n1","address":"10.0.0.2"}]),
+    ] {
+        set(&write_config(bad));
+        assert_eq!(ingress(None).await.unwrap_err().to_string(), "disabled");
+    }
+    // A target outside the private ranges, and an absent file, are refused as well.
+    let public =
+        json!({"instances":good,"targets":[{"name":"dpa","url":"https://8.8.8.8/","ca":ca,"cert":crt,"key":k}]});
+    set(&private_file(dir.path(), "public.json", &public.to_string(), 0o600));
+    assert_eq!(ingress(None).await.unwrap_err().to_string(), "disabled");
+    set(&dir.path().join("missing.json").to_string_lossy());
+    assert_eq!(ingress(None).await.unwrap_err().to_string(), "disabled");
+    // SAFETY: as above, no other thread reads or writes this variable.
+    unsafe { std::env::remove_var("RT_INGRESS_CONFIG") };
+    assert_eq!(ingress(None).await.unwrap_err().to_string(), "disabled");
+}

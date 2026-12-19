@@ -135,8 +135,10 @@ async fn the_accept_loop_serves_https_by_sni_and_stops_on_shutdown() {
     let (tls, cert) = runtime("localhost", false, "127.0.0.1:0", TlsMinVersion::Tls13, false);
     let (tx, rx) = watch::channel(false);
     let mut servers = Vec::new();
-    let mut limits = ServeLimits::default();
-    limits.grace = Duration::from_millis(200);
+    let limits = ServeLimits {
+        grace: Duration::from_millis(200),
+        ..ServeLimits::default()
+    };
     let addr = bind_tls(&tls, app(), &limits, &rx, &mut servers).await.unwrap();
 
     let mut roots = rustls::RootCertStore::empty();
