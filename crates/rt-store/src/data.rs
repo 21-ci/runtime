@@ -1119,8 +1119,9 @@ fn open_conn(o: &OpenOpts, s: ServiceId, limit: DbLimit) -> Result<Conn> {
 }
 
 /// How long a Machine-local connection waits for another connection while it opens (creating the
-/// file, switching to WAL, bootstrapping): rare, and once per connection.
-const LOCAL_OPEN_BUSY: Duration = Duration::from_millis(250);
+/// file, switching to WAL, bootstrapping): rare, and once per connection. Long enough for a loaded
+/// disk to finish the pool writer's own open (250 ms made the first statement fail with `sql_busy`).
+const LOCAL_OPEN_BUSY: Duration = Duration::from_secs(5);
 
 /// A read-write connection with the writer's setup, for `role` `Writer` or `Local`.
 pub(crate) fn open_rw(o: &OpenOpts, s: ServiceId, limit: DbLimit, role: ConnRole) -> Result<Conn> {
