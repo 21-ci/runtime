@@ -186,6 +186,7 @@ impl WasmExecutor {
     /// `on_idle` hooks pre-instantiate fresh instances up to each WASM key's `per_proc` on this
     /// Machine's Processor, and drop them once a key has no target and its idle TTL passed.
     pub fn with_warm_targets(mut self, targets: Arc<WarmTargets>) -> Self {
+        self.idle.lock().publisher = Some(warm::ReadyPool::new(targets.clone()));
         self.warm = Some(targets);
         self
     }
@@ -246,6 +247,9 @@ impl WasmExecutor {
             keepalive(&self.metrics, "shed", shed.iter().filter(|i| i.uses > 0).count());
             drop(shed);
             return;
+        }
+        if let Some(publisher) = &self.idle.lock().publisher {
+            publisher.refresh();
         }
         if budget.is_zero() {
             return;
@@ -345,9 +349,19 @@ impl WasmExecutor {
         let ok = inst.is_some();
         {
             let mut pool = self.idle.lock();
+            let publisher = pool.publisher.clone();
             let list = pool.list(key);
             list.pending = list.pending.saturating_sub(1);
-            if let Some(inst) = inst {
+            if let Some(mut inst) = inst {
+                if let Some(publisher) = &publisher {
+                    inst.slot.mark_ready(
+                        publisher,
+                        WarmKey {
+                            service: key.service,
+                            key: key.prepared,
+                        },
+                    );
+                }
                 list.fresh.push(inst);
                 list.last_used = Instant::now();
             }
@@ -389,6 +403,16 @@ impl Executor for WasmExecutor {
 
     fn start(&mut self, spec: TaskSpec, prepared: Arc<WasmPrepared>, cx: ExecCx) -> TaskFuture {
         self.proc = Some(cx.proc);
+        if let Some(warm) = &self.warm {
+            let mut pool = self.idle.lock();
+            if !pool.publisher.as_ref().is_some_and(|p| p.current()) {
+                pool.publisher = Some(warm::ReadyPool::new(warm.clone()));
+            }
+            warm.observe_arrival(WarmKey {
+                service: spec.service.service,
+                key: prepared.key,
+            });
+        }
         if self.warm.is_some() {
             self.note_artifact(&prepared);
         }
@@ -988,6 +1012,8 @@ async fn run_task(a: Args) -> Outcome {
 
     // 2. Otherwise a new store + instance. A pool exhausted by idle instances (of any Machine)
     // evicts the least recently used ones and retries; other failures evict nothing.
+    let cold = taken.is_none();
+    let setup_started = Instant::now();
     let (store, guest, uses) = match taken {
         Some(t) => t,
         None => {
@@ -1029,6 +1055,24 @@ async fn run_task(a: Args) -> Outcome {
             .observe(dispatch_entered.elapsed().as_secs_f64());
     }
     let init = t_init.elapsed();
+    tracing::trace!(
+        runtime = "wasm",
+        phase = "acquire",
+        cold,
+        elapsed_us = init.as_micros() as u64,
+        "instance lifecycle"
+    );
+    if cold {
+        if let Some(warm) = &warm {
+            warm.observe_setup(
+                WarmKey {
+                    service: key.service,
+                    key: key.prepared,
+                },
+                setup_started.elapsed(),
+            );
+        }
+    }
     if let Some(m) = &metrics {
         m.wasm_instantiate_seconds.observe(init.as_secs_f64());
     }
@@ -1606,7 +1650,19 @@ impl Driver {
             let now = Instant::now();
             let waiting = warm.as_ref().map_or(0, |w| w.waiting(svc.service));
             let keep = match after_answer(min_run_time, waiting, queue_timeout) {
-                AfterAnswer::Inherit => Some((None, false, "kept")),
+                AfterAnswer::Inherit => {
+                    let ttl = warm.as_ref().map_or(idle_ttl, |w| {
+                        w.retention(
+                            WarmKey {
+                                service: key.service,
+                                key: key.prepared,
+                            },
+                            None,
+                            idle_ttl,
+                        )
+                    });
+                    Some((Some(now + ttl), false, "kept"))
+                }
                 AfterAnswer::For(t) => Some((Some(now + t), false, "kept")),
                 AfterAnswer::Handoff { cap } => Some((Some(now + cap), true, "handoff")),
                 // Below the `min_instances` floor the instance stays (protected by the target, expired);
@@ -1631,6 +1687,15 @@ impl Driver {
                         handoff,
                     };
                     if parked.stash(store, guest, uses, env) {
+                        if let Some(warm) = &warm {
+                            warm.observe_lifecycle(
+                                WarmKey {
+                                    service: key.service,
+                                    key: key.prepared,
+                                },
+                                rt_sched::warm::WarmLifecycle::Retain,
+                            );
+                        }
                         keepalive(&metrics, outcome, 1);
                         // A parked Machine re-reads `next_deadline` (this expiry may be the next).
                         signal.notify_one();
@@ -1762,7 +1827,7 @@ impl Parked<'_> {
         let Ok(reservation) = mem.reserve(MemCategory::WasmReuse, bytes, owner) else {
             return false;
         };
-        let Some(slot) = self.slots.acquire_evicting() else {
+        let Some(mut slot) = self.slots.acquire_evicting() else {
             return false;
         };
         let parked = self.host.detached_handle(self.svc);
@@ -1772,6 +1837,15 @@ impl Parked<'_> {
         st.host = parked.clone();
         st.http_hooks.host = parked;
         store.epoch_deadline_callback(|_cx| Ok(UpdateDeadline::Interrupt));
+        if let Some(publisher) = &self.idle.lock().publisher {
+            slot.mark_ready(
+                publisher,
+                WarmKey {
+                    service: self.key.service,
+                    key: self.key.prepared,
+                },
+            );
+        }
         let inst = IdleInstance {
             store,
             guest,

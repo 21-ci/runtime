@@ -1279,7 +1279,11 @@ mod tests {
         assert_eq!(row.status, CUSTOM_STATUS);
         // The key is stored sealed, never as PEM.
         assert!(!String::from_utf8_lossy(row.key_sealed.as_deref().unwrap()).contains("PRIVATE"));
-        assert_eq!(m.open_key("shop.example.com", row.key_sealed.as_deref().unwrap()).unwrap(), key_pem);
+        assert_eq!(
+            m.open_key("shop.example.com", row.key_sealed.as_deref().unwrap())
+                .unwrap(),
+            key_pem
+        );
         // Restart: it is served again and the renewal pass leaves it alone.
         m.resolver().remove("shop.example.com");
         m.load().await.unwrap();
@@ -1300,7 +1304,12 @@ mod tests {
         p.not_after = rcgen::date_time_ymd(2021, 1, 1);
         let cert = p.self_signed(&key).unwrap();
         let e = m
-            .put_custom("old.example.com", TenantId::from_u128(1), &cert.pem(), &key.serialize_pem())
+            .put_custom(
+                "old.example.com",
+                TenantId::from_u128(1),
+                &cert.pem(),
+                &key.serialize_pem(),
+            )
             .await
             .unwrap_err();
         assert!(e.to_string().contains("expired"));
@@ -1320,10 +1329,20 @@ mod tests {
         let policy = Allow::new("keep.base.test", false);
         m.set_policy(policy.clone());
         m.tick().await;
-        assert_eq!(meta.tls_certs_list(None).await.unwrap().len(), 2, "unready policy prunes nothing");
+        assert_eq!(
+            meta.tls_certs_list(None).await.unwrap().len(),
+            2,
+            "unready policy prunes nothing"
+        );
         policy.1.store(true, std::sync::atomic::Ordering::SeqCst);
         m.tick().await;
-        let hosts: Vec<_> = meta.tls_certs_list(None).await.unwrap().into_iter().map(|r| r.host).collect();
+        let hosts: Vec<_> = meta
+            .tls_certs_list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|r| r.host)
+            .collect();
         assert_eq!(hosts, vec!["keep.base.test".to_string()]);
     }
 

@@ -67,10 +67,7 @@ const DEFAULT_WARM_SLOTS: u32 = 100;
 
 impl PoolSizing {
     pub fn from_budget(wasm_budget_bytes: u64, max_memory_bytes: u64, keep_resident: u64) -> Self {
-        let per = SLOT_FOOTPRINT_BYTES
-            .max(keep_resident)
-            .min(max_memory_bytes)
-            .max(1);
+        let per = SLOT_FOOTPRINT_BYTES.max(keep_resident).min(max_memory_bytes).max(1);
         let slots = (wasm_budget_bytes / per).clamp(1, MAX_POOL_SLOTS) as u32;
         Self {
             slots,

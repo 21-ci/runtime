@@ -526,7 +526,12 @@ impl ScheduleEngine {
         let may_fire = self.may_fire();
         for (schedule, sched_ms, running) in due {
             let id = schedule.id;
-            if !may_fire || self.service_gate.as_ref().is_some_and(|gate| !gate(schedule.service_id)) {
+            if !may_fire
+                || self
+                    .service_gate
+                    .as_ref()
+                    .is_some_and(|gate| !gate(schedule.service_id))
+            {
                 // Not the leader (or fenced): the tick passes without a fire or a claim.
             } else if running {
                 // The previous run is still going: this tick is skipped (no overlap).
