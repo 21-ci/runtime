@@ -856,7 +856,8 @@ async fn a_running_schedule_warns_of_a_skipped_tick() {
 /// in, before the first request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_switch_preloads_the_prepared_artifact() {
-    let mut node = Restartable::boot(|_| {}).await;
+    // The startup preload runs in the background and would race the "cold" check below.
+    let mut node = Restartable::boot(|c| c.cache.preload_top_n = 0).await;
     let t = new_tenant(&node, "pro").await;
     let slug = uniq("par");
     let id = ship(&node, &t.key, &slug, GUEST).await;

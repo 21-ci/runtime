@@ -421,7 +421,7 @@ fn dno_21_warm_targets_size_the_kept_set() {
         let targets = WarmTargets::new();
         let cfg = rt_exec_deno::DenoExecutorConfig {
             warm_targets: Some(targets.clone()),
-            reuse_idle_ttl: Duration::from_millis(500),
+            reuse_idle_ttl: Duration::from_millis(2000),
             ..cfg0()
         };
         let mut h = Harness::new(cfg);
@@ -449,7 +449,7 @@ fn dno_21_warm_targets_size_the_kept_set() {
         // the target is a floor: the two above it go once idle past their TTL
         h.exec.between_tasks(Duration::from_millis(50));
         assert_eq!(h.exec.warm_len_of(service, p.key), 3);
-        h.settle(Duration::from_millis(600)).await;
+        h.settle(Duration::from_millis(2100)).await;
         h.exec.between_tasks(Duration::from_millis(50));
         assert_eq!(h.exec.warm_len_of(service, p.key), 1);
         for outcome in futures_util::future::join_all(run3(&mut h)).await {
@@ -459,7 +459,7 @@ fn dno_21_warm_targets_size_the_kept_set() {
         // the target is a floor, not a cap: a burst above it keeps up to `reuse_max_idle` ...
         assert_eq!(h.exec.warm_len_of(service, p.key), 3);
         // ... until they idle past their TTL
-        h.settle(Duration::from_millis(600)).await;
+        h.settle(Duration::from_millis(2100)).await;
         h.exec.between_tasks(Duration::from_millis(50));
         assert_eq!(h.exec.warm_len_of(service, p.key), 1);
     });

@@ -634,9 +634,23 @@ async fn handler(
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone();
     let _operation = operation.lock().await;
-    let Some(m) = runtime.node.migration_authority().migration(&mid) else {
+    let final_sync = body.get("final").and_then(Value::as_bool).unwrap_or(false);
+    let Some(mut m) = runtime.node.migration_authority().migration(&mid) else {
         return StatusCode::CONFLICT.into_response();
     };
+    // The coordinator advances the phase through the log and calls this peer at once; this replica may
+    // still be behind. Give replication a bounded moment before refusing an operation as out of phase.
+    let replication_deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while !action_in_phase(&action, m.state, final_sync)
+        && !m.state.terminal()
+        && std::time::Instant::now() < replication_deadline
+    {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        match runtime.node.migration_authority().migration(&mid) {
+            Some(next) => m = next,
+            None => return StatusCode::CONFLICT.into_response(),
+        }
+    }
     // Authorization is also time-sensitive; the original check preceded an await.
     let allowed_now = if transfer {
         peer == m.to || runtime.node.leader_id().as_deref() == Some(peer.as_str())

@@ -385,11 +385,10 @@ async fn coordinator_copies_data_queue_and_handoff_then_fences_source() {
         // The replica may not yet have applied Flip when activation first arrives.
         // The durable Flipping state must be recoverable, never rolled back.
         assert_eq!(error.code, "migration_store_error");
-        assert_eq!(
-            a.runtime.record(service, &m.id).unwrap().state,
-            MigrationState::Flipping
-        );
         tokio::time::timeout(Duration::from_secs(5), async {
+            while a.runtime.record(service, &m.id).ok().map(|r| r.state) != Some(MigrationState::Flipping) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
             while b.runtime.node.migration_authority().placement(service).is_none() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
