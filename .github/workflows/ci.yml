@@ -165,26 +165,6 @@ jobs:
         if: matrix.crate == 'rt-server'
         run: cargo test -p rt-server --locked --test api -- --ignored disk_
 
-  rt-binary:
-    name: rt-binary
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/free-disk
-      - uses: ./.github/actions/setup-rust
-        with:
-          cache-key: rt-binary
-      - run: cargo build --release --locked -p rt-server --bin rt -p rt-cli --bin 21ci
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7
-        with:
-          name: rt-binary
-          path: |
-            target/release/rt
-            target/release/21ci
-
   tools:
     name: config tooling (python)
     runs-on: ubuntu-24.04
