@@ -87,6 +87,8 @@ impl CompileArg {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
+    /// Keyboard-first runtime credential profiles (interactive terminal required)
+    Tui,
     /// Manage contexts (API endpoint + token) in the config file
     Config {
         #[command(subcommand)]

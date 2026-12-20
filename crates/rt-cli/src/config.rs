@@ -62,9 +62,9 @@ pub fn config_path(explicit: Option<&Path>) -> Result<PathBuf> {
 impl ConfigFile {
     pub fn load(path: &Path) -> Result<ConfigFile> {
         match std::fs::read_to_string(path) {
-            Ok(text) => {
-                toml::from_str(&text).map_err(|e| CliError::usage(format!("cannot parse {}: {e}", path.display())))
-            }
+            Ok(text) => toml::from_str(&text).map_err(|_| {
+                CliError::usage("cannot parse context configuration (details suppressed to protect credentials)")
+            }),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ConfigFile::default()),
             Err(e) => Err(CliError::failed(format!("cannot read {}: {e}", path.display()))),
         }
@@ -127,15 +127,33 @@ impl ConfigFile {
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let temp = parent.join(format!(
+        ".21ci-{}-{}.tmp",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
     let mut f = std::fs::OpenOptions::new()
         .write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o600)
-        .open(path)?;
-    // an existing file keeps its old mode through `mode()`: tighten it
-    f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    f.write_all(bytes)
+        .open(&temp)?;
+    let result = (|| {
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&temp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 #[cfg(not(unix))]
@@ -218,6 +236,22 @@ mod tests {
             cfg().resolve(Some("zzz"), None, &no_env),
             Err(CliError::Usage(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_save_replaces_symlink_without_touching_target() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("untouched");
+        std::fs::write(&target, "original").unwrap();
+        let path = dir.path().join("config.toml");
+        symlink(&target, &path).unwrap();
+        cfg().save(&path).unwrap();
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "original");
+        assert!(!std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(ConfigFile::load(&path).unwrap(), cfg());
     }
 
     #[test]

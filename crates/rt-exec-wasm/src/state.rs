@@ -143,6 +143,8 @@ pub struct WasmState {
     pub wasi_ctx: WasiCtx,
     pub http_ctx: WasiHttpCtx,
     pub table: ResourceTable,
+    /// TCP resources cannot survive task completion in a reused component.
+    pub tcp_used: bool,
     pub limiter: GovernorLimiter,
     pub http_hooks: GuardedHttpHooks,
     /// Scoped capabilities for the `std:host/*` imports.

@@ -177,6 +177,20 @@ impl HostServices {
         };
         let plan_tcp = policy.map(|p| p.egress_tcp_ports(tenant)).unwrap_or_default();
         cfg.egress_policy = EgressPolicy::from_rules(&rules, deny).with_tcp_ports(&rules, &plan_tcp);
+        if !cfg.egress_policy.tcp_ports.is_empty() {
+            // Resolve the project's current ceiling for each task, never a stale warm instance.
+            let ceiling = match self.deps.control.service(spec.service.service).await {
+                Ok(Some(svc)) if svc.tenant_id == tenant => {
+                    self.deps.control.project_tcp_ports(tenant, svc.project_id).await
+                }
+                _ => Err(rt_types::CpError::Unavailable),
+            };
+            match ceiling {
+                Ok(Some(ports)) => cfg.egress_policy.tcp_ports.retain(|p| ports.contains(p)),
+                Ok(None) => {}
+                Err(_) => cfg.egress_policy.tcp_ports.clear(),
+            }
+        }
         if let Some(p) = policy {
             cfg.egress_quota_left = p.egress_bytes_left(tenant);
             cfg.facade_limits.storage_bytes_left = p.storage_bytes_left(tenant);

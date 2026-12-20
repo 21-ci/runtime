@@ -22,6 +22,7 @@ fn detached_state(rig: &Rig) -> WasmState {
         wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
         http_ctx: WasiHttpCtx::new(),
         table: ResourceTable::new(),
+        tcp_used: false,
         limiter: GovernorLimiter::new(reservation, usize::MAX),
         http_hooks: GuardedHttpHooks { host: host.clone() },
         host,
@@ -91,6 +92,15 @@ async fn ac_wsm_16_every_rt_host_import_refuses_outside_a_task() {
             .code,
         "unavailable"
     );
+    let tcp = rt_exec_wasm::host_wit::wit::std::host::tcp::Host::connect(
+        &mut st,
+        "example.com".into(),
+        443,
+        rt_exec_wasm::host_wit::wit::std::host::tcp::Transport::Tls,
+    )
+    .await;
+    assert_eq!(tcp.err().expect("detached TCP must fail closed").code, "egress_denied");
+    assert!(!st.tcp_used, "failed connects must not retain a socket resource");
     log::Host::log(&mut st, log::Level::Info, "from start code".into()).await;
     assert!(
         rig.log_records().is_empty(),

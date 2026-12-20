@@ -10,7 +10,7 @@ returns `unavailable`. The signatures below are abridged; in the `.wit` file `li
 
 | World | Contents |
 |---|---|
-| `guest` | imports `log`, `kv`, `sql`, `blob`, `queue`, `call`, `platform`, `secrets`, `lock`, `schedule`, `sdk`, `sockets`, `durable`, `ws-client`, `pubsub`, `streams` |
+| `guest` | imports `log`, `kv`, `sql`, `blob`, `queue`, `call`, `platform`, `secrets`, `lock`, `schedule`, `sdk`, `sockets`, `durable`, `ws-client`, `tcp`, `pubsub`, `streams` |
 | `rpc-service` | `guest` + export `rpc` |
 | `socket-service` | `guest` + export `socket-handler` (required for a durable service) |
 | `runtime-host` | `guest` + export `rpc` + export `socket-handler` |
@@ -19,6 +19,26 @@ The component must also export `wasi:http/incoming-handler@0.2.x` (from `wasi:ht
 include it.
 
 ## Imports
+
+### `tcp`
+
+`connect(host: string, port: u16, secure: plain|tls|starttls)` returns an owned `connection`.
+Methods: `read(max-bytes: u32) -> result<list<u8>, error>`,
+`write(data: list<u8>) -> result<_, error>`, `shutdown-write() -> result<_, error>`,
+`start-tls() -> result<_, error>`, `close()` and resource drop. In `starttls` mode,
+exchange the protocol's upgrade command first, then call `start-tls` before credentials;
+the one-time upgrade verifies certificates against the original connect hostname.
+Reads require 1..65536 bytes; writes permit at most 65536 bytes.
+Empty read means EOF. Close/drop frees the socket permit. Connections never survive their task;
+components that opened TCP are not reused.
+
+Node TCP enablement and node ∩ tenant plan ∩ project ∩ service port permissions apply, together
+with the existing host/DNS/public-address guard, task socket cap, deadline, idle timeout and
+bidirectional daily quota. TLS verifies certificates using host roots. No UDP or listeners;
+raw `wasi:sockets` and raw DNS remain denied. Detached connects fail `egress_denied`.
+Codes: `tcp_disabled`, `egress_port_denied`, `egress_denied`, `egress_dns`, `egress_timeout`,
+`egress_quota`, `tcp_too_many_sockets`, `tls_handshake_failed`, `socket_closed`,
+`validation_failed` (invalid chunk size).
 
 ### `log`
 

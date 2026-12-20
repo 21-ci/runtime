@@ -19,7 +19,7 @@ secret_from_file() { grep -E "^(export )?$1=" "$SECRETS_FILE" | head -1 | sed -E
 TOKEN="$(secret_from_file TG_WIDGET_BOT_TOKEN)"
 [[ -n "$TOKEN" ]] || die "TG_WIDGET_BOT_TOKEN missing in $SECRETS_FILE"
 ADMIN="adm_$(rand_hex 16)"
-PUBLIC="$PUBLIC_BASE/s/$SLUG"
+PUBLIC="${PUBLIC_URL_OVERRIDE:-$PUBLIC_BASE/s/$SLUG}"
 
 deploy "${SOURCE:-$HERE/src}" "$SLUG"
 set_env "$SLUG" "$(jq -nc --arg u "$PUBLIC" --arg a "${ADMIN_CHAT_ID:-}" '{PUBLIC_URL: $u} + (if $a == "" then {} else {ADMIN_CHAT_ID: $a} end)')"

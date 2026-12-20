@@ -54,7 +54,14 @@ Schema changes: `21ci push app.wasm --migrations DIR` stores `NNNN_name.sql` fil
    lines per task). `std:host/log` writes records with levels and JSON fields.
 9. **Clock** readings are whole milliseconds and advance only across real waits.
 10. **Outbound HTTP** is `wasi:http/outgoing-handler` through the egress guard (public internet only, same rules and
-    codes as Deno). Outbound WebSockets: `std:host/ws-client`.
+    codes as Deno). Outbound WebSockets: `std:host/ws-client`. Guarded outbound TCP:
+    `std:host/tcp.connect(host, port, plain|tls|starttls)` returns an owned connection with `read`,
+    `write`, `shutdown-write`, `start-tls`, `close` and drop. For SMTP submission, connect with
+    `starttls`, exchange the protocol's upgrade command, then call `start-tls` before credentials.
+    The upgrade verifies certificates against the original hostname. Read/write chunks are at most 65536 bytes;
+    read requires at least 1 byte. Node, tenant plan, project and service must all allow the
+    destination port; only public destinations are permitted. Raw `wasi:sockets`, UDP and
+    listeners stay denied. Close/drop releases the socket slot; TCP-using instances are not reused.
 11. **Errors** from `std:host` calls are `error { code, message }` with the Deno SDK's codes. Calls outside a task
     return `unavailable`. A trap is `500 guest_error`; memory over the limit is `502 oom`.
 12. **Not yet:** blob and call bodies are buffered (no `wasi:io` streams for them). The HTTP response itself streams.

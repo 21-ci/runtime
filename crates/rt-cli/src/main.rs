@@ -14,6 +14,7 @@ mod fmt;
 mod project;
 mod sse;
 mod template;
+mod tui;
 
 use clap::Parser;
 
@@ -54,6 +55,7 @@ fn run(cli: &Cli, json: bool) -> Result<()> {
                 cli.as_tenant.as_deref(),
             )
         }
+        Command::Tui => return tui::run(cli.config.as_deref(), json),
         Command::Init(a) => return cmd::init::run(json, a),
         Command::Completion(a) => return cmd::misc::completion(a),
         _ => {}
@@ -124,6 +126,8 @@ fn run(cli: &Cli, json: bool) -> Result<()> {
         Command::Docs => cmd::misc::docs(&app),
         Command::Doctor => cmd::doctor::run(&app, &path),
         Command::Version(a) => cmd::misc::version(&app, a),
-        Command::Config { .. } | Command::Init(_) | Command::Completion(_) => unreachable!("handled above"),
+        Command::Tui | Command::Config { .. } | Command::Init(_) | Command::Completion(_) => {
+            unreachable!("handled above")
+        }
     }
 }

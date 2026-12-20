@@ -180,10 +180,17 @@ fn dns_host_name(host: &str) -> bool {
 
 /// Tenant `overrides`: a JSON object, or `null` (TEN-011).
 fn check_overrides(o: Option<&Value>) -> Result<(), ApiError> {
-    match o {
-        Some(o) if !o.is_object() && !o.is_null() => Err(ApiError::invalid("`overrides` must be an object")),
-        _ => Ok(()),
+    if o.is_some_and(|o| !o.is_object() && !o.is_null()) {
+        return Err(ApiError::invalid("`overrides` must be an object"));
     }
+    if let Some(ports) = o.and_then(|o| o.get("egress_tcp_ports")) {
+        let ports: Vec<u16> = serde_json::from_value(ports.clone())
+            .map_err(|_| ApiError::invalid("overrides.egress_tcp_ports must be an array of ports in 1..=65535; omit the key to inherit"))?;
+        if ports.contains(&0) {
+            return Err(ApiError::invalid("overrides.egress_tcp_ports must contain ports in 1..=65535"));
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn rfc3339_ms(s: &str) -> Result<i64, ApiError> {
@@ -4266,7 +4273,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         ErrorEnvelope, ErrorBody, NodeConfigUpdate, NodeStatus, NodeConfigApplied, VersionInfo, PlanView, MeView,
         CreateTenantBody, PatchTenantBody, TenantView, TenantPage, UsageView,
         CreateKeyBody, CreateTokenBody, KeyView, KeyCreated,
-        CreateProjectBody, CreateEnvironmentBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
+        CreateProjectBody, CreateEnvironmentBody, PatchProjectBody, crate::dto::ProjectEgressBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,
         CreateServiceBody, PatchServiceBody, ServiceStatus, AdmissionView, ServiceView, ServicePage,
         VersionView, crate::dto::MigrationView, SetLiveBody, crate::dto::SetLiveAccepted, SwitchBody, SwitchFrom, SwitchView, SwitchSourceView, SwitchWarning, SwitchPage, EnvMap, PutSecretBody, SecretNameView, HostView, HostBody, crate::certs::CertificateBody, crate::dto::TlsView,
         ScheduleBody, ScheduleView, OnceScheduleView, OncePage, EnqueueBody, Enqueued, QueueStatsView, Redriven,

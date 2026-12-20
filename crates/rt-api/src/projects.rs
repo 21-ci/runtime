@@ -21,13 +21,27 @@ use crate::state::ApiState;
 
 type R<T> = Result<Json<T>, ApiError>;
 
-pub(crate) fn project_view(p: &Project) -> ProjectView {
+pub(crate) fn project_view(s: &ApiState, p: &Project) -> ProjectView {
+    let cfg = s.config.load();
+    let plan = s.plans.plan_arc(p.tenant_id);
+    let mut effective_tcp_ports = if cfg.egress.tcp_enabled {
+        cfg.egress.tcp_allowed_ports.iter().copied()
+            .filter(|port| plan.egress_tcp_ports.contains(port))
+            .filter(|port| p.egress.as_ref().is_none_or(|e| e.tcp_ports.contains(port)))
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    effective_tcp_ports.sort_unstable();
+    effective_tcp_ports.dedup();
     ProjectView {
         id: p.id.to_string(),
         tenant_id: p.tenant_id.to_string(),
         slug: p.slug.clone(),
         name: p.name.clone(),
         environments: p.environments.clone(),
+        egress: p.egress.as_ref().map(|e| crate::dto::ProjectEgressBody { tcp_ports: e.tcp_ports.clone() }),
+        effective_tcp_ports,
         created_at: p.created_at_ms,
         updated_at: p.updated_at_ms,
     }
@@ -141,6 +155,10 @@ pub(crate) async fn projects_create(
     if let Some(n) = &b.name {
         check_name(n)?;
     }
+    let egress = b.egress.map(rt_types::project::ProjectEgress::from);
+    if let Some(e) = &egress {
+        e.validate().map_err(ApiError::invalid)?;
+    }
     let environments = b.environments.unwrap_or_else(rt_types::default_project_environments);
     check_environments(&environments)?;
     let plan = s.plans.plan_arc(tenant);
@@ -155,6 +173,7 @@ pub(crate) async fn projects_create(
                 slug: b.slug,
                 name: b.name,
                 environments,
+                egress,
             },
         )
         .await?;
@@ -166,7 +185,7 @@ pub(crate) async fn projects_create(
         None,
         json!({"project": project.slug, "id": project.id.to_string(), "environments": project.environments}),
     );
-    let view = serde_json::to_value(project_view(&project)).unwrap_or(Value::Null);
+    let view = serde_json::to_value(project_view(&s, &project)).unwrap_or(Value::Null);
     idem_store(&s, &a, &h, fp, StatusCode::CREATED, &view);
     Ok(value_resp(StatusCode::CREATED, &view))
 }
@@ -183,7 +202,7 @@ pub(crate) async fn projects_list(
     let tenant = a.tenant()?;
     let page = s.meta.list_projects(tenant, page_req(q.limit, q.cursor)).await?;
     Ok(Json(ProjectPage {
-        items: page.items.iter().map(project_view).collect(),
+        items: page.items.iter().map(|p| project_view(&s, p)).collect(),
         next_cursor: page.next_cursor,
     }))
 }
@@ -193,7 +212,7 @@ pub(crate) async fn projects_list(
     responses((status = 200, body = ProjectView), (status = 404, body = ErrorEnvelope)))]
 pub(crate) async fn projects_get(State(s): State<ApiState>, a: Auth, Path(p): Path<String>) -> R<ProjectView> {
     a.require_scope(Scope::ServicesRead)?;
-    Ok(Json(project_view(&load(&s, &a, &p).await?)))
+    Ok(Json(project_view(&s, &load(&s, &a, &p).await?)))
 }
 
 /// Rename a project or replace its environment list. A service in an environment you drop makes
@@ -210,6 +229,10 @@ pub(crate) async fn projects_patch(
     a.require_scope(Scope::ServicesWrite)?;
     require_unrestricted(&a)?;
     let cur = load(&s, &a, &p).await?;
+    let egress = b.egress.map(|e| e.map(rt_types::project::ProjectEgress::from));
+    if let Some(Some(e)) = &egress {
+        e.validate().map_err(ApiError::invalid)?;
+    }
     if let Some(n) = &b.name {
         check_name(n)?;
     }
@@ -236,6 +259,7 @@ pub(crate) async fn projects_patch(
             ProjectPatch {
                 name: b.name,
                 environments: b.environments,
+                egress,
             },
         )
         .await?;
@@ -245,9 +269,10 @@ pub(crate) async fn projects_patch(
         "project.updated",
         Some(cur.tenant_id),
         None,
-        json!({"project": cur.slug, "environments": updated.environments, "was": cur.environments}),
+        json!({"project": cur.slug, "environments": updated.environments, "was": cur.environments,
+            "egress": updated.egress, "previous_egress": cur.egress}),
     );
-    Ok(Json(project_view(&updated)))
+    Ok(Json(project_view(&s, &updated)))
 }
 
 /// Delete a project that has no services.
@@ -341,6 +366,95 @@ mod tests {
 
     use super::*;
     use crate::test_support;
+
+    #[tokio::test]
+    async fn project_tcp_policy_persists_and_null_restores_inheritance() {
+        let node = test_support::node().await;
+        let tenant = test_support::tenant(&node, "tcp-policy").await;
+        let other = test_support::tenant(&node, "tcp-other").await;
+        let (status, _, created) = node.call(Method::POST, "/v1/projects", Some(tenant),
+            Some(json!({"slug":"tcp-project","egress":{"tcp_ports":[465,587]}}))).await;
+        assert_eq!(status, StatusCode::CREATED, "{created}");
+        assert_eq!(created["egress"], json!({"tcp_ports":[465,587]}));
+        assert_eq!(created["effective_tcp_ports"], json!([]), "node TCP is off by default");
+
+        let (_, _, renamed) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
+            Some(json!({"name":"Renamed"}))).await;
+        assert_eq!(renamed["egress"], created["egress"], "omitted leaves unchanged");
+        let (status, _, _) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(other),
+            Some(json!({"egress":null}))).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        for invalid in [json!({"tcp_ports":[0]}), json!({"tcp_ports":[65536]}),
+            json!({"tcp_ports":[465],"allow_private":true}), json!({})] {
+            let (status, _, _) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
+                Some(json!({"egress":invalid}))).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let (_, _, denied) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
+            Some(json!({"egress":{"tcp_ports":[]}}))).await;
+        assert_eq!(denied["egress"], json!({"tcp_ports":[]}));
+        let (status, _, inherited) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
+            Some(json!({"egress":null}))).await;
+        assert_eq!(status, StatusCode::OK, "{inherited}");
+        assert!(inherited["egress"].is_null());
+        let (_, _, reloaded) = node.call(Method::GET, "/v1/projects/tcp-project", Some(tenant), None).await;
+        assert!(reloaded["egress"].is_null());
+    }
+
+    #[tokio::test]
+    async fn effective_project_ports_intersect_node_tenant_and_project() {
+        struct TcpPlans;
+        impl rt_sec::PlanSource for TcpPlans {
+            fn plan_for(&self, _: TenantId) -> rt_types::Plan {
+                rt_types::Plan { egress_tcp_ports: vec![465, 587], ..Default::default() }
+            }
+        }
+        let mut node = test_support::node().await;
+        node.state.plans = std::sync::Arc::new(TcpPlans);
+        let tenant = test_support::tenant(&node, "tcp-effective").await;
+        let mut cfg = (**node.state.config.load()).clone();
+        cfg.egress.tcp_enabled = true;
+        cfg.egress.tcp_allowed_ports = vec![2525, 587, 465, 587];
+        node.state.config.store(std::sync::Arc::new(cfg));
+        for (policy, expected) in [
+            (json!({"tcp_ports":[587,2525]}), json!([587])),
+            (json!({"tcp_ports":[]}), json!([])),
+            (json!(null), json!([465,587])),
+        ] {
+            let (status, _, view) = node.call(Method::PATCH, "/v1/projects/default", Some(tenant),
+                Some(json!({"egress":policy}))).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(view["effective_tcp_ports"], expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn tenant_tcp_overrides_reject_null_zero_and_out_of_range_ports() {
+        let node = test_support::node().await;
+        let tenant = test_support::tenant(&node, "tcp-overrides").await;
+        let uri = format!("/v1/tenants/{tenant}");
+        for invalid in [json!(null), json!([0]), json!([65536]), json!("587")] {
+            let (status, _, _) = node.call(Method::PATCH, &uri, None,
+                Some(json!({"overrides":{"egress_tcp_ports":invalid}}))).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        for ports in [json!([]), json!([465,587])] {
+            let (status, _, view) = node.call(Method::PATCH, &uri, None,
+                Some(json!({"overrides":{"egress_tcp_ports":ports}}))).await;
+            assert_eq!(status, StatusCode::OK, "{view}");
+            assert_eq!(view["overrides"]["egress_tcp_ports"], ports);
+        }
+    }
+
+    #[test]
+    fn project_patch_distinguishes_omitted_null_and_empty() {
+        let omitted: PatchProjectBody = serde_json::from_value(json!({})).expect("patch");
+        let inherited: PatchProjectBody = serde_json::from_value(json!({"egress":null})).expect("patch");
+        let denied: PatchProjectBody = serde_json::from_value(json!({"egress":{"tcp_ports":[]}})).expect("patch");
+        assert!(omitted.egress.is_none());
+        assert!(matches!(inherited.egress, Some(None)));
+        assert!(matches!(denied.egress, Some(Some(e)) if e.tcp_ports.is_empty()));
+    }
 
     /// A malformed `prj_` id names no project (it is not an error to look one up).
     #[tokio::test]

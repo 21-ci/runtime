@@ -36,8 +36,16 @@ fn ac_wsm_09_slots_scale_with_budget_and_plan_maximum() {
     let slots = |budget: u64, max_mem: u64| PoolSizing::from_budget(budget, max_mem, 0).slots;
     assert_eq!(slots(GIB, 128 * MIB), 128);
     assert_eq!(slots(GIB / 2, 128 * MIB), 64);
-    assert_eq!(slots(GIB / 2, 256 * MIB), 64, "the plan maximum does not shrink the pool");
-    assert_eq!(slots(GIB / 2, 4 * MIB), 128, "a plan maximum below the footprint is the footprint");
+    assert_eq!(
+        slots(GIB / 2, 256 * MIB),
+        64,
+        "the plan maximum does not shrink the pool"
+    );
+    assert_eq!(
+        slots(GIB / 2, 4 * MIB),
+        128,
+        "a plan maximum below the footprint is the footprint"
+    );
     assert_eq!(
         PoolSizing::from_budget(GIB / 2, 128 * MIB, 16 * MIB).slots,
         32,

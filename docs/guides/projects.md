@@ -69,6 +69,30 @@ restriction (an unrestricted tenant key, or the operator with `x-rt-tenant`). Li
 - A tenant holds at most 100 projects (`403 quota_exceeded`); a taken slug is `409 project_slug_taken`.
 - Every command and route takes a project as its slug or its `prj_…` id.
 
+## Restrict outbound TCP
+
+TCP is off at the node by default. When the operator enables it, every connection still requires a port allowed by
+the node, the tenant's effective plan and the service's `egress.tcp_ports`. A project can narrow that ceiling:
+
+```bash
+curl -sS -X PATCH "$RT_API/v1/projects/web" \
+  -H "Authorization: Bearer $RT_KEY" -H 'Content-Type: application/json' \
+  -d '{"egress":{"tcp_ports":[465,587]}}'
+```
+
+- `egress: null` inherits the tenant ceiling; this is the default for existing and new projects.
+- `{"egress":{"tcp_ports":[]}}` denies TCP for every service in the project.
+- Omitting `egress` from PATCH leaves it unchanged. A provided object replaces the restriction.
+- Project GET, list, create and update responses include the saved `egress` and `effective_tcp_ports`, the node,
+  tenant and project intersection. This is a ceiling, not a service grant: services must still opt in.
+- Host restrictions, public-address checks, quotas, socket caps and deadlines always apply.
+- Changes affect new tasks, including warm-instance reuse, not sockets already open in a running task.
+- These changes require the same unrestricted `services:write` key as other project changes.
+
+Only the operator can change a tenant's plan overrides. `overrides.egress_tcp_ports: []` denies TCP; removing that key
+restores the configured plan. Do not send `null` for that key. Tenant overrides replace the entire overrides object,
+so preserve unrelated settings when editing it. Neither tenant nor project updates support an `If-Match` precondition.
+
 ## Add and remove environments
 
 === "21ci"

@@ -485,6 +485,7 @@ pub(crate) fn prewarm_job(
             wasi_ctx: build_wasi_ctx(&clock, &logs, &env),
             http_ctx: WasiHttpCtx::new(),
             table: ResourceTable::new(),
+            tcp_used: false,
             // The service's `memory_mb` is checked when a task takes the instance.
             limiter: GovernorLimiter::new(reservation, usize::MAX),
             http_hooks: GuardedHttpHooks { host: handle.clone() },

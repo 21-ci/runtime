@@ -89,6 +89,15 @@ pub trait ControlPlane: Send + Sync + 'static {
     /// A service record (any tenant; callers are trusted in-process code).
     async fn service(&self, id: ServiceId) -> Result<Option<Service>, CpError>;
 
+    /// Project TCP ceiling. Missing/unavailable project data must never authorize TCP.
+    async fn project_tcp_ports(
+        &self,
+        _tenant: crate::TenantId,
+        _project: crate::ProjectId,
+    ) -> Result<Option<Vec<u16>>, CpError> {
+        Err(CpError::Unavailable)
+    }
+
     /// Env + decrypted secrets for `service`. Rate-limited per `secrets.max_services_per_min`.
     /// `version` is the caller's cached generation; the plane may answer from its own cache.
     async fn env_for(&self, service: ServiceId, version: SecretsVersion) -> Result<Zeroizing<EnvBundle>, CpError>;

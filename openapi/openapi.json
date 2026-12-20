@@ -14693,6 +14693,17 @@
           "slug"
         ],
         "properties": {
+          "egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectEgressBody",
+                "description": "Null or absent inherits the tenant ceiling."
+              }
+            ]
+          },
           "environments": {
             "type": [
               "array",
@@ -17041,6 +17052,17 @@
         "type": "object",
         "description": "Each provided field replaces that field.",
         "properties": {
+          "egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectEgressBody",
+                "description": "Absent leaves unchanged; null inherits; an object replaces the project ceiling."
+              }
+            ]
+          },
           "environments": {
             "type": [
               "array",
@@ -17246,6 +17268,24 @@
           }
         }
       },
+      "ProjectEgressBody": {
+        "type": "object",
+        "required": [
+          "tcp_ports"
+        ],
+        "properties": {
+          "tcp_ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Project TCP ceiling; empty denies all TCP. Ports must be 1..=65535."
+          }
+        },
+        "additionalProperties": false
+      },
       "ProjectPage": {
         "type": "object",
         "required": [
@@ -17274,6 +17314,7 @@
           "slug",
           "name",
           "environments",
+          "effective_tcp_ports",
           "created_at",
           "updated_at"
         ],
@@ -17281,6 +17322,25 @@
           "created_at": {
             "type": "integer",
             "format": "int64"
+          },
+          "effective_tcp_ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            },
+            "description": "Node ∩ effective tenant plan ∩ project. Services must additionally opt in."
+          },
+          "egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ProjectEgressBody"
+              }
+            ]
           },
           "environments": {
             "type": "array",

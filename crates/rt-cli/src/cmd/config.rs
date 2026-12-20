@@ -11,7 +11,13 @@ use crate::fmt;
 
 /// `config check`: load and validate the project file; no node involved.
 fn check(json: bool, a: &crate::cli::ProjectArgs) -> Result<()> {
-    let eff = crate::project::load(a.file.as_deref(), a.env.as_deref())?;
+    let eff = crate::project::load(a.file.as_deref(), a.env.as_deref()).map_err(|error| {
+        let detail = error
+            .render_text()
+            .and_then(|message| crate::project::safe_field_diagnostic(&message))
+            .unwrap_or_else(|| "project configuration is invalid (values suppressed to protect secrets)".into());
+        CliError::usage(format!("config_invalid: {detail}"))
+    })?;
     if json {
         fmt::print_json(&json!({
             "ok": true,
@@ -20,7 +26,6 @@ fn check(json: bool, a: &crate::cli::ProjectArgs) -> Result<()> {
             "environment": eff.environment,
             "project": eff.project,
             "env": eff.env,
-            "manifest": eff.apply_manifest(true),
         }));
     } else {
         fmt::emitln(&format!(

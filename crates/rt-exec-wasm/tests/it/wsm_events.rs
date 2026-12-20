@@ -320,6 +320,7 @@ fn detached_state(rig: &Rig) -> WasmState {
         wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
         http_ctx: WasiHttpCtx::new(),
         table: ResourceTable::new(),
+        tcp_used: false,
         limiter: GovernorLimiter::new(reservation, usize::MAX),
         http_hooks: GuardedHttpHooks { host: host.clone() },
         host,

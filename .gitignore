@@ -59,3 +59,8 @@ CLAUDE.local.md
 # Local tooling
 .codegraph/
 .claude/launch.json
+# Private product discovery and experiment data
+/product/
+
+# raw materials, never pushed
+temp-*

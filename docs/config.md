@@ -536,9 +536,14 @@ tcp_max_sockets_per_task = 4  # 1..=64; one more fails with tcp_too_many_sockets
 tcp_idle_timeout = "60s"      # A socket without traffic this long is closed
 ```
 
-A port is usable only if it is in `tcp_allowed_ports`, in the plan's `egress_tcp_ports` and in the
-service's `egress.tcp_ports`. `denied_ports` applies to `fetch` only. `denied_hosts`,
-`denied_cidrs` and the private-address checks apply to `connect()` as they do to `fetch`.
+A port is usable only if it is in `tcp_allowed_ports`, in the tenant's effective plan's `egress_tcp_ports`,
+in the project's `egress.tcp_ports` when its policy is not `null`, and in the service's `egress.tcp_ports`.
+A missing or `null` project policy inherits; an explicit empty project port list denies TCP. Project policy is managed
+through `/v1/projects/{p}` (see [Projects](guides/projects.md#restrict-outbound-tcp)).
+Only the operator can set tenant `overrides.egress_tcp_ports`; remove that override key to inherit the configured
+plan, or use `[]` to deny TCP. Tenant overrides replace the full overrides object.
+`denied_ports` applies to `fetch` only. `denied_hosts`, `denied_cidrs` and the private-address checks apply to
+`connect()` as they do to `fetch`. No project or service setting can bypass the node switch or SSRF checks.
 
 ### HTTPS, Certificates and DNS (`[tls]`, `[acme]`, `[dns]`)
 

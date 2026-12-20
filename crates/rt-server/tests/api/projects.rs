@@ -16,6 +16,40 @@ macro_rules! node_test {
 }
 
 node_test! {
+async fn project_tcp_policy_is_tenant_scoped_and_requires_write_permission() {
+    let node = start_node_with(|cfg| {
+        cfg.egress.tcp_enabled = true;
+        cfg.egress.tcp_allowed_ports = vec![465, 587];
+        cfg.plans.get_mut("pro").expect("pro plan").egress_tcp_ports = vec![587];
+    }).await;
+    let owner = new_tenant(&node, "pro").await;
+    let other = new_tenant(&node, "pro").await;
+    let created = post(&node, &owner.key, "/v1/projects",
+        json!({"slug":"tcp-policy","egress":{"tcp_ports":[465,587]}})).await;
+    assert_eq!(created.s(), 201, "{}", created.text);
+    assert_eq!(created.json["effective_tcp_ports"], json!([587]));
+    let (_, reader) = make_key(&node, &owner.id, &["services:read"], None).await;
+    let denied = patch(&node, &reader, "/v1/projects/tcp-policy",
+        json!({"egress":null})).await;
+    assert_eq!(denied.s(), 403, "{}", denied.text);
+    assert_eq!(patch(&node, &other.key, "/v1/projects/tcp-policy",
+        json!({"egress":null})).await.s(), 404);
+    let retained = get(&node, &reader, "/v1/projects/tcp-policy").await;
+    assert_eq!(retained.json["egress"], json!({"tcp_ports":[465,587]}));
+    let denied = patch(&node, &owner.key, "/v1/projects/tcp-policy",
+        json!({"egress":{"tcp_ports":[]}})).await;
+    assert_eq!(denied.s(), 200, "{}", denied.text);
+    assert_eq!(denied.json["effective_tcp_ports"], json!([]));
+    let inherited = patch(&node, &owner.key, "/v1/projects/tcp-policy",
+        json!({"egress":null})).await;
+    assert_eq!(inherited.s(), 200, "{}", inherited.text);
+    assert!(inherited.json["egress"].is_null());
+    assert_eq!(inherited.json["effective_tcp_ports"], json!([587]));
+    node.shutdown().await;
+}
+}
+
+node_test! {
 async fn ac_api_22_projects_are_created_read_changed_and_deleted_per_tenant() {
     let node = start_node().await;
     let t = new_tenant(&node, "pro").await;

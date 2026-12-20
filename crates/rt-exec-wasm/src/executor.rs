@@ -548,7 +548,12 @@ impl Drop for Unregister {
 
 pub(crate) fn build_wasi_ctx(clock: &Arc<FrozenClock>, logs: &Arc<GuestLogs>, env: &EnvBundle) -> WasiCtx {
     let mut b = WasiCtxBuilder::new();
-    // No preopens, no sockets (every address denied), empty stdin: the builder's defaults.
+    // Keep raw WASI networking denied even when guarded std:host/tcp is enabled.
+    b.allow_tcp(false)
+        .allow_udp(false)
+        .allow_ip_name_lookup(false)
+        .socket_addr_check(|_, _| Box::pin(async { false }));
+    // No preopens and empty stdin.
     b.stdout(logs.stdout_stream()).stderr(logs.stderr_stream());
     b.monotonic_clock(clock.monotonic()).wall_clock(clock.wall());
     for (k, v) in env.env.iter().chain(env.secrets.iter()) {
@@ -807,6 +812,7 @@ fn new_store(
         wasi_ctx: build_wasi_ctx(&clock, &logs, env),
         http_ctx: WasiHttpCtx::new(),
         table: ResourceTable::new(),
+        tcp_used: false,
         limiter: GovernorLimiter::new(reservation, limit_bytes),
         http_hooks: GuardedHttpHooks { host: handle.clone() },
         host: handle.clone(),
@@ -1745,7 +1751,7 @@ impl Parked<'_> {
     /// is under pressure, the governor refuses, or the list is full. `true` when parked.
     fn stash(self, mut store: Store<WasmState>, guest: GuestExports, uses: u32, env: Env) -> bool {
         let mem = &self.host.deps().mem;
-        if self.max_idle == 0 || mem.pressure() >= Pressure::High {
+        if store.data().tcp_used || self.max_idle == 0 || mem.pressure() >= Pressure::High {
             return false;
         }
         if self

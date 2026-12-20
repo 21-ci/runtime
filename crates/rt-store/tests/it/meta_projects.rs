@@ -17,6 +17,7 @@ fn project(slug: &str, environments: &[&str]) -> NewProject {
         slug: slug.into(),
         name: None,
         environments: envs(environments),
+        egress: None,
     }
 }
 
@@ -45,6 +46,37 @@ fn conflict(r: Result<impl std::fmt::Debug, StoreError>) -> &'static str {
         Err(StoreError::Conflict(c)) => c,
         other => panic!("expected a conflict, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn project_tcp_ceiling_survives_reopen_and_null_restores_inheritance() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("project-policy.db");
+    let m = SqliteMetaStore::open(&path).expect("open");
+    let tenant = mk_tenant(&m, "tcp-policy").await;
+    let mut new = NewProject::new("tcp-project");
+    new.egress = Some(rt_types::project::ProjectEgress { tcp_ports: vec![465, 587] });
+    let project = m.create_project(tenant.id, new).await.expect("create");
+    let m = SqliteMetaStore::open(&path).expect("reopen");
+    assert_eq!(m.get_project_by_id(tenant.id, project.id).await.expect("read").expect("project").egress,
+        project.egress);
+    let denied = m.update_project(tenant.id, "tcp-project", ProjectPatch {
+        egress: Some(Some(rt_types::project::ProjectEgress { tcp_ports: vec![] })),
+        ..Default::default()
+    }).await.expect("deny");
+    assert_eq!(denied.egress.expect("explicit restriction").tcp_ports, Vec::<u16>::new());
+    let retained = m.update_project(tenant.id, "tcp-project", ProjectPatch {
+        name: Some("Renamed".into()), ..Default::default()
+    }).await.expect("rename");
+    assert!(retained.egress.expect("retained").tcp_ports.is_empty());
+    let inherited = m.update_project(tenant.id, "tcp-project", ProjectPatch {
+        egress: Some(None), ..Default::default()
+    }).await.expect("inherit");
+    assert!(inherited.egress.is_none());
+    assert!(m.update_project(tenant.id, "tcp-project", ProjectPatch {
+        egress: Some(Some(rt_types::project::ProjectEgress { tcp_ports: vec![0] })),
+        ..Default::default()
+    }).await.is_err());
 }
 
 // ---- migration ---------------------------------------------------------------------------------
@@ -157,6 +189,7 @@ async fn invalid_projects_are_rejected() {
                     slug: "ok".into(),
                     name: None,
                     environments: bad.clone(),
+                    egress: None,
                 },
             )
             .await;
@@ -166,6 +199,7 @@ async fn invalid_projects_are_rejected() {
         slug: "ok".into(),
         name: Some("n".repeat(101)),
         environments: envs(&["production"]),
+        egress: None,
     };
     assert!(
         matches!(m.create_project(t.id, long).await, Err(StoreError::Invalid(_))),
@@ -175,6 +209,7 @@ async fn invalid_projects_are_rejected() {
         slug: "ok".into(),
         name: Some("  ".into()),
         environments: envs(&["production"]),
+        egress: None,
     };
     assert!(
         matches!(m.create_project(t.id, blank).await, Err(StoreError::Invalid(_))),
@@ -218,6 +253,7 @@ async fn update_replaces_the_name_and_the_environment_list() {
             ProjectPatch {
                 name: Some("Web".into()),
                 environments: None,
+                egress: None,
             },
         )
         .await
@@ -235,6 +271,7 @@ async fn update_replaces_the_name_and_the_environment_list() {
             ProjectPatch {
                 name: None,
                 environments: Some(envs(&["production", "staging", "dev"])),
+                egress: None,
             },
         )
         .await
@@ -262,6 +299,7 @@ async fn update_replaces_the_name_and_the_environment_list() {
                 ProjectPatch {
                     name: None,
                     environments: Some(bad.clone()),
+                    egress: None,
                 },
             )
             .await;
@@ -296,6 +334,7 @@ async fn an_environment_a_service_is_in_cannot_be_removed() {
             ProjectPatch {
                 name: None,
                 environments: Some(envs(&["production", "dev"])),
+                egress: None,
             },
         )
         .await;
@@ -314,6 +353,7 @@ async fn an_environment_a_service_is_in_cannot_be_removed() {
             ProjectPatch {
                 name: None,
                 environments: Some(envs(&["staging", "production"])),
+                egress: None,
             },
         )
         .await;
@@ -497,6 +537,7 @@ async fn patching_a_services_environment_checks_its_projects_environments() {
         ProjectPatch {
             name: None,
             environments: Some(envs(&["production", "staging", "dev"])),
+            egress: None,
         },
     )
     .await

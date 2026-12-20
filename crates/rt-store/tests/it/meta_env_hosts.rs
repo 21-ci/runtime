@@ -33,6 +33,7 @@ async fn the_environment_is_stored_patched_validated_and_routed() {
         ProjectPatch {
             name: None,
             environments: Some(envs),
+            egress: None,
         },
     )
     .await

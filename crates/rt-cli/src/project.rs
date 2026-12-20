@@ -235,8 +235,17 @@ pub fn find(explicit: Option<&Path>, start: &Path) -> Result<PathBuf> {
     let mut dir = Some(start);
     while let Some(d) = dir {
         let candidate = d.join(FILE_NAME);
+        let json = d.join("21ci.json");
+        if candidate.is_file() && json.is_file() {
+            return Err(CliError::usage(
+                "21ci.toml and 21ci.json are mutually exclusive in one directory",
+            ));
+        }
         if candidate.is_file() {
             return Ok(candidate);
+        }
+        if json.is_file() {
+            return Ok(json);
         }
         dir = d.parent();
     }
@@ -274,10 +283,41 @@ fn overlay(base: &mut toml::Table, over: &toml::Table) {
     }
 }
 
+/// Retain structural field names only, never offending values or source excerpts.
+pub fn safe_field_diagnostic(message: &str) -> Option<String> {
+    for prefix in ["unknown field `", "missing field `"] {
+        if let Some(rest) = message.split_once(prefix).map(|(_, rest)| rest) {
+            if let Some((key, _)) = rest.split_once('`') {
+                return Some(format!("{prefix}{key}`"));
+            }
+        }
+    }
+    None
+}
+
 /// Parse `text`; with `env`, merge `[env.<env>]` over the top level.
 pub fn parse(text: &str, env: Option<&str>, label: &str) -> Result<Effective> {
-    // strict, line-numbered pass over the file as written
-    let raw: Project = toml::from_str(text).map_err(|er| invalid(label, er.to_string().trim_end()))?;
+    // Convert JSON into the same TOML value model before applying typed validation and overlays.
+    // Parser errors deliberately omit source excerpts: project files may contain secrets.
+    let json_text;
+    let text = if label.ends_with(".json") {
+        let value: serde_json::Value =
+            serde_json::from_str(text).map_err(|_| invalid(label, "invalid JSON project document"))?;
+        let table = <toml::Table as serde::Deserialize>::deserialize(value).map_err(|_| {
+            invalid(
+                label,
+                "JSON project must be an object with TOML-compatible values (no null)",
+            )
+        })?;
+        json_text = toml::to_string(&table).map_err(|_| invalid(label, "cannot normalize JSON project"))?;
+        json_text.as_str()
+    } else {
+        text
+    };
+    let raw: Project = toml::from_str(text).map_err(|error: toml::de::Error| {
+        let detail = safe_field_diagnostic(error.message()).unwrap_or_else(|| "invalid project fields or types".into());
+        invalid(label, detail)
+    })?;
     for (name, table) in &raw.env {
         if !valid_name(name) {
             return Err(invalid(label, format!("[env.{name}]: invalid environment name")));
@@ -742,6 +782,49 @@ pub fn dev_vars(e: &Effective) -> Result<Vec<(String, String)>> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod json_tests {
+    use super::*;
+
+    #[test]
+    fn field_diagnostics_exclude_values_and_source_excerpts() {
+        assert_eq!(
+            safe_field_diagnostic("unknown field `bogus`, expected a field\nsecret = \"do-not-print\""),
+            Some("unknown field `bogus`".into())
+        );
+        assert!(safe_field_diagnostic("invalid value: string \"do-not-print\"").is_none());
+        let error = parse("name = \"a\"\nbogus = \"do-not-print\"\n", None, "f")
+            .unwrap_err()
+            .render_text()
+            .unwrap();
+        assert!(error.contains("bogus"));
+        assert!(!error.contains("do-not-print"));
+    }
+
+    #[test]
+    fn json_and_toml_share_environment_semantics() {
+        let toml = "name = \"hello\"\n[vars]\nA = \"base\"\n[env.staging.vars]\nA = \"override\"\n";
+        let json = r#"{"name":"hello","vars":{"A":"base"},"env":{"staging":{"vars":{"A":"override"}}}}"#;
+        let a = parse(toml, Some("staging"), "21ci.toml").unwrap();
+        let b = parse(json, Some("staging"), "21ci.json").unwrap();
+        assert_eq!(a.apply_manifest(true), b.apply_manifest(true));
+        assert_eq!(a.slug, b.slug);
+        assert!(parse(r#"{"name":"hello","unknown":true}"#, None, "21ci.json").is_err());
+        assert!(parse(r#"{"name":"hello","main":null}"#, None, "21ci.json").is_err());
+    }
+
+    #[test]
+    fn discovery_rejects_ambiguous_project_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let json = dir.path().join("21ci.json");
+        std::fs::write(&json, r#"{"name":"hello"}"#).unwrap();
+        assert_eq!(find(None, dir.path()).unwrap(), json);
+        std::fs::write(dir.path().join(FILE_NAME), "name = \"hello\"").unwrap();
+        assert!(find(None, dir.path()).is_err());
+        assert_eq!(find(Some(Path::new("21ci.json")), dir.path()).unwrap(), json);
+    }
 }
 
 #[cfg(test)]

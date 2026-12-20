@@ -1340,6 +1340,28 @@ pub struct EventsPage {
 
 // ---- projects (D-B3) -------------------------------------------------------------------------
 
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEgressBody {
+    /// Project TCP ceiling; empty denies all TCP. Ports must be 1..=65535.
+    pub tcp_ports: Vec<u16>,
+}
+
+impl From<ProjectEgressBody> for rt_types::project::ProjectEgress {
+    fn from(value: ProjectEgressBody) -> Self {
+        Self { tcp_ports: value.tcp_ports }
+    }
+}
+
+fn project_egress_patch<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<ProjectEgressBody>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<ProjectEgressBody>::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub struct CreateProjectBody {
     /// `^[a-z][a-z0-9-]{1,62}$`; unique per tenant, cannot be changed.
@@ -1349,6 +1371,8 @@ pub struct CreateProjectBody {
     /// Environments services of the project may be in (default `["production"]`): 1 to 20 labels
     /// matching `^[a-z][a-z0-9-]{0,31}$`.
     pub environments: Option<Vec<String>>,
+    /// Null or absent inherits the tenant ceiling.
+    pub egress: Option<ProjectEgressBody>,
 }
 
 /// Each provided field replaces that field.
@@ -1357,6 +1381,10 @@ pub struct PatchProjectBody {
     pub name: Option<String>,
     /// The complete new list. Dropping an environment a service is in is `409 environment_in_use`.
     pub environments: Option<Vec<String>>,
+    /// Absent leaves unchanged; null inherits; an object replaces the project ceiling.
+    #[serde(default, deserialize_with = "project_egress_patch")]
+    #[schema(value_type = Option<ProjectEgressBody>)]
+    pub egress: Option<Option<ProjectEgressBody>>,
 }
 
 #[derive(Debug, Clone, Serialize, ToSchema)]
@@ -1366,6 +1394,9 @@ pub struct ProjectView {
     pub slug: String,
     pub name: String,
     pub environments: Vec<String>,
+    pub egress: Option<ProjectEgressBody>,
+    /// Node ∩ effective tenant plan ∩ project. Services must additionally opt in.
+    pub effective_tcp_ports: Vec<u16>,
     pub created_at: i64,
     pub updated_at: i64,
 }

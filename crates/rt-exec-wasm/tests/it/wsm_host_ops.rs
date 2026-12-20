@@ -39,12 +39,40 @@ async fn live(rig: &Rig, object: Option<&str>, tweak: impl FnOnce(&mut TaskSpec)
         wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
         http_ctx: WasiHttpCtx::new(),
         table: ResourceTable::new(),
+        tcp_used: false,
         limiter: GovernorLimiter::new(reservation, usize::MAX),
         http_hooks: GuardedHttpHooks { host: host.clone() },
         host,
         clock: FrozenClock::new(),
         logs: GuestLogs::new(),
     }
+}
+
+#[tokio::test]
+async fn tcp_fails_closed_without_node_capability_and_rejects_unbounded_io() {
+    use rt_exec_wasm::host_wit::wit::std::host::tcp;
+    use wasmtime::component::Resource;
+
+    let rig = Rig::new();
+    let mut state = live(&rig, None, |_| {}).await;
+    let result = tcp::Host::connect(&mut state, "example.com".into(), 443, tcp::Transport::Tls).await;
+    assert_eq!(result.err().expect("TCP disabled by default").code, "tcp_disabled");
+    assert!(!state.tcp_used);
+
+    for size in [0, 65537, u32::MAX] {
+        let result = tcp::HostConnection::read(&mut state, Resource::new_borrow(u32::MAX), size).await;
+        assert_eq!(result.expect_err("invalid read size").code, "validation_failed");
+    }
+    let result = tcp::HostConnection::write(
+        &mut state,
+        Resource::new_borrow(u32::MAX),
+        vec![0; 65537],
+    ).await;
+    assert_eq!(result.expect_err("oversized write").code, "validation_failed");
+    let result = tcp::HostConnection::read(&mut state, Resource::new_borrow(u32::MAX), 1).await;
+    assert_eq!(result.expect_err("invalid resource").code, "socket_closed");
+    let result = tcp::HostConnection::start_tls(&mut state, Resource::new_borrow(u32::MAX)).await;
+    assert_eq!(result.expect_err("upgrade requires live resource").code, "socket_closed");
 }
 
 fn opts() -> kv::SetOptions {
@@ -316,6 +344,7 @@ fn detached(rig: &Rig) -> WasmState {
         wasi_ctx: wasmtime_wasi::WasiCtxBuilder::new().build(),
         http_ctx: WasiHttpCtx::new(),
         table: ResourceTable::new(),
+        tcp_used: false,
         limiter: GovernorLimiter::new(reservation, usize::MAX),
         http_hooks: GuardedHttpHooks { host: host.clone() },
         host,

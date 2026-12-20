@@ -42,7 +42,11 @@ pub mod wit {
         world: "runtime-host",
         imports: { default: async },
         exports: { default: async },
-        with: { "std:host/lock.lease": super::LockLease, "std:host/ws-client.connection": crate::host_ws::WsConnection },
+        with: {
+            "std:host/lock.lease": super::LockLease,
+            "std:host/ws-client.connection": crate::host_ws::WsConnection,
+            "std:host/tcp.connection": crate::host_tcp::TcpConnection,
+        },
     }); // LCOV_EXCL_LINE: the bindgen! expansion's code is attributed to its closing line
 }
 
@@ -61,6 +65,7 @@ pub fn add_to_linker(linker: &mut Linker<WasmState>) -> wasmtime::Result<()> {
     call::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
     platform::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
     sdk::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
+    wit::std::host::tcp::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
     wit::std::host::sockets::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
     wit::std::host::durable::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;
     wit::std::host::ws_client::add_to_linker::<WasmState, HasSelf<WasmState>>(linker, |s| s)?;

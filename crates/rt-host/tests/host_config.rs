@@ -53,6 +53,8 @@ struct CountingControl {
     service_calls: AtomicU64,
     env_calls: AtomicU64,
     shared: Option<Arc<Zeroizing<EnvBundle>>>,
+    service: Option<Service>,
+    project_ports: Option<Option<Vec<u16>>>,
 }
 
 #[async_trait]
@@ -67,7 +69,15 @@ impl ControlPlane for CountingControl {
 
     async fn service(&self, _id: ServiceId) -> Result<Option<Service>, CpError> {
         self.service_calls.fetch_add(1, Ordering::SeqCst);
-        Ok(None)
+        Ok(self.service.clone())
+    }
+
+    async fn project_tcp_ports(
+        &self,
+        _tenant: TenantId,
+        _project: rt_types::ProjectId,
+    ) -> Result<Option<Vec<u16>>, CpError> {
+        self.project_ports.clone().ok_or(CpError::Unavailable)
     }
 
     async fn env_for(&self, _service: ServiceId, _version: SecretsVersion) -> Result<Zeroizing<EnvBundle>, CpError> {
@@ -118,6 +128,10 @@ impl TenantPolicy for TablePolicy {
 
     fn record_egress(&self, _tenant: TenantId, _service: ServiceId, _bytes: u64) {}
 
+    fn egress_tcp_ports(&self, _tenant: TenantId) -> Vec<u16> {
+        vec![465, 587]
+    }
+
     fn egress_rules(&self, _service: ServiceId) -> Option<EgressRules> {
         Some(self.rules.clone())
     }
@@ -139,6 +153,40 @@ fn host(control: Arc<CountingControl>, policy: Option<Arc<dyn TenantPolicy>>, di
         sockets: Arc::new(rt_host::NoSockets),
         policy,
     })
+}
+
+#[tokio::test]
+async fn tcp_ports_intersect_project_and_tenant_and_fail_closed_when_unavailable() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = SpecBuilder::wasm().finish();
+    let service: Service = serde_json::from_value(serde_json::json!({
+        "id": spec.service.service, "tenant_id": spec.service.tenant, "slug": "tcp-policy",
+        "runtime": "wasm", "project_id": rt_types::ProjectId::new(), "config": {},
+        "name": null, "profile": null, "live_version": null, "etag": 1,
+        "created_at_ms": 0, "updated_at_ms": 0
+    })).expect("service");
+    for (project_ports, expected) in [
+        (Some(Some(vec![587, 2525])), vec![587]),
+        (Some(Some(vec![])), vec![]),
+        (Some(None), vec![465, 587]),
+        (None, vec![]),
+    ] {
+        let control = Arc::new(CountingControl {
+            service: Some(service.clone()), project_ports, ..Default::default()
+        });
+        let rules = EgressRules {
+            tcp_ports: vec![465, 587, 2525], ..Default::default()
+        };
+        let host = host(control, Some(Arc::new(TablePolicy { rules })), &dir);
+        assert_eq!(host.config_for(&spec).await.egress_policy.tcp_ports, expected);
+    }
+    let control = Arc::new(CountingControl {
+        project_ports: Some(None), ..Default::default()
+    });
+    let rules = EgressRules { tcp_ports: vec![465], ..Default::default() };
+    let host = host(control, Some(Arc::new(TablePolicy { rules })), &dir);
+    assert!(host.config_for(&spec).await.egress_policy.tcp_ports.is_empty(),
+        "unknown service cannot inherit a project grant");
 }
 
 #[tokio::test]

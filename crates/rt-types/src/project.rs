@@ -65,6 +65,22 @@ pub fn check_project_environments(envs: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// An optional project ceiling for outbound TCP. Empty ports deny all TCP.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectEgress {
+    pub tcp_ports: Vec<u16>,
+}
+
+impl ProjectEgress {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.tcp_ports.contains(&0) {
+            return Err("egress.tcp_ports must contain ports in 1..=65535".into());
+        }
+        Ok(())
+    }
+}
+
 /// A project of a tenant.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
@@ -75,6 +91,9 @@ pub struct Project {
     pub name: String,
     /// The environments a service of the project may be in; never empty.
     pub environments: Vec<String>,
+    /// None inherits the tenant ceiling; an empty port list denies all TCP.
+    #[serde(default)]
+    pub egress: Option<ProjectEgress>,
     pub created_at_ms: UnixMs,
     pub updated_at_ms: UnixMs,
 }
@@ -89,6 +108,8 @@ pub struct NewProject {
     /// Default: `["production"]`.
     #[serde(default = "default_project_environments")]
     pub environments: Vec<String>,
+    #[serde(default)]
+    pub egress: Option<ProjectEgress>,
 }
 
 impl NewProject {
@@ -97,6 +118,7 @@ impl NewProject {
             slug: slug.into(),
             name: None,
             environments: default_project_environments(),
+            egress: None,
         }
     }
 }
@@ -108,4 +130,6 @@ pub struct ProjectPatch {
     /// The new complete list. Dropping an environment that a service is in is a conflict
     /// (`environment_in_use`).
     pub environments: Option<Vec<String>>,
+    /// Absent leaves unchanged; Some(None) restores inheritance.
+    pub egress: Option<Option<ProjectEgress>>,
 }

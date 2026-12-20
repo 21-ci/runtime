@@ -12,6 +12,27 @@
 // records (SEC-26: never host paths or driver text), with the codes of the Deno SDK.
 package std:host@0.1.0;
 
+// Guarded outbound TCP only. Raw wasi:sockets remains denied.
+interface tcp {
+  record error {
+    code: string,
+    message: string,
+  }
+  enum transport { plain, tls, starttls }
+  resource connection {
+    // 1..65536 bytes; empty means EOF.
+    read: func(max-bytes: u32) -> result<list<u8>, error>;
+    // At most 65536 bytes per call.
+    write: func(data: list<u8>) -> result<_, error>;
+    shutdown-write: func() -> result<_, error>;
+    // Upgrade once; host verifies certificates using the original connect hostname.
+    start-tls: func() -> result<_, error>;
+    // Releases the connection and its socket permit; idempotent.
+    close: func();
+  }
+  connect: func(host: string, port: u16, secure: transport) -> result<connection, error>;
+}
+
 interface log {
   enum level { debug, info, warn, error }
 
@@ -607,6 +628,7 @@ world guest {
   import sockets;
   import durable;
   import ws-client;
+  import tcp;
   import pubsub;
   import streams;
 }

@@ -225,7 +225,15 @@ Hosted DNS zones of the node. `zone add` prints the nameservers to delegate the 
 21ci config check [-f FILE] [--env NAME]
 ```
 
-`schema` prints the schema for editor validation (`#:schema` / taplo). `check` loads and validates the project file offline (unknown keys, bad `[env.*]` overrides, invalid values are rejected with a line number; exit 2) and prints `file: ok (service …, project …, environment …)`; with `--json` also the rendered apply manifest. No node is contacted.
+`schema` prints the schema for editor validation (`#:schema` / taplo). `check` validates the project offline (unknown keys, bad environment overrides and invalid values exit 2). Both `21ci.toml` and `21ci.json` use the same typed fields, validation and environment overlays; JSON must contain an object and cannot contain null. Discovery searches the nearest parent directory for either name; having both in that directory is an error. An explicit `--file` selects one file. No node is contacted. Success retains the file, service, project and environment metadata (also in JSON). To protect secrets, check never prints a rendered manifest and suppresses invalid-input details.
+
+### tui
+
+`21ci tui` opens a keyboard-first, line-oriented runtime profile manager in an interactive terminal. Use `j`/`k` then Enter to select, Enter to verify and activate, `v` to verify, `a` to add or replace a named profile, `d` to remove locally with confirmation, and `q` to quit. It reuses the existing named contexts, supports separate credentials and tenant selections for multiple servers, and ignores environment overrides during profile verification. Ordinary commands retain their documented environment precedence.
+
+Credentials are entered with terminal echo disabled, never as a TUI command argument. Enrollment and activation call exactly `GET /v1/me`; activation fails without a credential, on a failed request, an unexpected principal, or a selected tenant mismatch. Enrollment requires HTTPS except on loopback, and rejects URL userinfo, queries and fragments. Named profiles are persisted as plaintext credentials in an atomic mode-0600 file on Unix; this is not an OS keychain. Non-Unix TUI hidden entry is unsupported; existing normal context saves retain platform filesystem permissions. Removing a profile does not revoke the server key. Verification is live, not a stored authorization badge.
+
+Console email/password accounts are **not** runtime credentials. No authorized console-to-runtime credential exchange is available in this CLI; console login/MFA is therefore not offered. Obtain a runtime bearer credential from your administrator instead.
 
 ### init
 

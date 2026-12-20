@@ -413,6 +413,19 @@ impl ControlPlane for InProcControlPlane {
             .map_err(|e| CpError::Internal(e.code().to_string()))
     }
 
+    async fn project_tcp_ports(
+        &self,
+        tenant: rt_types::TenantId,
+        project: rt_types::ProjectId,
+    ) -> Result<Option<Vec<u16>>, CpError> {
+        self.meta
+            .get_project_by_id(tenant, project)
+            .await
+            .map_err(|e| CpError::Internal(e.code().to_string()))?
+            .ok_or(CpError::NotFound)
+            .map(|p| p.egress.map(|e| e.tcp_ports))
+    }
+
     async fn env_for(&self, service: ServiceId, _version: SecretsVersion) -> Result<Zeroizing<EnvBundle>, CpError> {
         let svc = self
             .meta

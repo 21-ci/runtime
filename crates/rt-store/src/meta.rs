@@ -43,6 +43,7 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
     (9, include_str!("../migrations/meta_0009_project_config.sql")),
     (10, include_str!("../migrations/meta_0010_public_block.sql")),
     (11, include_str!("../migrations/meta_0011_tls_custom.sql")),
+    (12, include_str!("../migrations/meta_0012_project_egress.sql")),
 ];
 
 /// The persisted part of the anonymous daily report.
@@ -978,7 +979,7 @@ fn service_row(r: &Row<'_>) -> rusqlite::Result<Service> {
 /// `environments` is the project's list in position order, as a JSON array.
 const PROJECT_COLS: &str = "id, tenant_id, slug, name, \
      (SELECT json_group_array(name) FROM (SELECT name FROM project_environments WHERE project_id = projects.id ORDER BY position)), \
-     created_at, updated_at";
+     created_at, updated_at, egress";
 
 fn project_row(r: &Row<'_>) -> rusqlite::Result<Project> {
     Ok(Project {
@@ -989,6 +990,7 @@ fn project_row(r: &Row<'_>) -> rusqlite::Result<Project> {
         environments: json_col(&r.get::<_, String>(4)?, 4)?,
         created_at_ms: r.get(5)?,
         updated_at_ms: r.get(6)?,
+        egress: r.get::<_, Option<String>>(7)?.map(|j| json_col(&j, 7)).transpose()?,
     })
 }
 
@@ -1501,14 +1503,15 @@ fn project_by_slug(c: &Connection, tenant: TenantId, slug: &str) -> Result<Optio
 
 fn insert_project(c: &Connection, p: &Project) -> Result<()> {
     c.execute(
-        "INSERT INTO projects (id, tenant_id, slug, name, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        "INSERT INTO projects (id, tenant_id, slug, name, created_at, updated_at, egress) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
             p.id.to_string(),
             p.tenant_id.to_string(),
             p.slug,
             p.name,
             p.created_at_ms,
-            p.updated_at_ms
+            p.updated_at_ms,
+            p.egress.as_ref().map(to_json).transpose()?
         ],
     )
     .map_err(|e| {
@@ -1549,6 +1552,7 @@ fn default_project_row(tenant: TenantId, now: UnixMs) -> Project {
         slug: rt_types::DEFAULT_PROJECT.to_string(),
         name: "Default".to_string(),
         environments: rt_types::default_project_environments(),
+        egress: None,
         created_at_ms: now,
         updated_at_ms: now,
     }
@@ -1903,6 +1907,9 @@ impl MetaStore for SqliteMetaStore {
             None => p.slug.clone(),
         };
         rt_types::check_project_environments(&p.environments).map_err(StoreError::Invalid)?;
+        if let Some(egress) = &p.egress {
+            egress.validate().map_err(StoreError::Invalid)?;
+        }
         self.write(move |c| {
             require_tenant(c, tenant)?;
             let n: i64 = c.query_row(
@@ -1920,6 +1927,7 @@ impl MetaStore for SqliteMetaStore {
                 slug: p.slug,
                 name,
                 environments: p.environments,
+                egress: p.egress,
                 created_at_ms: now,
                 updated_at_ms: now,
             };
@@ -1966,6 +1974,9 @@ impl MetaStore for SqliteMetaStore {
 
     async fn update_project(&self, tenant: TenantId, slug: &str, patch: ProjectPatch) -> Result<Project> {
         let name = patch.name.as_deref().map(check_project_name).transpose()?;
+        if let Some(Some(egress)) = &patch.egress {
+            egress.validate().map_err(StoreError::Invalid)?;
+        }
         if let Some(envs) = &patch.environments {
             rt_types::check_project_environments(envs).map_err(StoreError::Invalid)?;
         }
@@ -1985,12 +1996,18 @@ impl MetaStore for SqliteMetaStore {
             let updated = Project {
                 name: name.unwrap_or(cur.name),
                 environments: patch.environments.unwrap_or(cur.environments),
+                egress: patch.egress.unwrap_or(cur.egress),
                 updated_at_ms: now_ms(),
                 ..cur
             };
             c.execute(
-                "UPDATE projects SET name = ?2, updated_at = ?3 WHERE id = ?1",
-                params![updated.id.to_string(), updated.name, updated.updated_at_ms],
+                "UPDATE projects SET name = ?2, updated_at = ?3, egress = ?4 WHERE id = ?1",
+                params![
+                    updated.id.to_string(),
+                    updated.name,
+                    updated.updated_at_ms,
+                    updated.egress.as_ref().map(to_json).transpose()?
+                ],
             )?;
             Ok(updated)
         })

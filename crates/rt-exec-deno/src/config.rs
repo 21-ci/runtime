@@ -178,7 +178,11 @@ mod tests {
             (2, 5, Duration::from_secs(9))
         );
         assert_eq!(d.reuse_max_uses, 1, "at least the task that evaluated the module");
-        assert_eq!(d.with_budget(1 << 40, 1).reuse_max_idle_total, 5, "an explicit cap stays");
+        assert_eq!(
+            d.with_budget(1 << 40, 1).reuse_max_idle_total,
+            5,
+            "an explicit cap stays"
+        );
     }
 
     #[test]

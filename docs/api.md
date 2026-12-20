@@ -101,6 +101,11 @@ Status = success code. `Op` = operator token only.
 | GET | `/v1/tenants/{t}/keys` | | array of keys without `secret` |
 | DELETE | `/v1/tenants/{t}/keys/{key}` | | `204`; already revoked → `404` |
 
+Tenant `overrides` is operator-only and replaces the whole overrides object; preserve unrelated keys when changing it.
+`overrides.egress_tcp_ports` is an array of ports in `1..=65535`: `[]` denies all outbound TCP.
+Remove the key to inherit the configured plan; `null`, zero and out-of-range ports are rejected with `422 validation_failed`.
+There is no tenant `If-Match` precondition. The node's TCP switch and port ceiling still apply.
+
 ### Tokens: your own keys (`keys:write`)
 
 A tenant key with `keys:write` (or the operator with `x-rt-tenant`) manages the keys of its own tenant. A new key never holds more than its creator: a subset of its scopes, of its `project_ids` and of its `environments` (asking for `null` gives the creator's own list, so a restricted creator never mints an unrestricted key) and not past its `expires_at` (asking for none gives the creator's own); anything more is `403 insufficient_scope` with `details.reason: "escalation"`. A key lists and revokes only keys whose project and environment lists are within its own.
@@ -117,11 +122,21 @@ A project groups a tenant's services and lists their environments. Every tenant 
 
 | Method | Path | Body / query | Status, response |
 |---|---|---|---|
-| POST | `/v1/projects` | `{slug (^[a-z][a-z0-9-]{1,62}$), name?, environments? (1 to 20 labels, default ["production"])}`; `Idempotency-Key` | `201 {id, tenant_id, slug, name, environments, created_at, updated_at}`; `409 project_slug_taken`; `403 quota_exceeded` at 100 projects; `422` |
+| POST | `/v1/projects` | `{slug (^[a-z][a-z0-9-]{1,62}$), name?, environments? (1 to 20 labels, default ["production"]), egress?: {tcp_ports: [1..65535]} \| null}`; `Idempotency-Key` | `201 {id, tenant_id, slug, name, environments, egress, effective_tcp_ports, created_at, updated_at}`; `409 project_slug_taken`; `403 quota_exceeded` at 100 projects; `422` |
 | GET | `/v1/projects` | `limit, cursor` | `{items, next_cursor}` ordered by slug |
-| GET / PATCH | `/v1/projects/{p}` | PATCH `{name?, environments?}` (the complete new list) | project; `409 environment_in_use` when the new list drops an environment a service is in |
+| GET / PATCH | `/v1/projects/{p}` | PATCH `{name?, environments?, egress?: {tcp_ports: [1..65535]} \| null}` (provided lists replace the whole list) | project; `409 environment_in_use` when the new list drops an environment a service is in |
 | DELETE | `/v1/projects/{p}` | | `204`; `409 project_not_empty` while a service is in it |
 | GET | `/v1/projects/{p}/environments` | | `{project, environments}` |
+
+Project `egress` is `null` by default (inherit the tenant TCP ceiling). On PATCH, omitting `egress` leaves it unchanged,
+`null` restores inheritance, and `{"tcp_ports":[]}` denies all TCP. Objects contain only the required `tcp_ports` list.
+Project views, including list items, return `effective_tcp_ports`: the sorted intersection of node ports, the tenant's
+effective plan ports, and the project restriction when set; it is empty while node TCP is disabled. A service must
+also opt in with `egress.tcp_ports`, and host allow/deny rules and the SSRF guard still apply. A project cannot grant
+ports outside its parents. Unknown project policy or a control-plane lookup failure denies TCP.
+
+Project changes apply to tasks admitted after the change, including warm instances; they do not revoke already-open
+sockets. Those remain bounded by the original task deadline and socket limits. Projects have no `If-Match` precondition.
 
 ### Services
 
