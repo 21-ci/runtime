@@ -28,6 +28,9 @@ pub(crate) enum Begun {
 /// `Runnable → Running`: the picker owns the task from here. Fails for tasks that were shed or
 /// aborted while they sat in a queue (lazy deletion).
 fn claim(t: &Arc<Task>) -> bool {
+    // Picked, shed or aborted: either way it no longer waits on this P's queue.
+    t.charge.release();
+    t.predicted_cpu_ns.store(0, Ordering::Relaxed);
     t.shared.state.transition(TaskState::Runnable, TaskState::Running)
 }
 
@@ -43,7 +46,17 @@ impl SchedInner {
 
     fn pop_bound_ready(&self, m: &Machine) -> Option<Arc<Task>> {
         loop {
-            let t = m.bound_ready.lock().pop_front()?;
+            let t = {
+                let mut ready = m.bound_ready.lock();
+                let front = ready.front()?;
+                if self
+                    .gate(front.shared.kind)
+                    .is_some_and(|g| g.throttled(self.rel_ns(self.now())))
+                {
+                    return None;
+                }
+                ready.pop_front().expect("front exists")
+            };
             if claim(&t) {
                 return Some(t);
             }
@@ -97,6 +110,10 @@ impl SchedInner {
             if claim(&t) {
                 return Some((t, PickSource::Lrq));
             }
+        }
+        // Nothing queued here: forget workload drift from tasks that were stolen or moved away.
+        if p.lrq.is_empty() {
+            p.workload.reset();
         }
         // 5. a batch from the global queue: run one, queue the rest locally.
         let glen = self.grq[k].len();
@@ -214,6 +231,16 @@ impl SchedInner {
     ) -> Begun {
         let kind = task.shared.kind;
         let id = task.id();
+        if self.gate(kind).is_some_and(|g| g.is_disabled()) {
+            // Picked just as the operator disabled the engine: it never started.
+            self.finish(
+                task,
+                Outcome::Rejected(rt_types::RejectReason::EngineDisabled),
+                None,
+                false,
+            );
+            return Begun::NotStarted;
+        }
         let aborted = *task.shared.abort.lock();
         if let Some(reason) = aborted {
             self.finish(task, Outcome::Killed(reason), None, false);
@@ -306,13 +333,16 @@ impl SchedInner {
             time_slice: live_cfg.time_slice,
             cpu_budget: info.cpu_limit,
         };
+        let switched = m.last_runtime.swap(kind.idx() as u8, Ordering::AcqRel) != kind.idx() as u8;
         let exec = mrt.executor(self, kind);
         let started = catch_unwind(AssertUnwindSafe(|| {
             let fut = exec.start(spec, prepared, cx);
             (fut, exec.interrupter())
         }));
         // `TaskTimings.init`: the synchronous part of starting (instance / isolate setup).
-        task.shared.timings.lock().init = self.now().saturating_duration_since(now);
+        let init = self.now().saturating_duration_since(now);
+        task.shared.timings.lock().init = init;
+        self.switch_costs.observe(kind.idx(), switched, init);
         let (fut, interrupter) = match started {
             Ok(x) => x,
             Err(_) => {
@@ -332,6 +362,8 @@ impl SchedInner {
             deadline,
             cpu_limit: info.cpu_limit,
             cpu_ns: std::sync::atomic::AtomicU64::new(0),
+            host: rt_obs::attribution::HostAccount::new(),
+            host_cpu_seen: std::sync::atomic::AtomicU64::new(0),
             bound,
             interrupted: std::sync::atomic::AtomicBool::new(false),
             cancelled: std::sync::atomic::AtomicBool::new(false),
@@ -339,6 +371,9 @@ impl SchedInner {
             cancel: tokio::sync::Notify::new(),
         });
         m.live.lock().insert(id, live.clone());
+        if let Some(g) = self.gate(kind) {
+            g.started();
+        }
         Begun::Started(fut, live)
     }
 }

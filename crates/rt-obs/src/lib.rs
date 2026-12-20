@@ -1,6 +1,7 @@
 //! rt-obs (L1): guest/system logs, Prometheus metrics, per-service HDR stats, scheduler
 //! trace formatting, tracing setup.
 
+pub mod attribution;
 pub mod hostinfo;
 pub mod log;
 pub mod metrics;

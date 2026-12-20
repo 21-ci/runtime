@@ -308,6 +308,21 @@ impl Scheduler {
         self.inner.wake_runtime_waiters(key);
     }
 
+    /// Set the operator policy of a guest engine. Idempotent and live; never kills started
+    /// work. A disabled engine (`enabled == false` or `cpu_cores == Some(0.0)`) rejects new
+    /// submissions with `EngineDisabled` and sheds queued tasks that have not started
+    /// (also `EngineDisabled`). A fractional `cpu_cores` limits how fast new tasks start: while
+    /// the engine's CPU bucket (guest thread CPU plus host-job CPU, burst of a tenth of a second) is
+    /// empty no new task of it starts; other engines are not held back.
+    pub fn set_engine_policy(&self, kind: rt_types::RuntimeKind, policy: crate::engine::EnginePolicy) {
+        self.inner.set_engine_policy(kind, policy);
+    }
+
+    /// Tasks of the engine that started and have not finished.
+    pub fn engine_inflight(&self, kind: rt_types::RuntimeKind) -> u32 {
+        self.inner.engines[TaskKind::Exec(kind).idx()].inflight()
+    }
+
     /// Node degradation mode (`normal` | `shed` | `drain`). An explicit mode also ends an
     /// automatic shed (entered at `Pressure::Critical`): sysmon will not undo it.
     pub fn set_mode(&self, mode: DegradationMode) {

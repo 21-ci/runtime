@@ -27,6 +27,7 @@ mod fs_full;
 mod gc_open_switch;
 mod group_commit;
 mod hardening;
+mod kv_batch;
 mod kv_bench;
 mod kv_cas;
 mod kv_edge;

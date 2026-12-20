@@ -369,6 +369,9 @@ section! {
         pub reuse_idle_ttl: Duration,
         /// Tasks one kept isolate serves before it is replaced.
         pub reuse_max_uses: u32,
+        /// Concurrent same-service HTTP requests one kept isolate multiplexes (`1` = one request per
+        /// isolate at a time). Needs `reuse_isolates`; services using `std:sqlite` always run serially.
+        pub multiplex_max: u32,
     }
 }
 impl Default for DenoConfig {
@@ -385,6 +388,7 @@ impl Default for DenoConfig {
             reuse_max_idle_total: 0,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
+            multiplex_max: 1,
         }
     }
 }
@@ -589,6 +593,18 @@ section! {
         pub blob_cache_mb: u64,
         /// SQLite progress-handler budget per statement (`sql_timeout`), in ms.
         pub sql_budget_ms: u64,
+        /// Commit durability of service databases: `normal` (WAL, `synchronous=NORMAL`: a power
+        /// loss may drop the last commits, never corrupts) or `full` (`synchronous=FULL`: a
+        /// committed write is synced to disk first).
+        pub durability: StorageDurability,
+        /// Prepared statements each service-database connection keeps.
+        pub sql_stmt_cache: u32,
+        /// Ceiling of writes one group commit takes; the size adapts up to it under load.
+        pub sql_group_max_jobs: u32,
+        /// Ceiling, in microseconds, of the adaptive wait of a group leader for more writes to
+        /// queue (0 = never wait). A lone write is never delayed: the wait opens only while
+        /// groups keep holding several writes.
+        pub sql_group_window_us: u32,
     }
 }
 impl Default for StorageConfig {
@@ -600,8 +616,20 @@ impl Default for StorageConfig {
             sql_cache_mb: 512,
             blob_cache_mb: 512,
             sql_budget_ms: 1000,
+            durability: StorageDurability::Normal,
+            sql_stmt_cache: 64,
+            sql_group_max_jobs: 256,
+            sql_group_window_us: 1000,
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StorageDurability {
+    #[default]
+    Normal,
+    Full,
 }
 
 section! {

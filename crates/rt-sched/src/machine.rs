@@ -47,6 +47,8 @@ pub struct Machine {
     /// Task being polled (`TaskId.0`, 0 = none) and its kind index.
     pub(crate) cur_task: AtomicU64,
     pub(crate) cur_kind: AtomicU8,
+    /// Kind (`TaskKind::idx`) of the last task started here; [`NOT_SPINNING`] (`u8::MAX`) before any.
+    pub(crate) last_runtime: AtomicU8,
     /// sysmon already handled the hog of the poll in progress.
     pub(crate) hog_handled: AtomicBool,
     /// Last `Interrupt::Yield` sent for the poll in progress (ns since start).
@@ -70,6 +72,7 @@ impl Machine {
             cpu_clock: OnceLock::new(),
             cur_task: AtomicU64::new(0),
             cur_kind: AtomicU8::new(0),
+            last_runtime: AtomicU8::new(u8::MAX),
             hog_handled: AtomicBool::new(false),
             last_yield_ns: AtomicU64::new(0),
             live: Mutex::new(BTreeMap::new()),

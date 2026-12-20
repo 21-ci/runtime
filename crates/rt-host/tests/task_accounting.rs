@@ -154,6 +154,49 @@ async fn the_storage_quota_left_shrinks_with_every_write_of_the_task() {
     assert_eq!(err.code, "storage_quota");
 }
 
+#[tokio::test]
+async fn a_kv_batch_is_charged_whole_and_refunded_when_it_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let host = host(Arc::new(Policy::default()), &dir);
+    let spec = SpecBuilder::wasm().finish();
+    let cfg = host.config_for(&spec).await;
+    let handle = host.handle_for(&spec, TaskId(1), Instant::now() + Duration::from_secs(5), cfg);
+    let kv = handle.kv();
+    let e = |k: &'static str, n| (Bytes::from_static(k.as_bytes()), bytes(n));
+
+    // 100 bytes left: the second entry does not fit, so the first is not kept charged either.
+    let err = kv
+        .set_many(vec![e("a", 30), e("b", 80)], None)
+        .await
+        .expect_err("over the quota");
+    assert_eq!(err.code, "storage_quota");
+    assert_eq!(kv.get(b"a").await.expect("get"), None, "nothing was written");
+    kv.set_many(vec![e("c", 40), e("d", 40)], None)
+        .await
+        .expect("refund left room");
+    assert_eq!(kv.get(b"d").await.expect("get"), Some(bytes(40)));
+    let err = kv.set_many(vec![e("x", 40)], None).await.expect_err("18 left");
+    assert_eq!(err.code, "storage_quota");
+
+    let too_many: Vec<_> = (0..129).map(|i| (Bytes::from(format!("k{i}")), bytes(0))).collect();
+    assert_eq!(
+        kv.set_many(too_many, None).await.expect_err("cap").code,
+        "validation_failed"
+    );
+    let long = (Bytes::from(vec![b'k'; 4096]), bytes(1));
+    assert_eq!(
+        kv.set_many(vec![long], None).await.expect_err("key").code,
+        "kv_key_too_large"
+    );
+
+    assert_eq!(
+        kv.delete_many(vec![Bytes::from_static(b"c"), Bytes::from_static(b"nope")])
+            .await
+            .expect("delete_many"),
+        vec![true, false]
+    );
+}
+
 /// HOST-003: a task's storage quota is charged for growth, not per write: overwriting one key
 /// again and again (a counter, a session) is charged once for its largest value, so it never runs
 /// into a false `storage_quota` while the stored bytes stay the same.

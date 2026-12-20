@@ -16,7 +16,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,10 @@ pub const MAX_KV_KEY_BYTES: usize = 2 * 1024;
 pub const MAX_KV_VALUE_BYTES: usize = 1024 * 1024;
 pub const MAX_BLOB_KEY_BYTES: usize = 1024;
 pub const MAX_KV_LIST_LIMIT: usize = 1000;
+/// Most entries one `set_many` / `delete_many` call takes.
+pub const MAX_KV_BATCH_ENTRIES: usize = 128;
+/// Most bytes (keys plus values) one `set_many` call takes.
+pub const MAX_KV_BATCH_BYTES: usize = 8 * 1024 * 1024;
 /// Default result caps of guest SQL (B3.4): rows per statement, value bytes per call.
 pub const MAX_RESULT_ROWS: usize = 10_000;
 pub const MAX_RESULT_BYTES: usize = 10 * 1024 * 1024;
@@ -94,6 +98,14 @@ pub trait KvBackend: Send + Sync {
     async fn get_many(&self, keys: &[Bytes]) -> Result<Vec<Option<KvValue>>>;
     async fn set(&self, key: &[u8], value: KvValue, opts: KvSetOptions) -> Result<()>;
     async fn delete(&self, key: &[u8]) -> Result<bool>;
+    /// Write up to [`MAX_KV_BATCH_ENTRIES`] entries (at most [`MAX_KV_BATCH_BYTES`] of keys and
+    /// values together) in one atomic step with `opts.ttl`: all of them or, when any fails, none.
+    /// Entries apply in order, so a later duplicate key wins. Every entry is validated before
+    /// anything is written ([`StoreError::Invalid`]).
+    async fn set_many(&self, entries: Vec<(Bytes, KvValue)>, opts: KvSetOptions) -> Result<()>;
+    /// Delete up to [`MAX_KV_BATCH_ENTRIES`] keys atomically; answers, in order, whether each key
+    /// existed when its turn came (a repeated key exists only the first time).
+    async fn delete_many(&self, keys: Vec<Bytes>) -> Result<Vec<bool>>;
     async fn list(&self, opts: KvListOptions) -> Result<KvPage>;
     /// Atomically add `delta` to the integer counter at `key` and return the new value. A missing
     /// (or expired) key starts at 0 and gets `opts.ttl`; an existing counter keeps its expiry. The
@@ -306,6 +318,26 @@ pub trait ServiceDataStore: Send + Sync {
     // LCOV_EXCL_STOP
 }
 
+/// How hard a commit pushes data to disk (`PRAGMA synchronous` of the WAL databases).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Durability {
+    /// `NORMAL`: the WAL is synced at checkpoints; a power loss may drop the newest commits but
+    /// never corrupts the database. A process crash loses nothing.
+    #[default]
+    Normal,
+    /// `FULL`: the WAL is synced at every commit; no acknowledged commit is lost.
+    Full,
+}
+
+impl Durability {
+    fn pragma(self) -> &'static str {
+        match self {
+            Durability::Normal => "NORMAL",
+            Durability::Full => "FULL",
+        }
+    }
+}
+
 /// Settings of [`LocalServiceData`].
 #[derive(Clone)]
 pub struct DataConfig {
@@ -336,6 +368,18 @@ pub struct DataConfig {
     pub sql_sync_busy: Duration,
     /// Prepared statements one Machine-local connection keeps. Default 64.
     pub sql_sync_stmt_cache: usize,
+    /// Prepared statements each writer and reader connection keeps. Default 64.
+    pub sql_stmt_cache: usize,
+    /// Commit durability of every writer ([`Durability`]). Default `Normal`.
+    pub durability: Durability,
+    /// Most queued writes one group commit takes. The group size adapts between a small start and
+    /// this ceiling to the queue depth and the commit time. Default 256.
+    pub group_max_jobs: usize,
+    /// Longest time a group leader waits for more writes to queue before it commits (the adaptive
+    /// coalescing window). A database starts with no wait, so a lone write still commits at once;
+    /// the window grows only while groups keep filling and drops back when writes arrive alone.
+    /// `ZERO` turns it off. Default 1 ms.
+    pub group_window_max: Duration,
     /// Node-wide `PRAGMA max_page_count` ceiling of every database in bytes (0 = none); the
     /// tenant-wide quota comes from [`ServiceDirectory::db_growth_bytes`] on top.
     pub max_db_bytes: u64,
@@ -383,6 +427,10 @@ impl DataConfig {
             sql_sync_budget: Duration::from_millis(100),
             sql_sync_busy: Duration::from_millis(20),
             sql_sync_stmt_cache: 64,
+            sql_stmt_cache: 64,
+            durability: Durability::Normal,
+            group_max_jobs: 256,
+            group_window_max: Duration::from_millis(1),
             max_db_bytes: 0,
             mmap_bytes: 64 * 1024 * 1024,
             runner: Arc::new(TokioBlocking),
@@ -408,6 +456,10 @@ impl std::fmt::Debug for DataConfig {
             .field("sql_sync_budget", &self.sql_sync_budget)
             .field("sql_sync_busy", &self.sql_sync_busy)
             .field("sql_sync_stmt_cache", &self.sql_sync_stmt_cache)
+            .field("sql_stmt_cache", &self.sql_stmt_cache)
+            .field("durability", &self.durability)
+            .field("group_max_jobs", &self.group_max_jobs)
+            .field("group_window_max", &self.group_window_max)
             .field("max_db_bytes", &self.max_db_bytes)
             .field("mmap_bytes", &self.mmap_bytes)
             .finish_non_exhaustive()
@@ -989,6 +1041,10 @@ pub(crate) struct OpenOpts {
     pub(crate) sync_budget: Duration,
     sync_busy: Duration,
     sync_stmt_cache: usize,
+    stmt_cache: usize,
+    durability: Durability,
+    group_max: usize,
+    group_window_max: Duration,
     pub(crate) max_db_bytes: u64,
     mmap_bytes: u64,
     /// `PRAGMA cache_size` of each connection, in KiB (0 = SQLite's default).
@@ -1080,7 +1136,7 @@ fn tune(c: &Connection, o: &OpenOpts) -> Result<()> {
         c.pragma_update(None, "cache_size", -o.cache_kib)?;
     }
     c.pragma_update(None, "temp_store", "FILE")?;
-    c.set_prepared_statement_cache_capacity(32);
+    c.set_prepared_statement_cache_capacity(o.stmt_cache);
     set_guest_limits(c)
 }
 
@@ -1133,7 +1189,7 @@ pub(crate) fn open_rw(o: &OpenOpts, s: ServiceId, limit: DbLimit, role: ConnRole
         c.busy_timeout(LOCAL_OPEN_BUSY)?;
     }
     c.query_row("PRAGMA journal_mode=WAL", [], |r| r.get::<_, String>(0))?;
-    c.pragma_update(None, "synchronous", "NORMAL")?;
+    c.pragma_update(None, "synchronous", o.durability.pragma())?;
     c.query_row(
         &format!("PRAGMA wal_autocheckpoint={WAL_AUTOCHECKPOINT_PAGES}"),
         [],
@@ -1225,6 +1281,10 @@ pub(crate) struct ServiceConn {
     pub(crate) tick: AtomicU64,
     /// Coalescable writes waiting for the writer (group commit).
     queue: Mutex<VecDeque<Queued>>,
+    /// Jobs the next group commit takes at most (adapts, see [`next_group_cap`]); 0 = not set yet.
+    group_cap: AtomicUsize,
+    /// Microseconds the next group leader waits for company (adapts, see [`next_window_us`]).
+    group_window_us: AtomicU64,
     /// Machine-local connections (`std:sqlite`) registered with the pool.
     pub(crate) locals: Mutex<Vec<Arc<LocalSlot>>>,
 }
@@ -1456,6 +1516,8 @@ impl Shared {
                     epoch: AtomicU64::new(0),
                     tick: AtomicU64::new(0),
                     queue: Mutex::new(VecDeque::new()),
+                    group_cap: AtomicUsize::new(0),
+                    group_window_us: AtomicU64::new(0),
                     locals: Mutex::new(Vec::new()),
                 })
             })
@@ -1827,9 +1889,14 @@ impl Shared {
                 }
                 gate = entry.gate.clone().lock_owned() => {
                     let lease = self.claim_writer(s, entry.clone(), gate).await?;
+                    let cap = group_cap(&entry, self.opts.group_max);
+                    let window = entry.group_window_us.load(Ordering::Relaxed);
+                    if window > 0 && entry.queue.lock().len() < cap {
+                        tokio::time::sleep(Duration::from_micros(window)).await;
+                    }
                     let jobs: Vec<Queued> = {
                         let mut q = entry.queue.lock();
-                        let n = q.len().min(MAX_GROUP);
+                        let n = q.len().min(cap);
                         q.drain(..n).collect()
                     };
                     if jobs.is_empty() {
@@ -1838,13 +1905,17 @@ impl Shared {
                     // The lease travels with the group: if this leader is cancelled, nothing else
                     // (a guest's `begin` in particular) gets the writer before the group ran.
                     let (opts, limit, commits) = (self.opts.clone(), self.db_limit(s), self.commits.clone());
+                    let (taken, group_max) = (jobs.len(), opts.group_max);
                     run_job(&self.cfg.runner, self.tenant_of(s), move || {
                         let e = lease.entry.clone();
                         let mut g = e.conn.lock();
                         match writer_conn(&mut g, &e, &opts, s, limit) {
                             Ok(conn) => {
                                 reset_open_tx(&conn.c, "writer");
+                                let started = Instant::now();
                                 run_group(conn, jobs, &commits);
+                                adapt_group_cap(&e, taken, started.elapsed(), group_max);
+                                adapt_group_window(&e, taken, opts.group_window_max);
                             }
                             Err(err) => fail_all(jobs, &err),
                         }
@@ -1874,14 +1945,80 @@ impl Shared {
 /// The smallest `max_open_dbs` that keeps one slot for the snapshot thread.
 const SNAPSHOT_SLOT_RESERVED_FROM: usize = 4;
 
-/// Most jobs one group commit takes (B3.2).
+/// Ceiling the unit tests give the group size (B3.2).
+#[cfg(test)]
 const MAX_GROUP: usize = 64;
+/// The group size a database starts with.
+const GROUP_START: usize = 16;
+/// The group size never shrinks below this.
+const GROUP_MIN: usize = 4;
+/// A group that commits slower than this makes the next one smaller (it holds the writer, and with
+/// it every other writer of the service, for that long).
+const GROUP_SLOW: Duration = Duration::from_millis(20);
+
+fn group_cap(e: &ServiceConn, group_max: usize) -> usize {
+    match e.group_cap.load(Ordering::Relaxed) {
+        0 => GROUP_START.min(group_max),
+        n => n.min(group_max),
+    }
+}
+
+/// The size of the next group after one that took `taken` jobs of the `cap` allowed in `took`:
+/// doubled (up to `max`) when it was full and fast, halved (down to [`GROUP_MIN`]) when it was
+/// slow. A group the queue did not fill says nothing about the right size.
+pub(crate) fn next_group_cap(cap: usize, taken: usize, took: Duration, max: usize) -> usize {
+    let max = max.max(1);
+    let floor = GROUP_MIN.min(max);
+    if took > GROUP_SLOW {
+        (cap / 2).max(floor)
+    } else if taken >= cap {
+        cap.saturating_mul(2).min(max)
+    } else {
+        cap.clamp(floor, max)
+    }
+}
+
+/// Smallest non-zero coalescing window in microseconds.
+const WINDOW_MIN_US: u64 = 50;
+
+/// The wait of the next group leader after a group of `taken` jobs under window `window_us`:
+/// doubled (from [`WINDOW_MIN_US`], up to `max_us`) when the group held several writes, so waiting
+/// pays; halved (to 0 below the minimum) when the write came alone, so waiting only costs latency.
+pub(crate) fn next_window_us(window_us: u64, taken: usize, max_us: u64) -> u64 {
+    if max_us == 0 {
+        0
+    } else if taken > 1 {
+        window_us.saturating_mul(2).clamp(WINDOW_MIN_US, max_us)
+    } else {
+        let half = window_us / 2;
+        if half < WINDOW_MIN_US {
+            0
+        } else {
+            half
+        }
+    }
+}
+
+fn adapt_group_window(e: &ServiceConn, taken: usize, max: Duration) {
+    let max_us = u64::try_from(max.as_micros()).unwrap_or(u64::MAX);
+    let cur = e.group_window_us.load(Ordering::Relaxed);
+    e.group_window_us
+        .store(next_window_us(cur, taken, max_us), Ordering::Relaxed);
+}
+
+fn adapt_group_cap(e: &ServiceConn, taken: usize, took: Duration, group_max: usize) {
+    let cap = group_cap(e, group_max);
+    e.group_cap
+        .store(next_group_cap(cap, taken, took, group_max), Ordering::Relaxed);
+}
 
 /// What a coalescable write returns.
 pub(crate) enum GroupOut {
     Done,
     /// KV delete: whether the key existed.
     Deleted(bool),
+    /// KV batch delete: whether each key existed.
+    DeletedMany(Vec<bool>),
     /// KV increment: the counter's new value.
     Counter(i64),
     /// KV compare-and-swap or expire: whether it took effect.
@@ -2091,6 +2228,10 @@ impl LocalServiceData {
             sync_budget: cfg.sql_sync_budget.max(Duration::from_millis(1)),
             sync_busy: cfg.sql_sync_busy,
             sync_stmt_cache: cfg.sql_sync_stmt_cache.max(1),
+            stmt_cache: cfg.sql_stmt_cache.max(1),
+            durability: cfg.durability,
+            group_max: cfg.group_max_jobs.max(1),
+            group_window_max: cfg.group_window_max,
             max_db_bytes: cfg.max_db_bytes,
             mmap_bytes: cfg.mmap_bytes,
             cache_kib,
@@ -2367,6 +2508,20 @@ fn tag_of(n: i64) -> ValueTag {
     }
 }
 
+/// Release savepoint `name` (kept when `ok`) or roll back to it and release it.
+fn end_savepoint(c: &Connection, name: &str, ok: bool) -> Result<()> {
+    if !ok && c.is_autocommit() {
+        // SQLite ended the whole transaction with the failure (a full database does): nothing is left to undo.
+        return Ok(());
+    }
+    let sql = if ok {
+        format!("RELEASE {name}")
+    } else {
+        format!("ROLLBACK TO {name}; RELEASE {name}")
+    };
+    c.execute_batch(&sql).map_err(map_internal_err)
+}
+
 /// A KV key a write may use: 1 to [`MAX_KV_KEY_BYTES`] bytes (KV-003: the facade refuses an empty
 /// key too; the store does not rely on it).
 fn check_kv_key(key: &[u8]) -> Result<()> {
@@ -2562,6 +2717,101 @@ impl KvBackend for KvHandle {
         });
         match self.shared.write_queued(self.svc, job).await? {
             GroupOut::Deleted(existed) => Ok(existed),
+            _ => Err(StoreError::Internal("unexpected write result".into())),
+        }
+    }
+
+    async fn set_many(&self, entries: Vec<(Bytes, KvValue)>, opts: KvSetOptions) -> Result<()> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() > MAX_KV_BATCH_ENTRIES {
+            return Err(StoreError::Invalid(format!(
+                "a batch takes at most {MAX_KV_BATCH_ENTRIES} entries"
+            )));
+        }
+        let mut bytes = 0usize;
+        for (k, v) in &entries {
+            check_kv_key(k)?;
+            if v.data.len() > MAX_KV_VALUE_BYTES {
+                return Err(StoreError::Invalid(format!("value exceeds {MAX_KV_VALUE_BYTES} bytes")));
+            }
+            bytes += k.len() + v.data.len();
+        }
+        if bytes > MAX_KV_BATCH_BYTES {
+            return Err(StoreError::Invalid(format!(
+                "a batch takes at most {MAX_KV_BATCH_BYTES} bytes"
+            )));
+        }
+        self.shared.unpurge(self.svc);
+        let job: GroupFn = Box::new(move |c| {
+            // Its own savepoint: alone in autocommit, a failing entry must not leave the earlier ones.
+            c.execute_batch("SAVEPOINT rt_kvb").map_err(map_internal_err)?;
+            let expires = expiry(now_ms(), opts.ttl);
+            let r = (|| {
+                let mut st = c
+                    .prepare_cached(
+                        "INSERT INTO _rt_kv (key, value, tag, expires_at) VALUES (?1, ?2, ?3, ?4) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, tag = excluded.tag, expires_at = excluded.expires_at",
+                    )
+                    .map_err(map_internal_err)?;
+                for (k, v) in &entries {
+                    st.execute(params![
+                        k.as_ref(),
+                        v.data.as_ref(),
+                        i64::from(v.tag == ValueTag::Bytes),
+                        expires
+                    ])
+                    .map_err(map_internal_err)?;
+                }
+                Ok(GroupOut::Done)
+            })();
+            end_savepoint(c, "rt_kvb", r.is_ok())?;
+            r
+        });
+        self.shared.write_queued(self.svc, job).await.map(|_| ())
+    }
+
+    async fn delete_many(&self, keys: Vec<Bytes>) -> Result<Vec<bool>> {
+        if keys.is_empty() {
+            return Ok(Vec::new());
+        }
+        if keys.len() > MAX_KV_BATCH_ENTRIES {
+            return Err(StoreError::Invalid(format!(
+                "a batch takes at most {MAX_KV_BATCH_ENTRIES} entries"
+            )));
+        }
+        for k in &keys {
+            check_kv_key(k)?;
+        }
+        if self.shared.is_purged(self.svc) {
+            return Ok(vec![false; keys.len()]);
+        }
+        let job: GroupFn = Box::new(move |c| {
+            c.execute_batch("SAVEPOINT rt_kvb").map_err(map_internal_err)?;
+            let now = now_ms();
+            let r = (|| {
+                let mut out = Vec::with_capacity(keys.len());
+                for k in &keys {
+                    // An expired-but-unswept row counts as absent.
+                    c.prepare_cached(
+                        "DELETE FROM _rt_kv WHERE key = ?1 AND expires_at IS NOT NULL AND expires_at <= ?2",
+                    )
+                    .and_then(|mut st| st.execute(params![k.as_ref(), now]))
+                    .map_err(map_internal_err)?;
+                    let n = c
+                        .prepare_cached("DELETE FROM _rt_kv WHERE key = ?1")
+                        .and_then(|mut st| st.execute(params![k.as_ref()]))
+                        .map_err(map_internal_err)?;
+                    out.push(n > 0);
+                }
+                Ok(GroupOut::DeletedMany(out))
+            })();
+            end_savepoint(c, "rt_kvb", r.is_ok())?;
+            r
+        });
+        match self.shared.write_queued(self.svc, job).await? {
+            GroupOut::DeletedMany(existed) => Ok(existed),
             _ => Err(StoreError::Internal("unexpected write result".into())),
         }
     }
@@ -3726,6 +3976,10 @@ mod tests {
             sync_budget: Duration::from_millis(100),
             sync_busy: Duration::from_millis(20),
             sync_stmt_cache: 64,
+            stmt_cache: 32,
+            durability: Durability::Normal,
+            group_max: MAX_GROUP,
+            group_window_max: Duration::from_millis(1),
             max_db_bytes: 0,
             mmap_bytes: 0,
             cache_kib: 0,
@@ -3734,6 +3988,34 @@ mod tests {
             max_result_bytes: MAX_RESULT_BYTES,
             replicas: Default::default(),
         }
+    }
+
+    #[test]
+    fn the_coalescing_window_opens_only_for_groups_of_several_and_closes_for_lone_writes() {
+        assert_eq!(next_window_us(0, 1, 1000), 0, "a lone write keeps it closed");
+        assert_eq!(next_window_us(0, 5, 1000), WINDOW_MIN_US, "several writes open it");
+        assert_eq!(next_window_us(400, 5, 1000), 800, "doubles");
+        assert_eq!(next_window_us(800, 5, 1000), 1000, "never above the ceiling");
+        assert_eq!(next_window_us(800, 1, 1000), 400, "a lone write halves it");
+        assert_eq!(next_window_us(60, 1, 1000), 0, "below the minimum it closes");
+        assert_eq!(next_window_us(400, 9, 0), 0, "a zero ceiling disables it");
+    }
+
+    #[test]
+    fn the_group_size_grows_when_full_and_fast_and_shrinks_when_slow_within_its_bounds() {
+        let fast = Duration::from_millis(1);
+        let slow = Duration::from_millis(50);
+        assert_eq!(next_group_cap(16, 16, fast, 256), 32, "full and fast doubles");
+        assert_eq!(next_group_cap(200, 200, fast, 256), 256, "never above the ceiling");
+        assert_eq!(
+            next_group_cap(16, 3, fast, 256),
+            16,
+            "an unfilled group changes nothing"
+        );
+        assert_eq!(next_group_cap(32, 32, slow, 256), 16, "slow halves");
+        assert_eq!(next_group_cap(4, 4, slow, 256), GROUP_MIN, "never below the floor");
+        assert_eq!(next_group_cap(16, 16, fast, 8), 8, "a ceiling below the cap clamps it");
+        assert_eq!(next_group_cap(1, 1, slow, 1), 1, "a ceiling of one stays one");
     }
 
     fn insert(key: &'static str, runs: Arc<AtomicUsize>) -> GroupFn {

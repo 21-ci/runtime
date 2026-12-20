@@ -75,6 +75,9 @@ impl SchedInner {
         if self.shutdown.load(Ordering::Acquire) {
             return Err(self.reject(id, RejectReason::Draining));
         }
+        if self.gate(kind).is_some_and(|g| g.is_disabled()) {
+            return Err(self.reject(id, RejectReason::EngineDisabled));
+        }
         let Some(slot) = self.kind_slot[kind.idx()] else {
             return Err(self.reject(id, RejectReason::Overloaded));
         };
@@ -138,6 +141,8 @@ impl SchedInner {
                 binding: Mutex::new(Binding::Unbound),
                 last_p: Mutex::new(None),
                 done_tx: Mutex::new(Some(tx)),
+                predicted_cpu_ns: std::sync::atomic::AtomicU64::new(0),
+                charge: crate::cpu::Charge::default(),
             });
             self.register_deadline(&task);
             made = Some((task.clone(), rx));
@@ -261,6 +266,8 @@ impl SchedInner {
     /// Put a `Runnable` task where the placement rules say, then `wakep(kind)`.
     pub fn place_new(&self, task: &Arc<Task>, target: Target) {
         let kind = task.shared.kind;
+        task.charge.release();
+        task.predicted_cpu_ns.store(self.queued_cpu_ns(task), Ordering::Relaxed);
         match target {
             Target::Runnext(p) => self.place_runnext(task, p),
             Target::Proc(p) => self.place_on_proc(task, self.proc(p)),
@@ -296,7 +303,13 @@ impl SchedInner {
         });
         let pa = self.proc(candidates[a]);
         let pb = self.proc(candidates[b]);
-        let fallback = if pb.lrq.len() < pa.lrq.len() { pb } else { pa };
+        let (second, basis) = crate::cpu::prefer_second(&self.candidate(pa, kind), &self.candidate(pb, kind));
+        if a != b {
+            if let Some(m) = &self.sched_metrics {
+                m.placement(basis);
+            }
+        }
+        let fallback = if second { pb } else { pa };
         let chosen = self.ready_placement(task, fallback).unwrap_or(fallback);
         if chosen.lrq.len() >= chosen.lrq.capacity() {
             self.place_grq(task);
@@ -337,19 +350,53 @@ impl SchedInner {
                 .saturating_add(usize::from(p.status() == rt_types::ProcStatus::Running))
         };
         let extra = load(p).saturating_sub(load(fallback));
-        if extra == 0 {
+        let kind = task.shared.kind;
+        let (cp, cf) = (self.candidate(p, kind), self.candidate(fallback, kind));
+        let (delay_p, delay_f) = (
+            cp.backlog_ns.saturating_add(cp.switch_ns),
+            cf.backlog_ns.saturating_add(cf.switch_ns),
+        );
+        if extra == 0 && delay_p <= delay_f {
             return Some(p);
         }
-        // Queue length alone cannot distinguish CPU and I/O. Without measured history
-        // never accept additional wait just to chase a hint.
         let setup = self.warm.setup_cost(key)?;
-        let wait_ns = self.p90_wait_ns[task.shared.kind.idx()].load(Ordering::Relaxed);
-        if wait_ns == 0 {
-            return None;
+        // Measured CPU backlog and switch cost say what the hint's processor really adds
+        // (queued I/O-bound tasks add ~nothing). Without them queue length alone cannot
+        // distinguish CPU and I/O: with no measured history never accept additional wait just
+        // to chase a hint.
+        let wait = if delay_p > 0 || delay_f > 0 {
+            Duration::from_nanos(delay_p.saturating_sub(delay_f))
+        } else {
+            let wait_ns = self.p90_wait_ns[kind.idx()].load(Ordering::Relaxed);
+            if wait_ns == 0 {
+                return None;
+            }
+            Duration::from_nanos(wait_ns).saturating_mul(u32::try_from(extra).unwrap_or(u32::MAX))
+        };
+        crate::cpu::warm_hint_pays(wait, setup).then_some(p)
+    }
+
+    /// `p` as a placement candidate for a task of `kind`.
+    fn candidate(&self, p: &Processor, kind: TaskKind) -> crate::cpu::Candidate {
+        let switch_ns = match self.machine_of(p) {
+            Some(m) if usize::from(m.last_runtime.load(Ordering::Acquire)) != kind.idx() => {
+                self.switch_costs.cost_ns(kind.idx())
+            }
+            _ => 0,
+        };
+        crate::cpu::Candidate {
+            backlog_ns: p.workload.queued_ns(),
+            load: p.lrq.len(),
+            switch_ns,
         }
-        let wait = Duration::from_nanos(wait_ns).saturating_mul(u32::try_from(extra).unwrap_or(u32::MAX));
-        // Leave a 1/8 noise margin and use strict comparison at the boundary.
-        (wait.saturating_add(setup / 8) < setup).then_some(p)
+    }
+
+    /// CPU to charge a queued task against its processor (0 when nothing is known).
+    fn queued_cpu_ns(&self, task: &Task) -> u64 {
+        let ext = task.shared.ext.lock();
+        ext.info.as_ref().map_or(0, |i| {
+            self.cpu.queued_cpu_ns(i.service, task.shared.kind.idx(), i.cpu_limit)
+        })
     }
 
     fn place_grq(&self, task: &Arc<Task>) {
@@ -359,11 +406,14 @@ impl SchedInner {
             grq: true,
             runnext: false,
         });
+        task.charge.release();
         self.grq[task.shared.kind.idx()].push_back(task.clone());
     }
 
     /// Push to `p`'s LRQ; on overflow half of the LRQ plus the task move to the GRQ.
     fn place_on_proc(&self, task: &Arc<Task>, p: &Arc<Processor>) {
+        task.charge
+            .apply(&p.workload, task.predicted_cpu_ns.load(Ordering::Relaxed));
         match p.lrq.push_back(task.clone()) {
             Push::Queued => {
                 self.trace(TraceEvent::Place {
@@ -384,6 +434,7 @@ impl SchedInner {
                     grq: true,
                     runnext: false,
                 });
+                batch.iter().for_each(|t| t.charge.release());
                 self.grq[task.shared.kind.idx()].push_batch(batch);
             }
         }
@@ -392,6 +443,8 @@ impl SchedInner {
     /// A child of the task running on `p`: `runnext`; the displaced task goes to the LRQ tail.
     fn place_runnext(&self, task: &Arc<Task>, pid: rt_types::ProcId) {
         let p = self.proc(pid);
+        task.charge
+            .apply(&p.workload, task.predicted_cpu_ns.load(Ordering::Relaxed));
         let displaced = p.runnext.lock().replace(task.clone());
         self.trace(TraceEvent::Place {
             task: task.id(),
@@ -418,6 +471,7 @@ impl SchedInner {
                 proc: p.id,
                 moved: batch.len() as u32,
             });
+            batch.iter().for_each(|t| t.charge.release());
             self.grq[kind_idx].push_batch(batch);
         }
     }

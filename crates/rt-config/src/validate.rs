@@ -172,6 +172,7 @@ pub(crate) fn problems(cfg: &Config) -> Vec<String> {
     );
     at_least(&mut p, "deno.dispose_backlog", u64::from(cfg.deno.dispose_backlog), 1);
     at_least(&mut p, "deno.reuse_max_uses", u64::from(cfg.deno.reuse_max_uses), 1);
+    at_least(&mut p, "deno.multiplex_max", u64::from(cfg.deno.multiplex_max), 1);
     if let Some(v) = cfg.deno.max_bound_per_m {
         at_least(&mut p, "deno.max_bound_per_m", u64::from(v), 1);
     }
@@ -230,6 +231,20 @@ pub(crate) fn problems(cfg: &Config) -> Vec<String> {
         ));
     }
     at_least(&mut p, "storage.sql_budget_ms", cfg.storage.sql_budget_ms, 1);
+    for (name, v, max) in [
+        ("storage.sql_stmt_cache", cfg.storage.sql_stmt_cache, 4096),
+        ("storage.sql_group_max_jobs", cfg.storage.sql_group_max_jobs, 4096),
+    ] {
+        if !(1..=max).contains(&v) {
+            p.push(format!("{name} must be between 1 and {max} (got {v})"));
+        }
+    }
+    if cfg.storage.sql_group_window_us > 10_000 {
+        p.push(format!(
+            "storage.sql_group_window_us must be <= 10000 (got {})",
+            cfg.storage.sql_group_window_us
+        ));
+    }
     at_least(&mut p, "supervisor.reserve_mb", u64::from(cfg.supervisor.reserve_mb), 1);
     at_least(
         &mut p,

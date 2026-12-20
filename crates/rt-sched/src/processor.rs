@@ -35,6 +35,8 @@ pub struct Processor {
     pub schedtick: AtomicU64,
     machine: AtomicI64,
     pub stats: ProcStats,
+    /// Predicted CPU of the tasks queued here (placement input; see `cpu.rs`).
+    pub(crate) workload: crate::cpu::Workload,
     /// When this P last changed kind (re-kinding cooldown).
     pub(crate) last_rekind: Mutex<Option<Instant>>,
 }
@@ -50,6 +52,7 @@ impl Processor {
             schedtick: AtomicU64::new(0),
             machine: AtomicI64::new(-1),
             stats: ProcStats::default(),
+            workload: crate::cpu::Workload::default(),
             last_rekind: Mutex::new(None),
         }
     }

@@ -526,7 +526,10 @@ impl SimScheduler {
         let t0 = self.now();
         let cpu0 = self.core.clock.thread_cpu_time();
         m.begin_poll(id, task.shared.kind, self.core.rel_ns(t0), cpu0);
-        let polled = catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)));
+        let polled = {
+            let _host = rt_obs::attribution::enter(&live.host);
+            catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut cx)))
+        };
         let burn = self.core.clock.thread_cpu_time().saturating_sub(cpu0);
 
         {
@@ -541,6 +544,7 @@ impl SimScheduler {
                 .busy_ns
                 .fetch_add(burn.as_nanos() as u64, Ordering::Relaxed);
         }
+        self.core.charge_engine(&live, burn);
         let result = match polled {
             Ok(Poll::Ready(o)) => Some(o),
             Ok(Poll::Pending) => None,

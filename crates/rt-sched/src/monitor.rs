@@ -155,6 +155,7 @@ impl SchedInner {
         acted |= self.expire_pending(now);
         acted |= self.check_limits(now);
         acted |= self.detect_hogs(now, live);
+        acted |= self.wake_refilled_engines();
         acted |= self.wake_guard();
         acted
     }
@@ -269,6 +270,7 @@ impl SchedInner {
         }
         let n = moved.len();
         if n > 0 {
+            moved.iter().for_each(|t| t.charge.release());
             self.grq[kind.idx()].push_batch(moved);
         }
         let mut detached = false;
@@ -409,6 +411,7 @@ impl SchedInner {
         }
         let had_left = !left.is_empty();
         if had_left {
+            left.iter().for_each(|t| t.charge.release());
             self.grq[r.from.idx()].push_batch(left);
         }
         if let Some(m) = &machine {

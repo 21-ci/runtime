@@ -220,6 +220,26 @@ impl Drop for FairBlockingPool {
     }
 }
 
+/// What one blocking job cost, measured on its worker thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct JobMeasure {
+    cpu: Duration,
+    /// Run time not spent on the CPU: blocked in storage or syscalls.
+    io_wait: Duration,
+    /// Time spent waiting for a pool thread.
+    queue: Duration,
+}
+
+impl JobMeasure {
+    fn new(cpu: Duration, wall: Duration, queue: Duration) -> Self {
+        Self {
+            cpu,
+            io_wait: wall.saturating_sub(cpu),
+            queue,
+        }
+    }
+}
+
 fn thread_cpu() -> Duration {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid out-pointer for the duration of the call.
@@ -235,18 +255,23 @@ impl BlockingRunner for FairBlockingPool {
         tenant: Option<TenantId>,
         job: Box<dyn FnOnce() + Send + 'static>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
-        let (tx, rx) = oneshot::channel::<Duration>();
+        let (tx, rx) = oneshot::channel::<JobMeasure>();
         let queued_at = Instant::now();
         let wrapped: Job = Box::new(move || {
+            let queue = queued_at.elapsed();
             tracing::debug!(
                 phase = "blocking_queue",
-                elapsed_us = queued_at.elapsed().as_micros() as u64,
+                elapsed_us = queue.as_micros() as u64,
                 "storage phase"
             );
             let wall = Instant::now();
             let start = thread_cpu();
             let outcome = catch_unwind(AssertUnwindSafe(job));
-            let _ = tx.send(thread_cpu().saturating_sub(start));
+            let _ = tx.send(JobMeasure::new(
+                thread_cpu().saturating_sub(start),
+                wall.elapsed(),
+                queue,
+            ));
             tracing::debug!(
                 phase = "blocking_execution",
                 elapsed_us = wall.elapsed().as_micros() as u64,
@@ -261,9 +286,11 @@ impl BlockingRunner for FairBlockingPool {
             if !accepted {
                 return;
             }
-            // The job's CPU time lands on the calling task's meter once it is back on the task.
-            if let Ok(cpu) = rx.await {
-                charge_cpu(cpu);
+            // The job's CPU time lands on the calling task's meter once it is back on the task;
+            // the scheduler's poll scope (rt_obs::attribution) gets the same job split three ways.
+            if let Ok(m) = rx.await {
+                charge_cpu(m.cpu);
+                rt_obs::attribution::charge(m.cpu, m.io_wait, m.queue);
             }
         })
     }
@@ -276,6 +303,42 @@ mod tests {
 
     fn tenant(n: u128) -> Option<TenantId> {
         Some(TenantId::from_u128(n))
+    }
+
+    /// A job that sleeps is host I/O wait, a job that spins is host CPU, and a job stuck behind a
+    /// busy pool is queue time; none of it is the guest's wall time.
+    #[test]
+    fn blocking_jobs_are_attributed_to_the_polling_task_as_cpu_io_and_queue() {
+        let pool = FairBlockingPool::new(FairPoolConfig {
+            threads: 1,
+            default_share: 1.0,
+        });
+        let account = rt_obs::attribution::HostAccount::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let _scope = rt_obs::attribution::enter(&account);
+            let blocker = pool.run(None, Box::new(|| std::thread::sleep(Duration::from_millis(60))));
+            let spin = pool.run(
+                None,
+                Box::new(|| {
+                    let start = thread_cpu();
+                    while thread_cpu().saturating_sub(start) < Duration::from_millis(20) {}
+                }),
+            );
+            blocker.await;
+            spin.await;
+        });
+        let t = account.totals();
+        assert!(t.io_wait >= Duration::from_millis(50), "sleep is io wait: {t:?}");
+        assert!(t.cpu >= Duration::from_millis(20), "spin is cpu: {t:?}");
+        assert!(t.cpu < Duration::from_millis(40), "sleep is not cpu: {t:?}");
+        assert!(
+            t.queue >= Duration::from_millis(40),
+            "second job queued behind the first: {t:?}"
+        );
     }
 
     /// Review 12: a lone tenant is not held to its share while threads are idle: with 4 threads

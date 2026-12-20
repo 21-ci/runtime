@@ -33,10 +33,12 @@ pub enum RejectReason {
     RateLimited,
     QuotaExceeded,
     CallDepth,
+    /// The operator disabled the guest engine of the task (503); in-flight tasks finish.
+    EngineDisabled,
 }
 
 impl RejectReason {
-    pub const ALL: [RejectReason; 10] = [
+    pub const ALL: [RejectReason; 11] = [
         RejectReason::Draining,
         RejectReason::Shed,
         RejectReason::Overloaded,
@@ -47,6 +49,7 @@ impl RejectReason {
         RejectReason::RateLimited,
         RejectReason::QuotaExceeded,
         RejectReason::CallDepth,
+        RejectReason::EngineDisabled,
     ];
 
     /// `x-rt-reason` value.
@@ -62,6 +65,7 @@ impl RejectReason {
             RejectReason::RateLimited => "rate_limited",
             RejectReason::QuotaExceeded => "quota_exceeded",
             RejectReason::CallDepth => "call_depth",
+            RejectReason::EngineDisabled => "engine_disabled",
         }
     }
 
@@ -77,7 +81,8 @@ impl RejectReason {
             | RejectReason::Shed
             | RejectReason::Overloaded
             | RejectReason::QueueTimeout
-            | RejectReason::Memory => 503,
+            | RejectReason::Memory
+            | RejectReason::EngineDisabled => 503,
         }
     }
 
@@ -96,6 +101,7 @@ impl RejectReason {
             RejectReason::Draining
             | RejectReason::RateLimited
             | RejectReason::QuotaExceeded
+            | RejectReason::EngineDisabled
             | RejectReason::CallDepth => None,
         }
     }

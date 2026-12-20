@@ -38,6 +38,9 @@ impl SchedInner {
         };
         self.remove_deadline(task);
         if let Some(l) = live {
+            if let Some(g) = self.gate(l.kind) {
+                g.ended();
+            }
             let m = &self.machines[l.machine];
             m.live.lock().remove(&l.id);
             if l.bound {
@@ -57,6 +60,24 @@ impl SchedInner {
             }
             *t
         };
+        if let (Some(l), Some(info)) = (live, &info) {
+            let host = l.host.totals();
+            if let Some(m) = &self.sched_metrics {
+                m.host_work(l.kind, host);
+            }
+            // Only runs that used what they needed teach the predictor: a wall-limit or shutdown
+            // kill cut the task short, so its CPU would understate the service.
+            if matches!(
+                outcome,
+                Outcome::Ok(_) | Outcome::GuestError | Outcome::Killed(rt_types::KillReason::CpuLimit)
+            ) {
+                let sample = crate::cpu::CpuSample {
+                    guest_cpu: timings.cpu,
+                    host,
+                };
+                self.cpu.observe(info.service, l.kind.idx(), sample, self.rel_ns(now));
+            }
+        }
         if let Outcome::Ok(reply) = &mut outcome {
             reply.timings.merge_scheduler(&timings);
             if let Some(info) = &info {

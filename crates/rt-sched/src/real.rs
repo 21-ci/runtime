@@ -240,6 +240,8 @@ struct Tracked {
     m: Arc<Machine>,
     live: Arc<LiveTask>,
     fut: TaskFuture,
+    /// A held future remains independently cancellable by `run_started`'s select.
+    quota_wait: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
 impl Future for Tracked {
@@ -249,11 +251,35 @@ impl Future for Tracked {
         let this = &mut *self;
         let core = &this.core;
         let task = &this.live.task;
+        // Tokio resumes started futures directly, bypassing the scheduler's run queues.
+        // Recheck on every poll, including the first: other tasks may have spent the credit
+        // since this task was picked. Bound the sleep so live policy changes drain promptly.
+        if let Some(wait) = &mut this.quota_wait {
+            if wait.as_mut().poll(cx).is_pending() {
+                return Poll::Pending;
+            }
+        }
+        if core
+            .gate(this.live.kind)
+            .is_some_and(|g| g.throttled(core.rel_ns(core.now())))
+        {
+            task.shared.state.store(TaskState::Waiting);
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(10);
+            let wait = this
+                .quota_wait
+                .get_or_insert_with(|| Box::pin(tokio::time::sleep_until(deadline)));
+            wait.as_mut().reset(deadline);
+            let _ = wait.as_mut().poll(cx);
+            return Poll::Pending;
+        }
         task.shared.state.store(TaskState::Running);
         let cpu0 = core.clock.thread_cpu_time();
         this.m
             .begin_poll(this.live.id, this.live.kind, core.rel_ns(core.now()), cpu0);
-        let result = catch_unwind(AssertUnwindSafe(|| this.fut.as_mut().poll(cx)));
+        let result = {
+            let _host = rt_obs::attribution::enter(&this.live.host);
+            catch_unwind(AssertUnwindSafe(|| this.fut.as_mut().poll(cx)))
+        };
         let burn = core.clock.thread_cpu_time().saturating_sub(cpu0);
         this.m.end_poll();
 
@@ -266,6 +292,7 @@ impl Future for Tracked {
                 .busy_ns
                 .fetch_add(burn.as_nanos() as u64, Ordering::Relaxed);
         }
+        core.charge_engine(&this.live, burn);
         {
             let mut t = task.shared.timings.lock();
             t.polls += 1;
@@ -293,6 +320,7 @@ async fn run_started(core: Arc<SchedInner>, m: Arc<Machine>, live: Arc<LiveTask>
             m,
             live: live.clone(),
             fut,
+            quota_wait: None,
         };
         tokio::select! {
             biased;

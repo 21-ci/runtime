@@ -58,6 +58,8 @@ pub mod admission;
 pub mod autoscale;
 pub mod clock;
 pub mod config;
+mod cpu;
+mod engine;
 pub mod executor;
 mod finish;
 mod inner;
@@ -82,6 +84,7 @@ pub use admission::{AdmissionLimits, LimitChange, ServiceAdmission, ServiceScali
 pub use autoscale::Cause;
 pub use clock::{BoxFuture, Clock, SimClock, SystemClock};
 pub use config::{KindRange, LiveSchedConfig, SchedConfig};
+pub use engine::EnginePolicy;
 pub use executor::{
     ExecCx, Executor, Interrupt, Interrupter, Lookup, PreparedSource, TaskFuture, UnitSource, BETWEEN_TASKS_BUDGET,
     BETWEEN_TASKS_EVERY, BETWEEN_TASKS_EVERY_BUSY,

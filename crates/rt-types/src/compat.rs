@@ -22,14 +22,20 @@ pub enum CompatFlag {
     /// `nodejs_compat`: the curated `node:*` modules, `globalThis.Buffer` and `process`.
     #[serde(rename = "nodejs_compat")]
     NodejsCompat,
+    /// `service_snapshot`: the single-module bundle's top level is deterministic (no time,
+    /// randomness, env or I/O) and may be run once at build time into a per-service V8 snapshot
+    /// instead of at every isolate start.
+    #[serde(rename = "service_snapshot")]
+    ServiceSnapshot,
 }
 
 impl CompatFlag {
-    pub const ALL: &'static [CompatFlag] = &[CompatFlag::NodejsCompat];
+    pub const ALL: &'static [CompatFlag] = &[CompatFlag::NodejsCompat, CompatFlag::ServiceSnapshot];
 
     pub const fn as_str(self) -> &'static str {
         match self {
             CompatFlag::NodejsCompat => "nodejs_compat",
+            CompatFlag::ServiceSnapshot => "service_snapshot",
         }
     }
 

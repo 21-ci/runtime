@@ -238,9 +238,26 @@ pub struct Task {
     pub last_p: Mutex<Option<rt_types::ProcId>>,
     /// Delivers the outcome to the [`TaskHandle`].
     pub done_tx: Mutex<Option<oneshot::Sender<Outcome>>>,
+    /// CPU (ns) charged to the P's workload while the task waits in a queue; 0 once picked.
+    pub(crate) predicted_cpu_ns: std::sync::atomic::AtomicU64,
+    pub(crate) charge: crate::cpu::Charge,
 }
 
 impl Task {
+    /// A task that is not queued anywhere yet (no spec, not charged to any processor).
+    pub fn bare(shared: Arc<TaskShared>, enqueued_at: Instant) -> Self {
+        Self {
+            shared,
+            spec: Mutex::new(None),
+            enqueued_at,
+            binding: Mutex::new(Binding::Unbound),
+            last_p: Mutex::new(None),
+            done_tx: Mutex::new(None),
+            predicted_cpu_ns: std::sync::atomic::AtomicU64::new(0),
+            charge: crate::cpu::Charge::default(),
+        }
+    }
+
     pub fn id(&self) -> TaskId {
         self.shared.id
     }

@@ -42,7 +42,7 @@ pub use browse::{
     BROWSE_BUDGET, MAX_BROWSE_TABLES,
 };
 pub use data::{
-    blob_file_name_ok, BatchMode, BlobBackend, BlobListOptions, BlobMeta, BlobObject, BlobPage, DataConfig,
+    blob_file_name_ok, BatchMode, BlobBackend, BlobListOptions, BlobMeta, BlobObject, BlobPage, DataConfig, Durability,
     DurableBackend, DurableListOptions, DurableValue, DurableWrite, KvBackend, KvListOptions, KvPage, KvSetOptions,
     KvValue, LocalServiceData, MigrationDryRun, ServiceDataStore, ServiceDirectory, SqlBackend, SqlResult,
     SqlStatement, SqlTx, SqlValue, ValueTag, DURABLE_FORMAT_BYTES, DURABLE_FORMAT_V8,

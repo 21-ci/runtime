@@ -4,7 +4,8 @@
 //! `metrics.per_service_top_n`; everything else is node-level with fixed labels.
 
 use prometheus::{
-    GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Opts, Registry,
+    CounterVec, GaugeVec, Histogram, HistogramOpts, HistogramVec, IntCounter, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts, Registry,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,6 +45,8 @@ pub(crate) struct SchedMetrics {
     autoscale_adjustments_total: IntCounterVec, // direction, cause
     warm_target_instances: IntGaugeVec,         // kind
     pub spinner_mismatch_total: IntCounter,
+    placement_total: IntCounterVec,         // basis
+    host_work_seconds_total: CounterVec,    // kind, class
     service_concurrency_limit: IntGaugeVec, // service
     service_running: IntGaugeVec,           // service
     service_queued: IntGaugeVec,            // service
@@ -119,6 +122,24 @@ impl SchedMetrics {
             )
             .ok()
             .map(|c| register(r, c))?,
+            placement_total: IntCounterVec::new(
+                Opts::new(
+                    "rt_sched_placement_total",
+                    "Power-of-two placement decisions between two processors, by what decided",
+                ),
+                &["basis"],
+            )
+            .ok()
+            .map(|c| register(r, c))?,
+            host_work_seconds_total: CounterVec::new(
+                Opts::new(
+                    "rt_task_host_work_seconds_total",
+                    "Host-side work of finished tasks: CPU on blocking threads, I/O wait and pool queueing, measured per job",
+                ),
+                &["kind", "class"],
+            )
+            .ok()
+            .map(|c| register(r, c))?,
             service_concurrency_limit: gv(
                 "rt_service_concurrency_limit",
                 "Adaptive concurrency limit",
@@ -177,6 +198,25 @@ impl SchedMetrics {
         self.admission_wait_by_size_seconds
             .with_label_values(&[size_label(pred_ns)])
             .observe(waited_secs);
+    }
+
+    pub fn placement(&self, basis: crate::cpu::Basis) {
+        let l = match basis {
+            crate::cpu::Basis::QueueLen => "queue_len",
+            crate::cpu::Basis::CpuBacklog => "cpu_backlog",
+        };
+        self.placement_total.with_label_values(&[l]).inc();
+    }
+
+    pub fn host_work(&self, kind: TaskKind, t: rt_obs::attribution::HostTotals) {
+        let k = kind.as_str();
+        for (class, d) in [("cpu", t.cpu), ("io_wait", t.io_wait), ("queue", t.queue)] {
+            if !d.is_zero() {
+                self.host_work_seconds_total
+                    .with_label_values(&[k, class])
+                    .inc_by(d.as_secs_f64());
+            }
+        }
     }
 
     /// Add the aged grants since the last call (`total`: `Admission::aged_grants`).

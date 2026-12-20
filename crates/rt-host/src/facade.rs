@@ -293,6 +293,75 @@ impl KvFacade {
         Ok(r?)
     }
 
+    /// `kv.setMany`: write up to [`rt_store::data::MAX_KV_BATCH_ENTRIES`] entries (at most
+    /// [`rt_store::data::MAX_KV_BATCH_BYTES`] of keys and values) atomically with one `ttl`. Every
+    /// entry is checked and the quota is charged for the whole batch before anything is written;
+    /// the charge is given back when the batch fails. Codes: `validation_failed`,
+    /// `kv_key_too_large`, `kv_value_too_large`, `storage_quota`.
+    pub async fn set_many(&self, entries: Vec<(Bytes, KvValue)>, ttl: Option<Duration>) -> Result<(), HostError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if entries.len() > rt_store::data::MAX_KV_BATCH_ENTRIES {
+            return Err(HostError::new(
+                "validation_failed",
+                format!("setMany takes at most {} entries", rt_store::data::MAX_KV_BATCH_ENTRIES),
+            ));
+        }
+        let mut total = 0usize;
+        for (k, v) in &entries {
+            self.check_key(k)?;
+            if v.data.len() > self.limits.max_kv_value {
+                return Err(HostError::new(
+                    "kv_value_too_large",
+                    format!("value exceeds {} bytes", self.limits.max_kv_value),
+                ));
+            }
+            total += k.len() + v.data.len();
+        }
+        if total > rt_store::data::MAX_KV_BATCH_BYTES {
+            return Err(HostError::new(
+                "validation_failed",
+                format!("setMany takes at most {} bytes", rt_store::data::MAX_KV_BATCH_BYTES),
+            ));
+        }
+        let mut charges = Vec::with_capacity(entries.len());
+        for (k, v) in &entries {
+            match self.reserve(k, (k.len() + v.data.len()) as u64) {
+                Ok(c) => charges.push(c),
+                Err(e) => {
+                    for ((k, _), c) in entries.iter().zip(&charges) {
+                        self.refund(k, *c);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        let keys: Vec<Bytes> = entries.iter().map(|(k, _)| k.clone()).collect();
+        let r = metered(&self.meter, self.backend.set_many(entries, KvSetOptions { ttl })).await;
+        if r.is_err() {
+            for (k, c) in keys.iter().zip(&charges) {
+                self.refund(k, *c);
+            }
+        }
+        Ok(r?)
+    }
+
+    /// `kv.deleteMany`: delete up to [`rt_store::data::MAX_KV_BATCH_ENTRIES`] keys atomically;
+    /// answers per key, in order, whether it existed.
+    pub async fn delete_many(&self, keys: Vec<Bytes>) -> Result<Vec<bool>, HostError> {
+        if keys.len() > rt_store::data::MAX_KV_BATCH_ENTRIES {
+            return Err(HostError::new(
+                "validation_failed",
+                format!("deleteMany takes at most {} keys", rt_store::data::MAX_KV_BATCH_ENTRIES),
+            ));
+        }
+        for k in &keys {
+            self.check_key(k)?;
+        }
+        Ok(metered(&self.meter, self.backend.delete_many(keys)).await?)
+    }
+
     /// `kv.incr`: add `delta` to the integer counter at `key` atomically and return the new value
     /// (`rt_store::KvBackend::incr`). Key limits and the storage quota apply as for [`Self::set`],
     /// charged for the largest counter text ([`MAX_COUNTER_BYTES`]). Codes: `kv_not_integer`,

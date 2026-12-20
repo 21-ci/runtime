@@ -19,7 +19,10 @@ use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use rt_mem::{MemCategory, MemoryGovernor};
 use rt_obs::{LogSink, Metrics, StatsStore};
-use rt_types::{DegradationMode, GrqLens, MachineId, PreparedKey, ProcId, ProcStatus, SchedSnapshot, TaskId, TaskKind};
+use rt_types::{
+    DegradationMode, GrqLens, MachineId, Outcome, PreparedKey, ProcId, ProcStatus, RejectReason, SchedSnapshot, TaskId,
+    TaskKind,
+};
 
 use crate::admission::{Admission, AdmissionLimits};
 use crate::clock::Clock;
@@ -137,6 +140,10 @@ pub(crate) struct LiveTask {
     pub cpu_limit: Duration,
     /// Thread CPU consumed by finished polls.
     pub cpu_ns: AtomicU64,
+    /// Host-side CPU, I/O wait and queueing the task reported from its polls (blocking pool).
+    pub host: Arc<rt_obs::attribution::HostAccount>,
+    /// Host CPU already charged to the engine's limit.
+    pub host_cpu_seen: AtomicU64,
     /// Counted in `Machine::bound_count`.
     pub bound: bool,
     /// An interrupt was already sent to the executor.
@@ -248,6 +255,12 @@ pub(crate) struct SchedInner {
     pub qwait: [WaitHist; 3],
     /// EWMA of the p90 run-queue wait per kind, in ns.
     pub p90_wait_ns: [AtomicU64; 3],
+    /// Per-service CPU predictors (guest + host CPU, I/O wait) feeding placement.
+    pub(crate) cpu: crate::cpu::CpuPredictors,
+    /// Learned cost of a Machine entering a runtime other than its last.
+    pub(crate) switch_costs: crate::cpu::SwitchCosts,
+    /// Operator policy per guest engine (`RuntimeKind` order: deno, wasm).
+    pub(crate) engines: [crate::engine::EngineGate; 2],
     pub sched_metrics: Option<SchedMetrics>,
     /// Sysmon self-check: persistent spinner-count mismatches seen (invariant 1, `lib.rs`).
     pub spinner_mismatches: AtomicU64,
@@ -383,6 +396,9 @@ impl SchedInner {
             auto_shed: AtomicBool::new(false),
             qwait: [WaitHist::new(), WaitHist::new(), WaitHist::new()],
             p90_wait_ns: [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)],
+            cpu: crate::cpu::CpuPredictors::default(),
+            switch_costs: crate::cpu::SwitchCosts::default(),
+            engines: Default::default(),
             sched_metrics,
             spinner_mismatches: AtomicU64::new(0),
             last_purge: Mutex::new(None),
@@ -494,7 +510,60 @@ impl SchedInner {
 
     /// Can the Machine start a task that is not yet bound anywhere? (`bound_count` cap)
     pub fn can_start_new(&self, m: &Machine, kind: TaskKind) -> bool {
-        kind != TaskKind::DENO || m.bound_count.load(Ordering::Acquire) < self.live.load().max_bound_per_m
+        (kind != TaskKind::DENO || m.bound_count.load(Ordering::Acquire) < self.live.load().max_bound_per_m)
+            && !self.engine_throttled(kind)
+    }
+
+    pub(crate) fn gate(&self, kind: TaskKind) -> Option<&crate::engine::EngineGate> {
+        matches!(kind, TaskKind::Exec(_)).then(|| &self.engines[kind.idx()])
+    }
+
+    /// The engine's core limit is used up: no new task of it starts until the bucket refills.
+    fn engine_throttled(&self, kind: TaskKind) -> bool {
+        self.gate(kind).is_some_and(|g| g.throttled(self.rel_ns(self.now())))
+    }
+
+    /// Charge a finished poll (guest thread CPU plus host-job CPU reported meanwhile).
+    pub(crate) fn charge_engine(&self, live: &LiveTask, burn: Duration) {
+        let Some(g) = self.gate(live.kind) else { return };
+        let host = live.host.totals().cpu.as_nanos().min(u128::from(u64::MAX / 4)) as u64;
+        let seen = live.host_cpu_seen.swap(host, Ordering::AcqRel);
+        let ns = (burn.as_nanos().min(u128::from(u64::MAX / 4)) as u64).saturating_add(host.saturating_sub(seen));
+        g.charge(ns, self.rel_ns(self.now()));
+    }
+
+    pub(crate) fn set_engine_policy(&self, rk: rt_types::RuntimeKind, p: crate::engine::EnginePolicy) {
+        let kind = TaskKind::Exec(rk);
+        let Some(g) = self.gate(kind) else { return };
+        g.set(p, self.rel_ns(self.now()));
+        if g.is_disabled() {
+            // Nothing that has not started may slip through; started tasks finish.
+            let mut queued: Vec<Arc<Task>> = Vec::new();
+            for shard in &self.deadlines {
+                queued.extend(shard.lock().values().filter(|t| t.shared.kind == kind).cloned());
+            }
+            for t in queued {
+                self.cancel_pending(&t, Outcome::Rejected(RejectReason::EngineDisabled));
+            }
+        }
+        // Disabling removes the CPU gate as well: wake started work held in debt so it drains.
+        self.wakep(kind);
+    }
+
+    /// Sysmon: engines whose bucket refilled may start the work they held back.
+    pub(crate) fn wake_refilled_engines(&self) -> bool {
+        let now = self.rel_ns(self.now());
+        let mut acted = false;
+        for rk in [rt_types::RuntimeKind::Deno, rt_types::RuntimeKind::Wasm] {
+            let kind = TaskKind::Exec(rk);
+            if self.engines[kind.idx()].released(now) {
+                self.wakep(kind);
+                // The simulation driver resumes stepping Machines when sysmon freed work.
+                self.sysmon_grants.fetch_add(1, Ordering::AcqRel);
+                acted = true;
+            }
+        }
+        acted
     }
 
     // -----------------------------------------------------------------------------------------

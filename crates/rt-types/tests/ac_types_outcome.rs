@@ -118,6 +118,7 @@ fn expected_reject(r: RejectReason) -> (u16, &'static str) {
         RejectReason::RateLimited => (429, "rate_limited"),
         RejectReason::QuotaExceeded => (429, "quota_exceeded"),
         RejectReason::CallDepth => (508, "call_depth"),
+        RejectReason::EngineDisabled => (503, "engine_disabled"),
     }
 }
 
@@ -209,7 +210,7 @@ fn killed_outcomes_map_exactly() {
 
 #[test]
 fn rejected_outcomes_map_exactly_and_all_reasons_are_covered() {
-    assert_eq!(RejectReason::ALL.len(), 10);
+    assert_eq!(RejectReason::ALL.len(), 11);
     for r in RejectReason::ALL {
         let (status, reason) = expected_reject(r);
         let o = Outcome::Rejected(r);
@@ -447,6 +448,7 @@ fn only_capacity_refusals_carry_a_retry_hint() {
         RejectReason::RateLimited,
         RejectReason::QuotaExceeded,
         RejectReason::CallDepth,
+        RejectReason::EngineDisabled,
     ] {
         assert_eq!(
             r.retry_after(),

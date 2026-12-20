@@ -638,14 +638,7 @@ proptest! {
 // ---------------------------------------------------------------------------------------------
 
 fn bare_task(id: u64, kind: TaskKind) -> Arc<Task> {
-    Arc::new(Task {
-        shared: TaskShared::new(TaskId(id), kind),
-        spec: Mutex::new(None),
-        enqueued_at: Instant::now(),
-        binding: Mutex::new(Binding::Unbound),
-        last_p: Mutex::new(None),
-        done_tx: Mutex::new(None),
-    })
+    Arc::new(Task::bare(TaskShared::new(TaskId(id), kind), Instant::now()))
 }
 
 #[test]

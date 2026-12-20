@@ -92,6 +92,7 @@ reuse_max_idle = 32
 reuse_max_idle_total = 0
 reuse_idle_ttl = "60s"
 reuse_max_uses = 1000
+multiplex_max = 1
 
 [wasm]
 fuel = false
