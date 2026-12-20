@@ -76,6 +76,8 @@ use crate::warm::{env_hash, Keep, ReuseSignals, WarmId, WarmStore, REUSE_MAX_GRO
 mod migration;
 #[path = "migration_bridge.rs"]
 pub mod migration_bridge;
+#[path = "mux.rs"]
+mod mux;
 
 /// State shared between the executor and its task drivers (both live on the Machine thread).
 #[derive(Default)]
@@ -1049,6 +1051,35 @@ async fn run_task_as(
         None
     };
 
+    let multiplex = !warmup
+        && cfg.mux_max_requests > 1
+        && warm_id.is_some()
+        && matches!(spec.trigger, Trigger::Http)
+        && prepared.mux_safe();
+    if multiplex {
+        let lane = shared
+            .borrow()
+            .lanes
+            .get(&warm_id.unwrap())
+            .and_then(|lanes| lanes.iter().find(|l| l.available(spec.limits.memory_mb, &env)).cloned());
+        if let Some(lane) = lane {
+            let (payload, body, _) = build_payload(&mut spec, &prepared, task, &slug, deadline, false);
+            return lane
+                .invoke(
+                    payload,
+                    body,
+                    &spec,
+                    task,
+                    handle,
+                    env,
+                    Some(reservation),
+                    deadline,
+                    started,
+                )
+                .await;
+        }
+    }
+
     // 2. isolate: one kept for this service version (D-A4), a pooled one, or a new one
     let kept = match &warm_id {
         // A warm-up builds a new isolate: it never takes one that is kept already.
@@ -1100,6 +1131,39 @@ async fn run_task_as(
     }
 
     let (mut payload, req_body, event_data) = build_payload(&mut spec, &prepared, task, &slug, deadline, warmup);
+    if multiplex {
+        let guard = iso.cpu.clone().unwrap_or_else(|| {
+            let guard = CpuGuard::new(spec.limits.cpu, iso.handle.clone());
+            guard.watch_memory(iso.mem.0.clone());
+            iso.cpu = Some(guard.clone());
+            guard
+        });
+        let finisher = Driver {
+            cfg,
+            host,
+            shared,
+            interrupter,
+            metrics,
+            handle: handle.clone(),
+            guard,
+            kill_reason: Arc::new(parking_lot::Mutex::new(None)),
+            waker_cell: Arc::new(parking_lot::Mutex::new(None)),
+            task,
+            deadline,
+            warm_id,
+            min_run_time: spec.knobs.min_run_time,
+            min_instances: spec.knobs.min_instances,
+            queue_timeout: spec.knobs.queue_timeout,
+            limit_bytes,
+            head_cpu: Rc::new(Cell::new(None)),
+            warmup: false,
+        };
+        let lane = mux::Lane::new(iso, finisher);
+        lane.spawn();
+        return lane
+            .invoke(payload, req_body, &spec, task, handle, env, None, deadline, started)
+            .await;
+    }
     let (head_tx, mut head_rx) = oneshot::channel::<Head>();
     {
         let op_state = iso.runtime.op_state();

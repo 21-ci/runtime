@@ -73,6 +73,38 @@ pub(crate) fn parse(specifier: &Url, file: &str, text: &str, media_type: MediaTy
     })
 }
 
+/// Whether a JavaScript module explicitly exports `default`, including named-export aliases.
+/// Parsing ignores comments and string literals; star re-exports do not forward a default.
+pub fn has_default_export(text: &str) -> Result<bool, Diagnostic> {
+    use deno_ast::swc::ast::{ExportSpecifier, ModuleExportName};
+    let parsed = parse(
+        &Url::parse("file:///snapshot-entry.js").expect("static URL"),
+        "snapshot-entry.js",
+        text,
+        MediaType::JavaScript,
+    )?;
+    let deno_ast::ProgramRef::Module(module) = parsed.source.program_ref() else {
+        unreachable!("module parser returns module")
+    };
+    let is_default = |name: &ModuleExportName| match name {
+        ModuleExportName::Ident(id) => id.sym == *"default",
+        ModuleExportName::Str(name) => name.value.as_str() == Some("default"),
+    };
+    Ok(module.body.iter().any(|item| match item {
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDefaultDecl(_) | ModuleDecl::ExportDefaultExpr(_)) => true,
+        ModuleItem::ModuleDecl(ModuleDecl::ExportNamed(export)) if !export.type_only => {
+            export.specifiers.iter().any(|specifier| match specifier {
+                ExportSpecifier::Named(named) if !named.is_type_only => {
+                    is_default(named.exported.as_ref().unwrap_or(&named.orig))
+                }
+                ExportSpecifier::Namespace(namespace) => is_default(&namespace.name),
+                _ => false,
+            })
+        }
+        _ => false,
+    }))
+}
+
 struct DepVisitor<'a> {
     text_info: &'a SourceTextInfo,
     deps: Vec<DepRef>,

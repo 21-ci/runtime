@@ -658,6 +658,59 @@ fn dno_17_past_the_total_bound_the_oldest_isolate_of_any_service_goes() {
 }
 
 #[test]
+fn dno_21_a_frequent_isolate_outlives_the_floor_up_to_the_cap() {
+    run_local(async {
+        let cfg = rt_exec_deno::DenoExecutorConfig {
+            reuse_max_uses: 12,
+            reuse_min_uses: 4,
+            ..cfg0()
+        };
+        let mut h = Harness::new(cfg);
+        let p = h.prepare(&ts_upload(COUNTER)).await;
+        let mut seen = Vec::new();
+        for _ in 0..13 {
+            seen.push(n_of(&mut h, reuse(), &p).await);
+            finish(&h).await;
+        }
+        assert_eq!(
+            seen,
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 1],
+            "hot and light: past the floor of 4, replaced only at the cap of 12"
+        );
+    });
+}
+
+#[test]
+fn dno_21_a_frequent_isolate_is_kept_over_a_cold_one_when_the_total_bound_evicts() {
+    run_local(async {
+        let cfg = rt_exec_deno::DenoExecutorConfig {
+            reuse_max_idle_total: 1,
+            ..cfg0()
+        };
+        let mut h = Harness::new(cfg);
+        let p = h.prepare(&ts_upload(COUNTER)).await;
+        for _ in 0..8 {
+            n_of(&mut h, reuse(), &p).await;
+            finish(&h).await;
+        }
+        assert_eq!(n_of(&mut h, reuse().service(2), &p).await, 1);
+        finish(&h).await;
+        assert_eq!(h.exec.warm_len(), 1);
+        assert_eq!(
+            n_of(&mut h, reuse(), &p).await,
+            9,
+            "the hot older isolate stayed over the cold newer one"
+        );
+        finish(&h).await;
+        assert_eq!(
+            n_of(&mut h, reuse().service(2), &p).await,
+            1,
+            "the cold one was evicted"
+        );
+    });
+}
+
+#[test]
 fn dno_17_a_kept_isolate_past_its_idle_ttl_is_not_handed_out() {
     run_local(async {
         let cfg = rt_exec_deno::DenoExecutorConfig {

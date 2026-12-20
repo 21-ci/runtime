@@ -60,6 +60,26 @@ impl DenoInterrupter {
         (reason, waker)
     }
 
+    pub(crate) fn register_mux(
+        &self,
+        task: TaskId,
+        handle: deno_core::v8::IsolateHandle,
+        mux: Arc<MuxInterrupt>,
+        waker: WakerCell,
+    ) -> Arc<Mutex<Option<KillReason>>> {
+        let reason = Arc::new(Mutex::new(None));
+        self.tasks.lock().insert(
+            task,
+            Slot {
+                handle,
+                reason: reason.clone(),
+                waker,
+                mux: Some(mux),
+            },
+        );
+        reason
+    }
+
     /// Forget a finished task.
     pub fn unregister(&self, task: TaskId) {
         self.tasks.lock().remove(&task);
@@ -81,7 +101,16 @@ impl Interrupter for DenoInterrupter {
                     let tasks = self.tasks.lock();
                     let Some(slot) = tasks.get(&task) else { return };
                     *slot.reason.lock() = Some(reason);
-                    slot.handle.terminate_execution();
+                    if slot
+                        .mux
+                        .as_ref()
+                        .is_none_or(|m| m.polling.load(std::sync::atomic::Ordering::Acquire))
+                    {
+                        if let Some(m) = &slot.mux {
+                            m.terminated.store(true, std::sync::atomic::Ordering::Release);
+                        }
+                        slot.handle.terminate_execution();
+                    }
                     let w = slot.waker.lock().take();
                     w
                 };

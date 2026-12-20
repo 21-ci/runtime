@@ -16,6 +16,7 @@ pub mod config;
 pub mod cpu;
 pub mod executor;
 pub mod exts;
+pub mod fast_ops;
 pub mod interrupt;
 pub mod isolate;
 pub mod js;

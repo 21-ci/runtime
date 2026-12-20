@@ -183,6 +183,20 @@ impl ModuleLoader for BundleLoader {
         let Some(prepared) = prepared.as_ref() else {
             return ModuleLoadResponse::Sync(Err(not_in_bundle(spec)));
         };
+        if prepared.snapshot.is_some() && spec == prepared.bundle.entry {
+            // The entry's top level already ran, once, at snapshot build: re-export the restored
+            // module instead of evaluating the source again.
+            let shim = crate::snapshot::entry_shim(prepared.snapshot_has_default);
+            self.cache_state
+                .borrow_mut()
+                .insert(spec.to_string(), CacheState::Absent);
+            return ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                ModuleType::JavaScript,
+                ModuleSourceCode::String(ModuleCodeString::from(shim)),
+                module_specifier,
+                None,
+            )));
+        }
         let Some(m) = self
             .index
             .borrow()

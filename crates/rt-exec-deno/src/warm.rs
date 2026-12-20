@@ -483,6 +483,41 @@ mod tests {
     use rt_types::{Digest, RuntimeKind, VersionNo};
 
     #[test]
+    fn adaptive_limit_stays_within_floor_and_cap() {
+        let now = Instant::now();
+        let sig = |cap, floor, pressure, mem_pct| ReuseSignals {
+            cap,
+            floor,
+            pressure,
+            mem_pct,
+            now,
+        };
+        let mut cold = ReuseState {
+            uses: 3,
+            first_use: Some(now),
+            ..Default::default()
+        };
+        let mut hot = ReuseState {
+            uses: JIT_HOT_USES,
+            first_use: Some(now),
+            ..Default::default()
+        };
+        let n = rt_mem::Pressure::Normal;
+        assert_eq!(cold.max_uses(&sig(1000, 8, n, 10)), 8);
+        assert_eq!(hot.max_uses(&sig(1000, 8, n, 10)), 1000);
+        assert_eq!(hot.max_uses(&sig(1000, 8, n, 60)), 8 + 992 / 2);
+        assert_eq!(hot.max_uses(&sig(1000, 8, rt_mem::Pressure::High, 10)), 8);
+        assert_eq!(hot.max_uses(&sig(1000, 8, n, 80)), 8);
+        assert_eq!(
+            hot.max_uses(&sig(2, 8, n, 10)),
+            2,
+            "an explicit cap below the floor wins"
+        );
+        assert_eq!(cold.max_uses(&sig(2, 8, n, 10)), 2);
+        assert_eq!(cold.max_uses(&sig(0, 0, n, 10)), 1);
+    }
+
+    #[test]
     fn ready_publication_tracks_claim_and_cross_thread_disposal() {
         let targets = rt_sched::WarmTargets::new();
         rt_sched::set_machine_rank(Some(3));

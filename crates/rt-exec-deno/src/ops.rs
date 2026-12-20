@@ -9,8 +9,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use deno_core::serde_v8::ToJsBuffer;
-use deno_core::{op2, v8, JsBuffer, OpState, Resource, ResourceId};
+use deno_core::convert::OptionNull;
+use deno_core::{op2, v8, CancelFuture, CancelHandle, JsBuffer, OpState, Resource, ResourceId, ToV8};
 use deno_error::JsErrorBox;
 use futures_util::StreamExt;
 use rt_host::{CallError, EnqueueOpts, HostError, HostHandle, Request, Response};
@@ -58,6 +58,171 @@ pub struct TaskOps {
     pub max_stream: u64,
     /// Facades cached for this task only (see [`crate::fast_ops::Handles`]).
     pub handles: crate::fast_ops::Handles,
+}
+
+/// A multiplexed isolate (`mux.rs`): several requests share it, each with its own [`TaskOps`].
+/// The running request is named by `current`, which the guest's op wrappers set (`op_rt_ctx`)
+/// from the request id kept in the async context (V8 continuation-preserved data, so it follows
+/// promises, timers and host-op continuations). An id that is not in `reqs` (a finished or
+/// cancelled request's leftover callback, or no request) gets no task context at all: its ops
+/// fail with `no_task_context`, never another request's state.
+pub struct MuxState {
+    /// Secret of this lane: only the executor's dispatch script knows it, so guest code cannot
+    /// start a request of its own (`op_rt_mux_check`).
+    pub token: String,
+    pub current: u32,
+    pub reqs: std::collections::HashMap<u32, TaskOps>,
+}
+
+/// The [`TaskOps`] of the request the running op belongs to (serial isolates: the task's).
+pub fn task_ops(state: &OpState) -> Option<&TaskOps> {
+    match state.try_borrow::<MuxState>() {
+        Some(m) => m.reqs.get(&m.current),
+        None => state.try_borrow::<TaskOps>(),
+    }
+}
+
+pub fn task_ops_mut(state: &mut OpState) -> Option<&mut TaskOps> {
+    if state.has::<MuxState>() {
+        let m = state.borrow_mut::<MuxState>();
+        let id = m.current;
+        return m.reqs.get_mut(&id);
+    }
+    state.try_borrow_mut::<TaskOps>()
+}
+
+/// Guest op wrappers: the request id of the running continuation (0 = none).
+#[op2(fast)]
+pub fn op_rt_ctx(state: &mut OpState, #[smi] id: u32) {
+    if let Some(m) = state.try_borrow_mut::<MuxState>() {
+        m.current = if id != 0 && m.reqs.contains_key(&id) { id } else { 0 };
+    }
+}
+
+/// Whether `token` is this isolate's lane secret (an isolate that is not multiplexed has none).
+#[op2(fast)]
+pub fn op_rt_mux_check(state: &mut OpState, #[string] token: &str, #[smi] id: u32) -> bool {
+    state
+        .try_borrow::<MuxState>()
+        .is_some_and(|m| m.token == token && id != 0 && m.reqs.contains_key(&id))
+}
+
+/// Resource ownership is separate from `MuxState` so the serial path needs no allocation.
+#[derive(Default)]
+struct MuxResources(std::collections::HashMap<ResourceId, u32>);
+
+/// Capture before an async operation; never read `current` again after an await.
+pub fn resource_scope(state: &OpState) -> Result<Option<u32>, JsErrorBox> {
+    match state.try_borrow::<MuxState>() {
+        Some(m) if m.current != 0 && m.reqs.contains_key(&m.current) => Ok(Some(m.current)),
+        Some(_) => Err(code_err("no_task_context")),
+        None => Ok(None),
+    }
+}
+
+pub fn add_scoped_resource<R: Resource>(
+    state: &mut OpState,
+    scope: Option<u32>,
+    resource: R,
+) -> Result<ResourceId, JsErrorBox> {
+    if let Some(id) = scope {
+        if !state.try_borrow::<MuxState>().is_some_and(|m| m.reqs.contains_key(&id)) {
+            Rc::new(resource).close();
+            return Err(code_err("no_task_context"));
+        }
+        if !state.has::<MuxResources>() {
+            state.put(MuxResources::default());
+        }
+        let rid = state.resource_table.add(resource);
+        state.borrow_mut::<MuxResources>().0.insert(rid, id);
+        Ok(rid)
+    } else if state.has::<MuxState>() {
+        Rc::new(resource).close();
+        Err(code_err("no_task_context"))
+    } else {
+        Ok(state.resource_table.add(resource))
+    }
+}
+
+fn check_resource_scope(state: &OpState, rid: ResourceId) -> Result<(), JsErrorBox> {
+    if let Some(id) = resource_scope(state)? {
+        if state.try_borrow::<MuxResources>().and_then(|r| r.0.get(&rid)) != Some(&id) {
+            return Err(code_err("bad_resource"));
+        }
+    }
+    Ok(())
+}
+
+pub fn get_scoped_resource<R: Resource>(state: &OpState, rid: ResourceId) -> Result<Rc<R>, JsErrorBox> {
+    check_resource_scope(state, rid)?;
+    state.resource_table.get::<R>(rid).map_err(|_| code_err("bad_resource"))
+}
+
+pub fn take_scoped_resource<R: Resource>(state: &mut OpState, rid: ResourceId) -> Result<Rc<R>, JsErrorBox> {
+    check_resource_scope(state, rid)?;
+    let res = state
+        .resource_table
+        .take::<R>(rid)
+        .map_err(|_| code_err("bad_resource"))?;
+    if let Some(owners) = state.try_borrow_mut::<MuxResources>() {
+        owners.0.remove(&rid);
+    }
+    Ok(res)
+}
+
+/// Keep ownership registered across finalization so request cleanup can still cancel it.
+/// `begin` claims exclusive finalization synchronously; a rejected duplicate leaves the owner intact.
+pub async fn finalize_scoped_resource<R, F, Fut>(
+    state: Rc<RefCell<OpState>>,
+    rid: ResourceId,
+    begin: F,
+) -> Result<(), JsErrorBox>
+where
+    R: Resource,
+    F: FnOnce(Rc<R>) -> Result<Fut, JsErrorBox>,
+    Fut: Future<Output = Result<(), JsErrorBox>>,
+{
+    let resource = get_scoped_resource::<R>(&state.borrow(), rid)?;
+    let pending = begin(resource.clone())?;
+    let result = pending.await;
+    // The continuation's ambient current request may now be a sibling. Match the actual
+    // resource instead; cancellation may already have removed it while this future waited.
+    let mut state = state.borrow_mut();
+    if state
+        .resource_table
+        .get::<R>(rid)
+        .is_ok_and(|r| Rc::ptr_eq(&r, &resource))
+    {
+        let resource = state.resource_table.take::<R>(rid).expect("matched resource");
+        if let Some(owners) = state.try_borrow_mut::<MuxResources>() {
+            owners.0.remove(&rid);
+        }
+        resource.close();
+    }
+    result
+}
+
+/// Called by the lane after JS completion or cancellation. Never closes a sibling's resources.
+pub fn cleanup_mux_request(state: &mut OpState, id: u32) -> Option<TaskOps> {
+    let task = state.try_borrow_mut::<MuxState>()?.reqs.remove(&id);
+    if state.borrow::<MuxState>().current == id {
+        state.borrow_mut::<MuxState>().current = 0;
+    }
+    let owned: Vec<_> = state
+        .try_borrow::<MuxResources>()
+        .map(|r| {
+            r.0.iter()
+                .filter_map(|(&rid, &owner)| (owner == id).then_some(rid))
+                .collect()
+        })
+        .unwrap_or_default();
+    for rid in owned {
+        state.borrow_mut::<MuxResources>().0.remove(&rid);
+        if let Ok(resource) = state.resource_table.take_any(rid) {
+            resource.close();
+        }
+    }
+    task
 }
 
 fn host_of(state: &Rc<RefCell<OpState>>) -> Result<HostHandle, JsErrorBox> {
@@ -360,9 +525,7 @@ pub fn op_rt_fail<'a>(scope: &mut v8::PinScope<'a, '_>, state: Rc<RefCell<OpStat
 pub async fn op_rt_resp_chunk(state: Rc<RefCell<OpState>>, #[buffer] chunk: JsBuffer) -> Result<(), JsErrorBox> {
     let (sender, over, limit) = {
         let mut s = state.borrow_mut();
-        let t = s
-            .try_borrow_mut::<TaskOps>()
-            .ok_or_else(|| code_err("no_task_context"))?;
+        let t = task_ops_mut(&mut s).ok_or_else(|| code_err("no_task_context"))?;
         let over = chunk.len() as u64 > t.max_stream.saturating_sub(t.streamed);
         if over {
             t.host.log(LogLevel::Error, "response_too_large".into());
@@ -676,6 +839,23 @@ pub struct AssetOut {
     data: JsBytes,
 }
 
+impl<'a> ToV8<'a> for AssetOut {
+    type Error = JsErrorBox;
+    fn to_v8<'i>(self, scope: &mut v8::PinScope<'a, 'i>) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let path = js_string(scope, &self.path)?;
+        let content_type = js_string(scope, &self.content_type)?;
+        let data = self.data.to_v8(scope)?;
+        js_object(
+            scope,
+            vec![("path", path), ("contentType", content_type), ("data", data)],
+        )
+    }
+}
+
+fn account_of(state: &Rc<RefCell<OpState>>) -> Option<Arc<MemAccount>> {
+    state.borrow().try_borrow::<Arc<MemAccount>>().cloned()
+}
+
 /// `std:assets`: a file of the task's own service version (`null` when absent).
 #[op2]
 pub async fn op_rt_assets_get(
@@ -684,30 +864,32 @@ pub async fn op_rt_assets_get(
     exact: bool,
 ) -> Result<OptionNull<AssetOut>, JsErrorBox> {
     let host = host_of(&state)?;
-    Ok(host
-        .asset_get(&path, exact)
-        .await
-        .map_err(host_err)?
-        .map(|(e, data)| AssetOut {
+    let account = account_of(&state);
+    Ok(OptionNull(host.asset_get(&path, exact).await.map_err(host_err)?.map(
+        |(e, data)| AssetOut {
             path: e.path,
             content_type: e.content_type,
-            data: ToJsBuffer::from(data.to_vec()),
-        }))
+            data: JsBytes::new(data, account),
+        },
+    )))
 }
 
 #[op2]
 pub async fn op_rt_body_read(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
-) -> Result<Option<ToJsBuffer>, JsErrorBox> {
-    let res = state
-        .borrow()
-        .resource_table
-        .get::<BodyRes>(rid)
-        .map_err(|_| code_err("bad_resource"))?;
-    let mut body = res.body.lock().await;
-    match body.next().await {
-        None => Ok(None),
+) -> Result<OptionNull<JsBytes>, JsErrorBox> {
+    let account = account_of(&state);
+    let res = get_scoped_resource::<BodyRes>(&state.borrow(), rid)?;
+    let next = async {
+        let mut body = res.body.lock().await;
+        body.next().await
+    }
+    .or_cancel(res.cancel.clone())
+    .await
+    .map_err(|_| code_err("body_closed"))?;
+    match next {
+        None => Ok(OptionNull(None)),
         Some(Ok(chunk)) => {
             let read = res.read.get().saturating_add(chunk.len() as u64);
             res.read.set(read);
@@ -824,10 +1006,15 @@ fn tag_name(t: ValueTag) -> &'static str {
 }
 
 #[op2]
-#[serde]
-pub async fn op_rt_kv_get(state: Rc<RefCell<OpState>>, #[string] key: String) -> Result<Option<KvOut>, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
-    Ok(kv.get(key.as_bytes()).await.map_err(host_err)?.map(kv_out))
+pub async fn op_rt_kv_get(state: Rc<RefCell<OpState>>, #[string] key: String) -> Result<OptionNull<KvOut>, JsErrorBox> {
+    let kv = scoped_kv(&state)?;
+    let account = account_of(&state);
+    Ok(OptionNull(
+        kv.get(key.as_bytes())
+            .await
+            .map_err(host_err)?
+            .map(|v| kv_out(v, &account)),
+    ))
 }
 
 #[op2]
@@ -1068,9 +1255,15 @@ pub async fn op_rt_sql_begin(state: Rc<RefCell<OpState>>) -> Result<ResourceId, 
     let scope = resource_scope(&state.borrow())?;
     let sql = scoped_sql(&state)?;
     let tx = sql.begin().await.map_err(host_err)?;
-    Ok(state.borrow_mut().resource_table.add(SqlTxRes {
-        tx: Mutex::new(Some(tx)),
-    }))
+    add_scoped_resource(
+        &mut state.borrow_mut(),
+        scope,
+        SqlTxRes {
+            tx: Mutex::new(Some(tx)),
+            cancel: CancelHandle::new_rc(),
+            finalizing: Cell::new(false),
+        },
+    )
 }
 
 #[op2]
@@ -1080,17 +1273,45 @@ pub async fn op_rt_sql_tx_execute(
     #[string] sql: String,
     #[scoped] args: ArgsV8,
 ) -> Result<SqlResultV8, JsErrorBox> {
-    let res = state
-        .borrow()
-        .resource_table
-        .get::<SqlTxRes>(rid)
-        .map_err(|_| code_err("bad_resource"))?;
-    let mut guard = res.tx.lock().await;
-    let tx = guard.as_mut().ok_or_else(|| code_err("transaction_finished"))?;
-    tx.execute(SqlStatement { sql, args: args.0 })
+    let res = get_scoped_resource::<SqlTxRes>(&state.borrow(), rid)?;
+    if res.finalizing.get() {
+        return Err(code_err("transaction_finished"));
+    }
+    async {
+        let mut guard = res.tx.lock().await;
+        let tx = guard.as_mut().ok_or_else(|| code_err("transaction_finished"))?;
+        tx.execute(SqlStatement { sql, args: args.0 })
+            .await
+            .map(SqlResultV8)
+            .map_err(|e| host_err(HostError::from(e)))
+    }
+    .or_cancel(res.cancel.clone())
+    .await
+    .map_err(|_| code_err("transaction_finished"))?
+}
+
+fn begin_sql_finalization(
+    res: Rc<SqlTxRes>,
+    commit: bool,
+) -> Result<impl Future<Output = Result<(), JsErrorBox>>, JsErrorBox> {
+    if res.finalizing.replace(true) {
+        return Err(code_err("transaction_finished"));
+    }
+    Ok(async move {
+        async {
+            let tx = res
+                .tx
+                .lock()
+                .await
+                .take()
+                .ok_or_else(|| code_err("transaction_finished"))?;
+            let r = if commit { tx.commit().await } else { tx.rollback().await };
+            r.map_err(|e| host_err(HostError::from(e)))
+        }
+        .or_cancel(res.cancel.clone())
         .await
-        .map(SqlResultV8)
-        .map_err(|e| host_err(HostError::from(e)))
+        .map_err(|_| code_err("transaction_finished"))?
+    })
 }
 
 #[op2]
@@ -1207,10 +1428,18 @@ pub fn op_rt_blob_put_begin(
     let blob = host.blob();
     let (sender, body) = rt_types::body_channel(4);
     let task = tokio::task::spawn_local(async move { blob.put(&key, body, content_type).await });
-    Ok(state.resource_table.add(BlobPutRes {
-        tx: RefCell::new(Some(sender)),
-        task: RefCell::new(Some(task)),
-    }))
+    let abort = task.abort_handle();
+    add_scoped_resource(
+        state,
+        scope,
+        BlobPutRes {
+            tx: RefCell::new(Some(sender)),
+            task: RefCell::new(Some(task)),
+            abort,
+            cancel: CancelHandle::new_rc(),
+            finalizing: Cell::new(false),
+        },
+    )
 }
 
 #[op2]
@@ -1225,6 +1454,33 @@ pub async fn op_rt_blob_put_write(
         .send(Bytes::copy_from_slice(&chunk))
         .await
         .map_err(|_| code_err("storage_error"))
+}
+
+fn begin_blob_finalization(
+    res: Rc<BlobPutRes>,
+    commit: bool,
+) -> Result<impl Future<Output = Result<(), JsErrorBox>>, JsErrorBox> {
+    if res.finalizing.replace(true) {
+        return Err(code_err("blob_put_finished"));
+    }
+    Ok(async move {
+        async {
+            let sender = res.tx.borrow_mut().take();
+            if let Some(s) = sender.filter(|_| !commit) {
+                s.abort(BodyError::Aborted("cancelled".into())).await;
+            }
+            let task = res.task.borrow_mut().take();
+            let Some(task) = task else { return Ok(()) };
+            match task.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(host_err(e)),
+                Err(_) => Err(code_err("storage_error")),
+            }
+        }
+        .or_cancel(res.cancel.clone())
+        .await
+        .map_err(|_| code_err("blob_put_finished"))?
+    })
 }
 
 #[op2]
@@ -1445,6 +1701,94 @@ pub async fn op_rt_schedule_list(
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct CommitProbe(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl SqlTx for CommitProbe {
+        async fn execute(&mut self, _statement: SqlStatement) -> rt_store::Result<rt_store::SqlResult> {
+            unreachable!("this regression exercises finalization, not execution")
+        }
+
+        async fn commit(self: Box<Self>) -> rt_store::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn rollback(self: Box<Self>) -> rt_store::Result<()> {
+            self.0.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_sql_finalization_cannot_commit_after_waiting_for_the_transaction_lock() {
+        for commit in [true, false] {
+            let finalized = Arc::new(AtomicBool::new(false));
+            let resource = Rc::new(SqlTxRes {
+                tx: Mutex::new(Some(Box::new(CommitProbe(finalized.clone())))),
+                cancel: CancelHandle::new_rc(),
+                finalizing: Cell::new(false),
+            });
+            let lock = resource.tx.lock().await;
+            let mut pending = Box::pin(begin_sql_finalization(resource.clone(), commit).unwrap());
+            assert!(futures_util::poll!(pending.as_mut()).is_pending());
+            resource.clone().close();
+            drop(lock);
+            assert!(pending.await.is_err());
+            assert!(
+                !finalized.load(Ordering::SeqCst),
+                "canceled finalization must not start commit or rollback when its lock becomes available"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn canceled_blob_finalization_aborts_upload_after_the_join_handle_has_moved() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                struct NotifyDrop(Option<oneshot::Sender<()>>);
+                impl Drop for NotifyDrop {
+                    fn drop(&mut self) {
+                        if let Some(sender) = self.0.take() {
+                            let _ = sender.send(());
+                        }
+                    }
+                }
+                let committed = Rc::new(Cell::new(false));
+                let upload_committed = committed.clone();
+                let (started_tx, started_rx) = oneshot::channel();
+                let (release_tx, release_rx) = oneshot::channel();
+                let (dropped_tx, dropped_rx) = oneshot::channel();
+                let task = tokio::task::spawn_local(async move {
+                    let _drop = NotifyDrop(Some(dropped_tx));
+                    let _ = started_tx.send(());
+                    let _ = release_rx.await;
+                    upload_committed.set(true);
+                    futures_util::future::pending::<Result<BlobMeta, HostError>>().await
+                });
+                let abort = task.abort_handle();
+                let resource = Rc::new(BlobPutRes {
+                    tx: RefCell::new(None),
+                    task: RefCell::new(Some(task)),
+                    abort,
+                    cancel: CancelHandle::new_rc(),
+                    finalizing: Cell::new(false),
+                });
+                let mut pending = Box::pin(begin_blob_finalization(resource.clone(), true).unwrap());
+                assert!(futures_util::poll!(pending.as_mut()).is_pending());
+                assert!(resource.task.borrow().is_none(), "finalizer owns the JoinHandle now");
+                started_rx.await.unwrap();
+                resource.clone().close();
+                let _ = release_tx.send(());
+                assert!(pending.await.is_err());
+                dropped_rx
+                    .await
+                    .expect("canceling the owner must drop the pending upload task");
+                assert!(!committed.get(), "aborted upload must not resume its commit step");
+            })
+            .await;
+    }
 
     fn req(url: &str, rpc: bool) -> HttpReq {
         serde_json::from_value(serde_json::json!({

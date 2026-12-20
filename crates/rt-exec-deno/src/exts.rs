@@ -19,12 +19,13 @@ use crate::fast_ops::{op_rt_env_get, op_rt_secret_get};
 use crate::ops::{
     op_rt_assets_get, op_rt_blob_delete, op_rt_blob_get, op_rt_blob_head, op_rt_blob_list, op_rt_blob_put_begin,
     op_rt_blob_put_end, op_rt_blob_put_write, op_rt_body_close, op_rt_body_read, op_rt_call, op_rt_call_object,
-    op_rt_enqueue, op_rt_env_all, op_rt_env_get, op_rt_fail, op_rt_fetch, op_rt_kv_cas, op_rt_kv_delete,
-    op_rt_kv_expire, op_rt_kv_get, op_rt_kv_get_many, op_rt_kv_incr, op_rt_kv_list, op_rt_kv_set, op_rt_kv_ttl,
-    op_rt_lock_acquire, op_rt_lock_release, op_rt_log, op_rt_log_fields, op_rt_mem_admit, op_rt_now, op_rt_perf_now,
-    op_rt_platform_fetch, op_rt_resp_abort, op_rt_resp_chunk, op_rt_resp_end, op_rt_respond, op_rt_schedule_after,
-    op_rt_schedule_at, op_rt_schedule_cancel, op_rt_schedule_list, op_rt_sdk_invoke, op_rt_secret_get, op_rt_sql_batch,
-    op_rt_sql_begin, op_rt_sql_execute, op_rt_sql_tx_end, op_rt_sql_tx_execute, op_rt_wasm_track,
+    op_rt_ctx, op_rt_enqueue, op_rt_env_all, op_rt_fail, op_rt_fetch, op_rt_kv_cas, op_rt_kv_delete,
+    op_rt_kv_delete_many, op_rt_kv_expire, op_rt_kv_get, op_rt_kv_get_many, op_rt_kv_incr, op_rt_kv_list, op_rt_kv_set,
+    op_rt_kv_set_many, op_rt_kv_ttl, op_rt_lock_acquire, op_rt_lock_release, op_rt_log, op_rt_log_fields,
+    op_rt_mem_admit, op_rt_mux_check, op_rt_now, op_rt_perf_now, op_rt_platform_fetch, op_rt_resp_abort,
+    op_rt_resp_chunk, op_rt_resp_end, op_rt_respond, op_rt_schedule_after, op_rt_schedule_at, op_rt_schedule_cancel,
+    op_rt_schedule_list, op_rt_sdk_invoke, op_rt_sql_batch, op_rt_sql_begin, op_rt_sql_execute, op_rt_sql_tx_end,
+    op_rt_sql_tx_execute, op_rt_wasm_track,
 };
 use crate::ops_durable::{
     op_rt_alarm_get, op_rt_alarm_set, op_rt_storage_delete, op_rt_storage_delete_all, op_rt_storage_get,

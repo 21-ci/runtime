@@ -246,6 +246,42 @@ mod tests {
 
     use super::*;
 
+    fn bundle_of(sources: &[(&str, ModuleKind, &str)]) -> Bundle {
+        let mut b = Bundle::new("file:///main.js", HandlerForm::A, None);
+        b.compat_flags.push("service_snapshot".into());
+        for (spec, kind, source) in sources {
+            b.modules.push(BundleModule {
+                specifier: (*spec).into(),
+                kind: *kind,
+                source: (*source).into(),
+                source_map: None,
+            });
+        }
+        b
+    }
+
+    #[test]
+    fn only_an_opted_in_single_self_contained_module_gets_a_service_snapshot() {
+        let js = ModuleKind::Js;
+        let mut not_opted_in = bundle_of(&[("file:///main.js", js, "export default () => 1;")]);
+        not_opted_in.compat_flags.clear();
+        assert!(snapshot_source(&not_opted_in).is_none());
+        assert!(snapshot_source(&bundle_of(&[(
+            "file:///main.js",
+            js,
+            "globalThis.x = 1; export default () => 1;"
+        )]))
+        .is_some());
+        assert!(snapshot_source(&bundle_of(&[("file:///main.js", js, "import './a.js';")])).is_none());
+        assert!(snapshot_source(&bundle_of(&[("file:///main.js", js, "Deno.env.get('A')")])).is_none());
+        assert!(snapshot_source(&bundle_of(&[
+            ("file:///main.js", js, "export {}"),
+            ("file:///a.js", js, "export {}")
+        ]))
+        .is_none());
+        assert!(snapshot_source(&bundle_of(&[("file:///d.json", ModuleKind::Json, "{}")])).is_none());
+    }
+
     /// Pending once, waking itself from another thread the way a timer would.
     struct PendOnce(bool);
 

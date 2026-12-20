@@ -40,6 +40,34 @@ impl DenoPrepared {
                 .any(|m| m.source.contains("Deno") || m.source.contains("std:secrets"))
         })
     }
+
+    /// Conservative routing hint for code with isolate-owned connection, durable or streaming
+    /// state. This is not an authorization boundary: ops also deny serial-only capabilities or
+    /// enforce request ownership of resources, including for computed imports and raw op calls.
+    pub fn mux_safe(&self) -> bool {
+        *self.mux_safe.get_or_init(|| {
+            const SERIAL_ONLY: &[&str] = &[
+                "std:sqlite",
+                "bun:sqlite",
+                "std:durable",
+                "std:sockets",
+                "cloudflare:sockets",
+                "node:net",
+                "node:tls",
+                "node:stream",
+                "std:stream",
+                "WebSocket",
+                "ReadableStream",
+                "WritableStream",
+                "TransformStream",
+            ];
+            !self
+                .bundle
+                .modules
+                .iter()
+                .any(|m| SERIAL_ONLY.iter().any(|capability| m.source.contains(capability)))
+        })
+    }
 }
 
 /// Fingerprint of the V8 build and flags: part of every `PreparedKey`, so artifacts compiled
