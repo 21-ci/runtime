@@ -490,6 +490,13 @@
   "deno": {
     "help": "Deno executor configuration",
     "keys": {
+      "multiplex_max": {
+        "type": "int",
+        "default": 1,
+        "min": 1,
+        "help": "Maximum concurrent requests per service isolate (1 disables multiplexing)",
+        "profile_scoped": false
+      },
       "isolate_base_mb": {
         "type": "int",
         "default": 4,

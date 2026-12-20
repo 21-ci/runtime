@@ -154,6 +154,11 @@ sql_cache_mb = 512
 blob_cache_mb = 512
 sql_budget_ms = 1000
 
+durability = "normal"
+sql_stmt_cache = 64
+sql_group_max_jobs = 256
+sql_group_window_us = 1000
+
 [s3]
 endpoint = ""
 bucket = ""
