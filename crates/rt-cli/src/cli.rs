@@ -2109,10 +2109,36 @@ pub enum NodeCmd {
     },
     /// Stop taking new work and drain
     Drain,
+    /// Per-engine CPU-core limits and on/off state (operator); no subcommand lists them
+    Engines {
+        #[command(subcommand)]
+        cmd: Option<NodeEnginesCmd>,
+    },
     /// Live node configuration
     Config {
         #[command(subcommand)]
         cmd: NodeConfigCmd,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum NodeEnginesCmd {
+    /// Cap an engine's CPU: fractional cores (0 = fully disabled) or `none` for unlimited
+    Limit {
+        #[arg(value_enum)]
+        engine: RuntimeArg,
+        #[arg(value_name = "CORES|none")]
+        cores: String,
+    },
+    /// Stop new work on an engine (running work finishes); the core limit is kept
+    Disable {
+        #[arg(value_enum)]
+        engine: RuntimeArg,
+    },
+    /// Resume an engine; the core limit is kept
+    Enable {
+        #[arg(value_enum)]
+        engine: RuntimeArg,
     },
 }
 

@@ -146,11 +146,20 @@ async fn run_build(deps: Arc<BuildDeps>, spec: TaskSpec, cx: ExecCx) -> Outcome 
         deadline: cx.deadline,
         compat_flags,
     };
-    let built = deps.builder.build(&req, &mut bcx).await;
+    let engine_present = crate::engines::available(key.kind);
+    let built = if engine_present {
+        Some(deps.builder.build(&req, &mut bcx).await)
+    } else {
+        None
+    };
     // (lock digest, bundle digest) of a build whose artifact is stored and loads.
     type Digests = (Option<rt_types::Digest>, Option<rt_types::Digest>);
     let result: Result<Digests, BuildFailure> = match built {
-        Ok(art) => {
+        None => Err(BuildFailure::new(
+            BuildFailReason::Internal,
+            crate::engines::absent_reason(key.kind),
+        )),
+        Some(Ok(art)) => {
             // Keep the lock (content-addressed: its artifact digest is the lock digest) so a
             // later rebuild of this source fetches exactly these modules.
             if let Some(lock) = &art.lock {
@@ -194,7 +203,7 @@ async fn run_build(deps: Arc<BuildDeps>, spec: TaskSpec, cx: ExecCx) -> Outcome 
             }
             res
         }
-        Err(f) => Err(f),
+        Some(Err(f)) => Err(f),
     };
     let elapsed = started.elapsed();
     deps.metrics

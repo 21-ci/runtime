@@ -47,7 +47,8 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "migrations_from_source"
         | "version_is_live"
         | "assets_incomplete"
-        | "apply_partial" => StatusCode::CONFLICT,
+        | "apply_partial"
+        | "engine_unavailable" => StatusCode::CONFLICT,
         "upload_expired" => StatusCode::GONE,
         "egress_port_not_allowed" => StatusCode::FORBIDDEN,
         "assets_rules_invalid"

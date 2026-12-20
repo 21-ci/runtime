@@ -829,6 +829,8 @@ pub struct ApiState {
     pub dns: Arc<dyn DnsControl>,
     /// Multi-node cluster control (`cluster.rs`); [`SingleNodeCluster`] until `rt-server` wires one.
     pub cluster: Arc<dyn ClusterControl>,
+    /// Per-engine CPU-core limits and on/off state (`engine_policy.rs`), persisted.
+    pub engine_policy: Arc<crate::engine_policy::EnginePolicyStore>,
 }
 
 #[cfg(test)]

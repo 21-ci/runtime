@@ -4213,6 +4213,7 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         description = "Self-hosted functions runtime: management API."),
     paths(
         node_status, node_config_get, node_config_put, node_drain, node_scheduler, node_cache,
+        crate::engine_policy::engines_get, crate::engine_policy::engine_put,
         node_series, node_stats, node_events, crate::health::node_ready,
         crate::cluster::cluster_get, crate::cluster::cluster_create, crate::cluster::cluster_join,
         crate::cluster::cluster_leave, crate::cluster::nodes_list, crate::cluster::nodes_patch,
@@ -4263,7 +4264,8 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::sockets::ClosedView, NodeSockets,
         crate::sdks::PublishSdkBody, crate::sdks::SdkReleaseView, crate::sdks::SdkChannelView, crate::sdks::SdkView,
         crate::sdks::SetChannelBody, crate::sdks::SdkGrantBody, crate::sdks::SdkGrantView, crate::sdks::EffectiveSdkView,
-        ErrorEnvelope, ErrorBody, NodeConfigUpdate, NodeStatus, NodeConfigApplied, VersionInfo, PlanView, MeView,
+        ErrorEnvelope, ErrorBody, crate::engine_policy::EngineView, crate::engine_policy::EnginesView,
+        crate::engine_policy::EngineUpdate, NodeConfigUpdate, NodeStatus, NodeConfigApplied, VersionInfo, PlanView, MeView,
         CreateTenantBody, PatchTenantBody, TenantView, TenantPage, UsageView,
         CreateKeyBody, CreateTokenBody, KeyView, KeyCreated,
         CreateProjectBody, CreateEnvironmentBody, PatchProjectBody, ProjectView, ProjectPage, EnvironmentsView, LimitsView, QuotaView, TenantUsageView, UsageQuotas,

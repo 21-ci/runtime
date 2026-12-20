@@ -346,6 +346,9 @@ pub async fn node() -> TestNode {
         tls: Arc::new(crate::state::NoTls),
         dns: Arc::new(crate::state::NoDns),
         cluster: Arc::new(crate::state::SingleNodeCluster),
+        engine_policy: crate::engine_policy::EnginePolicyStore::in_memory(Arc::new(
+            crate::engine_policy::NoEnforcement { cores: 4.0 },
+        )),
     };
     TestNode {
         dir,

@@ -10,8 +10,21 @@ use rt_server::{start, Cli, Command, NodeSignal, NodeSignals, RunningServer};
 #[global_allocator]
 static GLOBAL: MiMalloc = MiMalloc;
 
+fn main() -> anyhow::Result<()> {
+    // Service-snapshot build/probe child (`rt-exec-deno::service_snapshot`): re-executed by the
+    // server itself, it must not parse flags, read config, or start anything else.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    #[cfg(feature = "deno")]
+    if let Some(code) = rt_exec_deno::service_snapshot::child_main(&args) {
+        std::process::exit(code);
+    }
+    #[cfg(not(feature = "deno"))]
+    let _ = &args;
+    server_main()
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
+async fn server_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
     // The OpenAPI document needs neither configuration nor tracing.

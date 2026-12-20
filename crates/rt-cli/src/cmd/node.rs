@@ -4,7 +4,7 @@ use reqwest::Method;
 use serde_json::{json, Map, Value};
 
 use super::{cell, parse_json_arg, split_pair, App};
-use crate::cli::{NodeCmd, NodeConfigCmd};
+use crate::cli::{NodeCmd, NodeConfigCmd, NodeEnginesCmd, RuntimeArg};
 use crate::error::{CliError, Result};
 use crate::fmt;
 
@@ -29,6 +29,7 @@ fn rows_or_json(app: &App, s: &Value, key: &str, cols: &[&str]) {
 
 pub fn run(app: &App, cmd: &NodeCmd) -> Result<()> {
     match cmd {
+        NodeCmd::Engines { cmd } => engines(app, cmd)?,
         NodeCmd::Status => {
             let s = app.client()?.get("/v1/node/status", &[])?;
             if app.json {
@@ -398,5 +399,15 @@ mod tests {
         assert!(config_body(&["mystery=1".into()]).is_err());
         assert!(config_body(&["rate_limit.rps=fast".into()]).is_err());
         assert!(config_body(&["rate_limit=3".into()]).is_err());
+    }
+
+    #[test]
+    fn engine_limit_takes_fractional_cores_zero_or_none() {
+        assert_eq!(parse_cores("0.5").unwrap(), json!(0.5));
+        assert_eq!(parse_cores("0").unwrap(), json!(0.0));
+        assert_eq!(parse_cores("none").unwrap(), Value::Null);
+        assert!(parse_cores("-1").is_err());
+        assert!(parse_cores("nan").is_err());
+        assert!(parse_cores("many").is_err());
     }
 }

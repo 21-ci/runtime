@@ -23,6 +23,13 @@ path = "src/lib.rs"
 name = "rt"
 path = "src/main.rs"
 
+[features]
+# Engines linked into the binary. `cargo build -p rt-server --no-default-features --features deno`
+# (or `wasm`) drops the other engine's crate and its build.rs entirely; at least one is required.
+default = ["deno", "wasm"]
+deno = ["dep:rt-exec-deno"]
+wasm = ["dep:rt-exec-wasm", "dep:wasmtime"]
+
 [dependencies]
 rt-types.workspace = true
 rt-config.workspace = true
@@ -36,8 +43,9 @@ rt-cache.workspace = true
 rt-host.workspace = true
 rt-build.workspace = true
 rt-backup.workspace = true
-rt-exec-deno.workspace = true
-rt-exec-wasm.workspace = true
+rt-exec-deno = { workspace = true, optional = true }
+rt-exec-wasm = { workspace = true, optional = true }
+wasmtime = { workspace = true, optional = true }
 rt-triggers.workspace = true
 rt-api.workspace = true
 rt-tls.workspace = true

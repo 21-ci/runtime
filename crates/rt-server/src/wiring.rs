@@ -34,11 +34,6 @@ use rt_api::{
 use rt_build::{DefaultBuilder, DefaultResolver, FetcherConfig, GuardedFetcher, ResolverConfig, UploadLimits};
 use rt_cache::{CacheSettings, PreparedCache, T2Store, TamperSink, WTinyLfu};
 use rt_config::{Config, LoadOptions, NodeSecrets};
-use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, DenoMigrationBridge, V8CodeCacheProducer};
-use rt_exec_wasm::{
-    build_engine, publish_pool_slots, EpochTicker, IdleSlots, PoolSizing, WasmEngineConfig, WasmExecutor, WasmLoader,
-    WasmPrecompiler, EPOCH_TICK,
-};
 use rt_host::{
     AppendEntry, AppendedOut, PublishOpts, PublishOut, PubsubBus, ReadOpts, ReadPage, Reply, RequestOpts, StreamBus,
     TopicInfo,
@@ -1080,7 +1075,7 @@ struct Inner {
     /// The passes of the periodic jobs in `background`, for [`RunningServer::run_periodic_for_test`].
     periodic: Vec<PeriodicPass>,
     api: ApiState,
-    _ticker: EpochTicker,
+    _wasm_rt: WasmRt,
 }
 
 /// A running node.
@@ -1726,6 +1721,13 @@ pub async fn start_with(
     dc.readers_per_db = cfg.storage.readers_per_db as usize;
     dc.sql_cache_bytes = cfg.storage.sql_cache_mb.saturating_mul(MIB);
     dc.sql_budget = Duration::from_millis(cfg.storage.sql_budget_ms);
+    dc.durability = match cfg.storage.durability {
+        rt_config::StorageDurability::Normal => rt_store::Durability::Normal,
+        rt_config::StorageDurability::Full => rt_store::Durability::Full,
+    };
+    dc.sql_stmt_cache = cfg.storage.sql_stmt_cache as usize;
+    dc.group_max_jobs = cfg.storage.sql_group_max_jobs as usize;
+    dc.group_window_max = Duration::from_micros(u64::from(cfg.storage.sql_group_window_us));
     dc.runner = blocking.clone();
     dc.directory = Some(policy.clone());
     // Concrete handle kept for the maintenance loop (expired-KV sweep).
@@ -1846,33 +1848,10 @@ pub async fn start_with(
 
     // 6. engines and caches
     let machines = cfg.resolve_processors(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
-    let dcfg = DenoExecutorConfig::from_config(&cfg).with_budget(budget.bytes, machines);
-    rt_exec_deno::init_v8_once(&dcfg);
-    let deno_fp = rt_exec_deno::engine_fingerprint(&dcfg.v8_flags);
-    let max_memory = u64::from(
-        cfg.plans
-            .values()
-            .map(|p| p.limits_max.memory_mb)
-            .max()
-            .unwrap_or(128)
-            .max(128),
-    ) * MIB;
-    let sizing = PoolSizing::from_budget(
-        budget.bytes / 4,
-        max_memory,
-        knobs.wasm_linear_memory_keep_resident.value,
-    )
-    .with_warm_slots(knobs.wasm_max_unused_warm_slots.value);
-    let engine = build_engine(&WasmEngineConfig {
-        pool: sizing,
-        fuel: cfg.wasm.fuel,
-    })
-    .map_err(|e| ServerError::Startup(format!("wasmtime engine: {e:#}")))?;
-    // Idle (reusable / warm) WASM instances of all Machines hold at most half the pool's slots.
-    let idle_slots = IdleSlots::for_pool(&sizing);
-    let ticker = EpochTicker::spawn(engine.clone(), EPOCH_TICK);
-    let wasm_fp = rt_exec_wasm::engine_fingerprint(&engine);
-    publish_pool_slots(&metrics, &sizing);
+    let deno_rt = DenoRt::start(&cfg, budget.bytes, machines);
+    let deno_fp = deno_rt.fp();
+    let wasm_rt = WasmRt::start(&cfg, &knobs, budget.bytes, &metrics).map_err(ServerError::Startup)?;
+    let wasm_fp = wasm_rt.fp();
 
     let t2 = Arc::new(T2Store::new(
         data_dir.join("cache"),
@@ -1916,7 +1895,7 @@ pub async fn start_with(
         disk_high_free: cfg.disk.high_free_mb * MIB,
     };
     let deno_cache = PreparedCache::new(
-        Arc::new(DenoLoader::new(t2.clone(), build_spec.clone())),
+        Arc::new(deno_loader),
         settings.clone(),
         Box::new(WTinyLfu::new(4096)),
         mem.clone(),
@@ -1924,7 +1903,7 @@ pub async fn start_with(
     );
     deno_cache.attach_t2(t2.clone());
     let wasm_cache = PreparedCache::new(
-        Arc::new(WasmLoader::new(engine.clone(), t2.clone(), build_spec.clone())),
+        Arc::new(wasm_rt.loader(t2.clone(), build_spec.clone())),
         settings,
         Box::new(WTinyLfu::new(4096)),
         mem.clone(),
@@ -1959,8 +1938,8 @@ pub async fn start_with(
         artifacts: artifacts.clone(),
         fetcher,
         resolver,
-        code_cache: Some(Arc::new(V8CodeCacheProducer::new(deno_fp))),
-        precompiler: Some(Arc::new(WasmPrecompiler::new(engine.clone(), wasm_fp))),
+        code_cache: deno_rt.code_cache(),
+        precompiler: wasm_rt.precompiler(),
         t2: t2.clone(),
         logs: log_store.clone(),
         control: control_dyn.clone(),
@@ -1984,35 +1963,11 @@ pub async fn start_with(
     // `Arc` (`Scheduler::warm_targets` returns it too).
     let warm_targets = WarmTargets::new();
     let deno_migrations = DenoMigrationBridge::default();
-    let machine_migrations = deno_migrations.clone();
-    let (host_d, metrics_d) = (host.clone(), metrics.clone());
-    let dcfg_d = dcfg.clone().with_warm_targets(warm_targets.clone());
-    let (host_w, engine_w, warm_w) = (host.clone(), engine.clone(), warm_targets.clone());
-    let (slots_w, metrics_w) = (idle_slots.clone(), metrics.clone());
-    let reuse_max_idle = cfg.wasm.reuse_max_idle as usize;
     let bd = build_deps.clone();
-    let mut sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone())
-        .warm_targets(warm_targets.clone())
-        .executor(
-            move || {
-                DenoExecutor::new(dcfg_d.clone(), host_d.clone())
-                    .with_metrics(metrics_d.clone())
-                    .with_migration_bridge(machine_migrations.clone())
-            },
-            deno_cache.clone(),
-            deno_fp,
-        )
-        .executor(
-            move || {
-                WasmExecutor::new(engine_w.clone(), host_w.clone())
-                    .with_reuse_max_idle(reuse_max_idle)
-                    .with_warm_targets(warm_w.clone())
-                    .with_idle_slots(slots_w.clone())
-                    .with_metrics(metrics_w.clone())
-            },
-            wasm_cache.clone(),
-            wasm_fp,
-        )
+    let sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone()).warm_targets(warm_targets.clone());
+    let sb = deno_rt.register(sb, &host, &metrics, &warm_targets, &deno_migrations, &deno_cache);
+    let sb = wasm_rt.register(sb, &host, &metrics, &warm_targets, &wasm_cache);
+    let mut sb = sb
         .executor(move || BuildExecutor::new(bd.clone()), Arc::new(UnitSource), 0)
         .stats(stats.clone())
         .metrics(metrics.clone())
@@ -2028,6 +1983,14 @@ pub async fn start_with(
     deno_migrations.expect_machines(scheduler.snapshot().machines.len());
     deno_cache.bind_scheduler(scheduler.clone());
     wasm_cache.bind_scheduler(scheduler.clone());
+    // Persisted operator limits apply before any work is accepted.
+    let engine_policy = rt_api::engine_policy::EnginePolicyStore::open(
+        data_dir.join("engine-policy.json"),
+        Arc::new(crate::engines::SchedulerEnforcer {
+            scheduler: scheduler.clone(),
+        }),
+    )
+    .map_err(startup("engine policy"))?;
 
     // 9. triggers
     let specs = Arc::new(Specs {
@@ -2355,6 +2318,7 @@ pub async fn start_with(
         tls: tls_status,
         dns: Arc::new(rt_api::state::NoDns),
         cluster: cluster.clone(),
+        engine_policy,
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
     // Catalog writes on the leader wait (bounded) for one follower to pull them: see `cluster`.
@@ -3098,7 +3062,7 @@ pub async fn start_with(
         background: Mutex::new(background),
         periodic,
         api: state,
-        _ticker: ticker,
+        _wasm_rt: wasm_rt,
     });
     Ok(RunningServer {
         addrs: ServerAddrs {
