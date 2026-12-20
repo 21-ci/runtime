@@ -86,7 +86,7 @@ axum = { version = "0.8.9", features = ["http2", "macros"] }
 tower = { version = "0.5.2", default-features = false, features = ["util", "limit", "timeout"] }
 tower-http = { version = "0.6.6", features = ["trace", "limit", "timeout", "cors"] }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls", "stream", "json"] }
-url = { version = "2.5.7", features = ["serde"] }
+url = { version = "2.5.9", features = ["serde"] }
 # WebSockets: the node's codec (upgraded ingress sockets, std:sockets) and the outbound client
 # (TLS through tokio-rustls, the copy reqwest already links). No permessage-deflate.
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
@@ -103,7 +103,7 @@ utoipa-scalar = { version = "0.3.0", features = ["axum"] }
 
 # --- serialization / config ------------------------------------------------
 serde = { version = "1.0.228", features = ["derive"] }
-serde_json = { version = "1.0.149", features = ["raw_value", "preserve_order"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "preserve_order"] }
 toml = "0.9.8"
 humantime = "2.3.0"
 hex = "0.4.3"
@@ -123,7 +123,7 @@ clap_complete = "4.6.0"
 mimalloc = "0.1.48"
 
 # --- storage ---------------------------------------------------------------
-rusqlite = { version = "0.40.0", features = ["bundled", "hooks", "backup", "limits", "modern_sqlite", "fallible_uint"] }
+rusqlite = { version = "0.41.0", features = ["bundled", "hooks", "backup", "limits", "modern_sqlite", "fallible_uint"] }
 
 # --- time / scheduling -----------------------------------------------------
 cron = "0.15.0"
@@ -157,9 +157,9 @@ zip = { version = "9.4.1", default-features = false, features = ["deflate"] }
 flate2 = "1.1.5"
 
 # --- WASM ------------------------------------------------------------------
-wasmtime = { version = "48.0.7", features = ["component-model", "async", "pooling-allocator"] }
-wasmtime-wasi = "48.0.7"
-wasmtime-wasi-http = "48.0.7"
+wasmtime = { version = "48.0.11", features = ["component-model", "async", "pooling-allocator"] }
+wasmtime-wasi = "48.0.11"
+wasmtime-wasi-http = "48.0.11"
 wasmparser = "0.248.0"
 
 # --- Deno (ONE release: v2.9.7, 2026-09-17; versions copied from its Cargo.toml) ---

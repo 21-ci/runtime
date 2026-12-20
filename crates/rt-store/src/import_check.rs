@@ -83,15 +83,15 @@ fn quoted(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn arm(c: &Connection) -> rusqlite::Result<()> {
+fn arm(c: &mut Connection) -> rusqlite::Result<()> {
     c.authorizer(Some(|ctx: rusqlite::hooks::AuthContext<'_>| guest_auth(&ctx)))
 }
 
-fn disarm(c: &Connection) -> rusqlite::Result<()> {
+fn disarm(c: &mut Connection) -> rusqlite::Result<()> {
     c.authorizer(None::<fn(rusqlite::hooks::AuthContext<'_>) -> rusqlite::hooks::Authorization>)
 }
 
-fn exists(c: &Connection, name: &str) -> rusqlite::Result<bool> {
+fn exists(c: &mut Connection, name: &str) -> rusqlite::Result<bool> {
     disarm(c)?;
     let n: i64 = c.query_row("SELECT count(*) FROM sqlite_master WHERE name = ?1", [name], |r| {
         r.get(0)
@@ -102,7 +102,7 @@ fn exists(c: &Connection, name: &str) -> rusqlite::Result<bool> {
 
 /// Compile what would fire a trigger, or read a view, without running it: only then does SQLite
 /// hand the bodies to the authorizer.
-fn rehearse(m: &Connection) -> Result<Option<&'static str>> {
+fn rehearse(m: &mut Connection) -> Result<Option<&'static str>> {
     disarm(m)?;
     let objects = read_objects(m)?;
     let mut targets = BTreeSet::new();
@@ -147,7 +147,7 @@ fn rehearse(m: &Connection) -> Result<Option<&'static str>> {
 
 /// Why the schema behind `c` may not be imported, if so. `c` is only read.
 pub fn schema_problem(c: &Connection) -> Result<Option<&'static str>> {
-    let m = Connection::open_in_memory()?;
+    let mut m = Connection::open_in_memory()?;
     m.execute_batch(SERVICE_DATA_BOOTSTRAP)?;
     m.execute_batch(BLOB_BOOTSTRAP)?;
     let reserved: HashMap<String, Object> = read_objects(&m)?.into_iter().map(|o| (o.name.clone(), o)).collect();
@@ -195,10 +195,10 @@ pub fn schema_problem(c: &Connection) -> Result<Option<&'static str>> {
     }
 
     set_guest_limits(&m)?;
-    arm(&m)?;
+    arm(&mut m)?;
     for (name, sql) in guest {
         // A virtual table made the shadow tables that follow it.
-        if exists(&m, &name)? {
+        if exists(&mut m, &name)? {
             continue;
         }
         let done = m.prepare(&sql).and_then(|mut st| st.raw_execute());
@@ -210,7 +210,7 @@ pub fn schema_problem(c: &Connection) -> Result<Option<&'static str>> {
             }));
         }
     }
-    rehearse(&m)
+    rehearse(&mut m)
 }
 
 #[cfg(test)]
@@ -219,9 +219,9 @@ mod tests {
 
     /// What the rehearsal alone says of `schema`: the text check in `schema_problem` would hide it.
     fn rehearsed(schema: &str) -> Option<&'static str> {
-        let m = Connection::open_in_memory().unwrap();
+        let mut m = Connection::open_in_memory().unwrap();
         m.execute_batch(schema).unwrap();
-        rehearse(&m).unwrap()
+        rehearse(&mut m).unwrap()
     }
 
     #[test]

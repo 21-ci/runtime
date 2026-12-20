@@ -848,7 +848,7 @@ fn run_prepared(
     } else {
         prep.execute(params).map_err(map_sql_err)?;
     }
-    let columns: Vec<String> = prep.column_names().into_iter().map(str::to_string).collect();
+    let columns: Vec<String> = prep.column_names().map(str::to_string).collect();
     let affected = if c.total_changes() > before { c.changes() } else { 0 };
     Ok(SqlResult {
         columns,
@@ -897,11 +897,11 @@ impl Drop for Conn {
 
 impl Conn {
     /// Wrap `c` with the guest authorizer and the statement-budget progress handler.
-    fn guarded(c: Connection, o: &OpenOpts, role: ConnRole) -> Result<Self> {
+    fn guarded(mut c: Connection, o: &OpenOpts, role: ConnRole) -> Result<Self> {
         let guest = Arc::new(AtomicBool::new(false));
         let deadline = Arc::new(AtomicU64::new(0));
         let base = Instant::now();
-        install_guards(&c, &guest, &deadline, base)?;
+        install_guards(&mut c, &guest, &deadline, base)?;
         Ok(Self {
             c,
             guest,
@@ -1006,7 +1006,7 @@ fn private_dirs(path: &Path) -> std::io::Result<()> {
 }
 
 /// Install the guest authorizer and the statement-budget progress handler.
-fn install_guards(c: &Connection, guest: &Arc<AtomicBool>, deadline: &Arc<AtomicU64>, base: Instant) -> Result<()> {
+fn install_guards(c: &mut Connection, guest: &Arc<AtomicBool>, deadline: &Arc<AtomicU64>, base: Instant) -> Result<()> {
     {
         let guest = guest.clone();
         c.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -1098,7 +1098,7 @@ const LOCAL_OPEN_BUSY: Duration = Duration::from_millis(250);
 pub(crate) fn open_rw(o: &OpenOpts, s: ServiceId, limit: DbLimit, role: ConnRole) -> Result<Conn> {
     let dir = service_dir(&o.root, s);
     private_dirs(&dir)?;
-    let c = Connection::open(dir.join("data.db"))?;
+    let mut c = Connection::open(dir.join("data.db"))?;
     tune(&c, o)?;
     if role == ConnRole::Local {
         c.busy_timeout(LOCAL_OPEN_BUSY)?;
@@ -2799,7 +2799,7 @@ impl Shared {
         run_job(&self.cfg.runner, self.tenant_of(s), move || {
             let _held = (permit, slot);
             let path = service_dir(&opts.root, s).join("data.db");
-            let c = if purged || !path.exists() {
+            let mut c = if purged || !path.exists() {
                 let c = Connection::open_in_memory()?;
                 set_guest_limits(&c)?;
                 c
@@ -2810,7 +2810,7 @@ impl Shared {
             };
             // A read of WAL mode waits only for recovery; a browse does not wait long for it.
             c.busy_timeout(Duration::from_millis(500))?;
-            crate::browse::guard(&c, strict, budget)?;
+            crate::browse::guard(&mut c, strict, budget)?;
             f(&c)
         })
         .await

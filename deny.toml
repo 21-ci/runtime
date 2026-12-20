@@ -15,6 +15,31 @@ ignore = [
   # goes through rt-host's egress guard). Our resolver is on hickory 0.26. No DNSSEC feature.
   { id = "RUSTSEC-2026-0118", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
   { id = "RUSTSEC-2026-0119", reason = "encoding of our own queries; hickory 0.25 is deno_fetch's" },
+  # hickory-proto/-resolver 0.25.2 only through deno_fetch (=0.283.0, Deno's own fetch client, unused: guest fetch goes
+  # through rt-host's egress guard, which resolves on hickory 0.26.3). The DNSSEC validator is not enabled in either.
+  # RUSTSEC-2026-0487/0489/0490/0491/0514 are fixed in 0.26.2 (ours); 0.25 has no fix.
+  { id = "RUSTSEC-2026-0487", reason = "hickory 0.25 is deno_fetch's; fixed in 0.26.2, which we use" },
+  { id = "RUSTSEC-2026-0489", reason = "hickory 0.25 is deno_fetch's; fixed in 0.26.2, which we use" },
+  { id = "RUSTSEC-2026-0490", reason = "hickory 0.25 is deno_fetch's; fixed in 0.26.2, which we use" },
+  { id = "RUSTSEC-2026-0491", reason = "hickory 0.25 is deno_fetch's; fixed in 0.26.2, which we use" },
+  { id = "RUSTSEC-2026-0514", reason = "hickory 0.25 is deno_fetch's; DNSSEC validation is not enabled" },
+  { id = "RUSTSEC-2026-0504", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0505", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0511", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0512", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0530", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0531", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0532", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0549", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0550", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  { id = "RUSTSEC-2026-0551", reason = "DNSSEC validation is not enabled; hickory 0.25 is deno_fetch's" },
+  # curve25519-dalek 4.1.3 through deno_crypto (WebCrypto in the guest's own isolate); the fix is 5.x, which Deno
+  # does not use yet. The bug is in the AVX-512 backend only; revisit with the next Deno bump.
+  { id = "RUSTSEC-2026-0620", reason = "pinned by deno_crypto; AVX-512 backend bug, guest keys only" },
+  # Unmaintained, no known vulnerability and no replacement released.
+  { id = "RUSTSEC-2026-0542", reason = "humantime is unmaintained; no vulnerability, via our own and Deno's deps" },
+  { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; no vulnerability, no maintained drop-in yet" },
+  { id = "RUSTSEC-2026-0555", reason = "chrono-tz is unmaintained; no vulnerability, no maintained drop-in yet" },
   # rustls is pinned =0.23.40 by deno_tls (every release up to 0.247); revisit with the next Deno bump.
   { id = "RUSTSEC-2026-0285", reason = "pinned by deno_tls; transcript stays authenticated" },
   { id = "RUSTSEC-2026-0346", reason = "pinned by deno_tls; session values are never Debug-printed" },
