@@ -69,6 +69,8 @@ The admission layer (run slots and service queues) and the per-service autoscale
 | `rt_admission_queue_wait_seconds` | histogram | | Wait of tasks that queued, until they got a slot |
 | `rt_autoscale_adjustments_total` | counter | `direction` = `up`, `down`; `cause` = `queue`, `latency`, `memory`, `cpu`, `idle` | Changes of services' adaptive concurrency limits |
 | `rt_warm_target_instances` | gauge | `kind` = `deno`, `wasm` | Warm instances the autoscaler asks the executors to keep |
+| `rt_sched_placement_total` | counter | `basis` = `queue_len`, `cpu_backlog` | Placement decisions between two processors: by shorter queue, or by predicted queued CPU and runtime-switch cost |
+| `rt_task_host_work_seconds_total` | counter | `kind` = `deno`, `wasm`, `build`; `class` = `cpu`, `io_wait`, `queue` | Host-side work finished tasks waited for on blocking threads: CPU, I/O wait, pool queueing |
 | `rt_sched_spinner_mismatch_total` | counter | | Internal self-check of the scheduler; it must stay 0. Report it if it grows |
 
 ## Scheduler

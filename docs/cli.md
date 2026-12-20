@@ -1166,6 +1166,10 @@ Redrove 1 failed invocation of hook (svc_01M3XM1AMYAKX6EREP6J536ATG).
 21ci node stats [--from MS] [--to MS] [--counts] [--cursor C] [--limit N]   # --as-tenant narrows it
 21ci node events [--after ID] [--kinds A,B] [--limit N]
 21ci node drain
+21ci node engines
+21ci node engines limit deno|wasm CORES|none
+21ci node engines disable deno|wasm
+21ci node engines enable deno|wasm
 21ci node config get [SECTION | KEY]
 21ci node config set KEY=VALUE [KEY=VALUE …]
 ```
@@ -1203,6 +1207,15 @@ edge     wasm  4 (1..16)    0        0       0.0      0         0
 ```
 
 `scheduler` summarises the scheduler snapshot (`GET /v1/node/scheduler`, the schedtrace JSON): global and per-processor run queues, tasks waiting for a runtime artifact or for memory, machines (OS threads) and the tasks bound to them, the node-wide admission bounds, and one row per service with admission state (adaptive limit and bounds, running, queued, smoothed queue wait, queue timeouts, warm instances per processor; see [stats](#stats)); `--json` prints the raw JSON (`admission`, `services` with `service_id`, `tenant_id`, `slug`). The same figures are Prometheus metrics on the metrics listener (`rt_service_concurrency_limit`, `rt_service_running`, `rt_service_queued`, `rt_admission_queue_wait_seconds`). `cache` prints the cache snapshot JSON (tiers, hit rates) in both modes. `drain` puts the node into drain mode: it stops taking new work (`POST /v1/node/drain`).
+
+`engines` lists engine availability, enabled state, CPU-core limit, drain state and in-flight
+work. `limit` accepts fractional cores (rounded to 0.01, no greater than host cores) or `none`
+for unlimited. Zero refuses new work; it is **not** unlimited. `disable` preserves the limit
+and lets running work finish. `enable` preserves it too: after `limit deno 0`, use
+`limit deno none` (or a positive limit) as well as `enable deno` if it was disabled.
+These persistent operator policies throttle task polls, not total process CPU or host/build
+work, and do not provide tenant isolation. An engine omitted at build time cannot be enabled.
+See [engine policy](api.md#engine-policy) and [engine builds](config.md#engine-builds-and-live-limits).
 
 `config set` updates live knobs (`PUT /v1/node/config`): `degradation.mode=normal|shed|drain`, `default_profile=max_density|balanced|min_latency`, `rate_limit.rps=N`, `rate_limit.burst=N` (or `rate_limit='{"rps":100,"burst":200}'`). Keys the node can only apply at restart come back as pending.
 

@@ -64,6 +64,8 @@ Status = success code. `Op` = operator token only.
 | GET | `/v1/node/config` | | the configuration the node runs with (`rt.toml` sections, `plans`, …). Node secrets never appear (they come from env/files); `[[binding]].inject_headers` values other than `env:NAME` and URL user info are shown as `<redacted>` |
 | PUT | `/v1/node/config` | `{degradation_mode?, default_profile?, rate_limit?}` | `{applied: [...], pending_restart: [...]}` (`rate_limit` is always `pending_restart`; `degradation_mode: "drain"` starts draining) |
 | POST | `/v1/node/drain` | | `202` |
+| GET | `/v1/node/engines` | | `{host_cores, engines: [{engine, available, enabled, cpu_cores, state, inflight, updated_at}]}` |
+| PUT | `/v1/node/engines/{engine}` | `{enabled?, cpu_cores?}`; `engine`: `deno` or `wasm` | updated engine view; see [engine policy](#engine-policy) |
 | GET | `/v1/node/scheduler` | | scheduler snapshot (P/M/queue lengths) plus `admission: {queued, queued_bytes, max_inflight, max_queued, max_queued_bytes}` and `services: [{service_id, tenant_id, slug, …admission view}]` (below) |
 | GET | `/v1/node/cache` | | cache tier sizes, hit rates |
 | GET | `/v1/node/series` | `?range=1h\|6h\|24h` | `{range, step_s, points: [{ts, cpu_pct, load1, mem_committed, disk_free, rx, tx}]}`, oldest first: 1-minute points for `1h`, 5-minute averages for `6h` and `24h`. In memory only, so after a restart it begins at the restart; a value the host cannot give is `null` |
@@ -75,6 +77,28 @@ Status = success code. `Op` = operator token only.
 | GET | `/v1/node/backups/{id}` | | one backup, `404` |
 | GET | `/v1/node/backups/{id}/archive` | `Range`, `If-Range` | the archive, streamed, with its sha256 as the `ETag`; `410 archive_gone` when this node has no file for it. Audited. Not for a console binding |
 | DELETE | `/v1/node/backups/{id}` | | `204`; `409 backup_running`. Audited. Not for a console binding |
+
+### Engine policy
+
+Both engine routes require an operator token. `available` means the engine is built into and
+loaded by this node; Cargo features, not this API, determine availability. A PUT to an
+unavailable engine returns `409 engine_unavailable`. An empty update or invalid core limit is
+`422`; omitted keys are unchanged. Limits must be finite, nonnegative and no greater than
+`host_cores`; they are rounded to 0.01-core granularity, with positive values that round to
+zero rejected.
+
+`cpu_cores: null` clears the limit (unlimited); `cpu_cores: 0` refuses new work even when
+`enabled` is true. `enabled: false` refuses new work without changing the stored limit.
+Consequently `{"enabled":true}` alone does not reactivate a zero-limited engine: also set
+a positive limit or `cpu_cores: null`. `state` is `active`, `draining` while disabled work is
+still in flight, or `disabled`; `updated_at` is Unix milliseconds, initially null.
+
+Limits throttle engine task polls using measured thread CPU time, including resumed tasks.
+They are not process CPU caps, per-tenant isolation, or limits on all host/build work.
+Running tasks finish rather than being killed; queued work retains its deadlines. New work
+refused by engine policy reports `503 engine_disabled`. Policies persist across restarts in
+`engine-policy.json` under the node data directory. Protect that directory from untrusted
+writes. A persistence failure returns an error and attempts to restore the previous policy.
 
 ### Who am I, versions, plans
 
@@ -458,6 +482,7 @@ Failures are `text/plain` with the reason as body and in `x-rt-reason` (never JS
 | `route_stale` (a control change is being applied; retry after 1 s) | 503 |
 | `timeout` (wall limit) | 504 |
 | `call_depth` | 508 |
+| `engine_disabled` | 503 |
 | `async_not_allowed` (`X-Rt-Invocation-Type: Event` while the service's `async.enabled` is off, or on a durable service or a WebSocket upgrade) | 403 |
 | `bad_request` (an unknown `X-Rt-Invocation-Type` value on a service with async on, a bad `Idempotency-Key` on an async request) | 400 |
 | `idempotency_mismatch` (the same `Idempotency-Key` on a different method, URI or body) | 409 |

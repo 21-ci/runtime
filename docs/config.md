@@ -328,6 +328,29 @@ preload = false                 # Preload top-N services into T1 cache
 preload_top_n = 100             # Services (by persisted frequency) preloaded when `preload` applies
 ```
 
+### Engine builds and live limits
+
+The `rt-server` Cargo features select engines linked into the binary. The default build
+includes both `deno` and `wasm`; at least one is required. A single-engine build uses:
+
+```bash
+cargo build -p rt-server --release --no-default-features --features deno
+# Or replace deno with wasm.
+```
+
+Omitting an engine removes its executor dependency and build script; a live setting cannot
+load it later. Use the operator [engine API](api.md#engine-policy) or
+[`21ci node engines`](cli.md#node-operator) for engines that are available. Policies persist
+under the node data directory in `engine-policy.json`, not in `rt.toml`.
+
+A CPU-core limit is an engine-wide scheduler CPU-time token bucket, charged for every task
+poll, including resumed tasks; it is not a process/cgroup CPU cap or a tenant isolation
+boundary. It does not bound compilation, host work or total node CPU. Waiting for credit
+does not cancel work or remove queue deadlines. `cpu_cores = null` in the API means unlimited;
+zero refuses new work. `enabled = false` also refuses new work but preserves the limit.
+Re-enabling an engine whose limit is zero does **not** resume admission: set a positive limit
+or clear it as well. Running work drains rather than being killed.
+
 ### Deno Executor
 
 Deno/V8 executor configuration:
@@ -366,7 +389,53 @@ reuse_max_idle = 32             # Kept isolates per service version per machine 
 reuse_max_idle_total = 0        # Kept isolates per machine, all services (oldest go first); 0 = budget/4 ÷ 4 MB ÷ machines, 16–1024
 reuse_idle_ttl = "60s"          # A kept isolate unused this long is disposed (not the published warm target's worth)
 reuse_max_uses = 1000           # Requests one kept isolate serves before it is replaced
+multiplex_max = 1               # Concurrent same-service HTTP requests per kept isolate
+                                 # 1 = off; minimum 1 (zero is invalid)
 ```
+
+#### Isolate reuse and multiplexing
+
+Reuse preserves module globals for the same service version. Multiplexing additionally lets
+HTTP handlers overlap across `await` points in one kept isolate; it does not give each request
+a fresh global scope. Do not put request identities, credentials or mutable request-local
+state in globals: overlapping requests can observe or overwrite them. This is not isolation
+between requests, even though host resources are checked for request ownership.
+
+Multiplexing requires `multiplex_max > 1`, a kept-isolate path (normally
+`reuse_isolates = true`), a non-warmup HTTP task, and an eligible bundle. The source scan keeps
+SQLite (`std:sqlite`, `bun:sqlite`), durable objects, sockets, network/stream modules and
+WebSocket/stream constructors serial. It is conservative, not an authorization boundary;
+host operations also deny serial-only capabilities or enforce request ownership. Other
+triggers stay serial. A lane is reused only with compatible memory limits and environment.
+
+#### Service snapshots (opt-in)
+
+The embedded base V8 startup snapshot is always part of the Deno build and contains bootstrap
+code, not tenant data. Per-service snapshots are separate and disabled unless the server starts
+with `RT_SERVICE_SNAPSHOTS=1` **and** the bundle opts in via the `service_snapshot` compatibility
+flag. There is no corresponding `rt.toml` switch.
+
+Only a single self-contained JS entry module qualifies. The current literal source checks
+reject any occurrence of `import`, `require(` or `Deno` (including comments or strings).
+Opt-in declares deterministic top-level code: evaluated top-level state is captured and
+restored, not recomputed for each request. Do not opt in code that depends on time,
+randomness, secrets, external effects or request-specific initialization.
+
+Build and restore probes re-execute the binary in confined children with a cleared environment,
+no host state, resource limits and a 60-second timeout per child. Linux requires empty
+user/network namespaces; macOS requires a Seatbelt profile denying network and subprocesses.
+Failure to establish confinement refuses the snapshot. These children still execute untrusted
+tenant JavaScript: snapshots are not a replacement for OS isolation.
+
+Artifacts in `<data_dir>/service-snapshots` are authenticated and keyed by service, bundle and
+runtime identity (including V8 flags); incompatible read-only V8 heaps are rejected. Child
+failure, timeout, incompatibility or capacity refusal falls back to the base snapshot, rather
+than guaranteeing snapshot use. Failed build/probe keys get a `.bad` marker. Defaults are
+one concurrent build, an 8 MiB bundle ceiling, 64 MiB per artifact, and process-wide lifetime
+residency ceilings of 64 snapshots / 256 MiB. Admitted blobs remain resident until process
+exit and are charged to the memory governor; they are not an evictable tenant cache.
+Protect this directory like other node artifacts: never accept externally supplied snapshots
+or share a writable cache with untrusted users.
 
 ### WASM Executor
 
@@ -464,6 +533,10 @@ max_open_dbs = 256              # SQLite connections of all services together (w
 readers_per_db = 4              # Read-only connections per service DB; 0 = reads use the writer
 sql_cache_mb = 512              # Page-cache budget of all those connections; 0 = SQLite default
 sql_budget_ms = 1000            # Per-statement time budget (error `sql_timeout`)
+durability = "normal"           # "normal" (synchronous=NORMAL) or "full" (synchronous=FULL)
+sql_stmt_cache = 64             # Prepared statements per connection
+sql_group_max_jobs = 256        # Ceiling of writes in one group commit (adapts up to it)
+sql_group_window_us = 1000      # Ceiling of the adaptive wait for more writes; 0 = never wait
 
 [blocking]
 threads = 0                     # 0 = auto: max(4, available cores)
@@ -473,6 +546,16 @@ threads = 0                     # 0 = auto: max(4, available cores)
   service is closed whole (writer and readers); a read that finds no free slot uses the writer.
 - **`readers_per_db`**: readers open only under concurrent reads, next to an open writer, so a
   service that is used sequentially keeps one connection.
+- **`durability`**: `full` requests a sync for every commit before acknowledgment;
+  `normal` can lose recently acknowledged commits on power loss. Both use SQLite WAL:
+  crash recovery still depends on a correctly functioning filesystem and storage device.
+  Neither setting protects against disk failure or replaces tested backups. Queued writes
+  share one commit, so `full` requests one sync per group, not per write. Do not remove WAL
+  files or copy a live `data.db` alone; use the service data export or node backup API for
+  a consistent snapshot. Keep the data directory writable only by the runtime operator.
+- **`sql_group_window_us`**: a write that finds the writer idle commits at once. Only while
+  groups keep holding several writes does the leader wait (up to this many microseconds, doubling
+  and halving with the load) so more writes join the commit.
 - **`sql_cache_mb`** bounds SQLite page caches: each connection gets
   `sql_cache_mb / max_open_dbs` (at least 64 KiB) as `PRAGMA cache_size`.
 - **`blocking.threads`**: under contention one tenant may occupy `floor(plan.blocking_share × threads)`
