@@ -14,7 +14,6 @@ use rt_host::{AppendEntry, HostError, HostHandle, PublishOpts, ReadOpts, ReadSta
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-
 fn host(state: &Rc<RefCell<OpState>>) -> Result<HostHandle, JsErrorBox> {
     crate::ops::task_ops(&state.borrow())
         .map(|t| t.host.clone())

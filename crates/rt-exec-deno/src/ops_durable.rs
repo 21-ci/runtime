@@ -13,7 +13,6 @@ use rt_host::{HostError, HostHandle};
 use rt_store::{DurableListOptions, DurableValue};
 use serde::{Deserialize, Serialize};
 
-
 /// Object storage and alarms belong to the one task of an isolate: never shared between requests.
 fn host(state: &OpState) -> Result<HostHandle, JsErrorBox> {
     if state.has::<crate::ops::MuxState>() {

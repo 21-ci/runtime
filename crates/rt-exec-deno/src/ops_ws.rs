@@ -15,7 +15,6 @@ use rt_host::{AcceptOpts, HostError, HostHandle, SocketOp};
 use rt_types::{SocketInfo, WsData};
 use serde::{Deserialize, Serialize};
 
-
 /// The binary message of the current event (`webSocketMessage` with an `ArrayBuffer`), put into
 /// `OpState` by the executor before dispatch.
 pub struct WsEventData(pub Bytes);

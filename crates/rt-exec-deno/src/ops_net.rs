@@ -13,7 +13,6 @@ use deno_error::JsErrorBox;
 use rt_host::{GuardedTcp, TcpError, TcpMode, MAX_TCP_READ};
 use serde::Serialize;
 
-
 /// A task's guest socket. Named `rt…`: a kept isolate closes it with the task.
 pub struct TcpRes(pub Arc<GuardedTcp>);
 
