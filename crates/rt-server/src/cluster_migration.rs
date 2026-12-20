@@ -451,7 +451,9 @@ impl MigrationRuntime {
                 })
                 .await;
             match result {
-                Ok(()) => tracing::warn!(service = %p.service, from = %p.primary, to = %to, "primary down; standby promoted"),
+                Ok(()) => {
+                    tracing::warn!(service = %p.service, from = %p.primary, to = %to, "primary down; standby promoted")
+                }
                 Err(e) => tracing::debug!(service = %p.service, code = e.code, "failover not applied"),
             }
         }

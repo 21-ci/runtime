@@ -1349,13 +1349,13 @@ pub struct ProjectEgressBody {
 
 impl From<ProjectEgressBody> for rt_types::project::ProjectEgress {
     fn from(value: ProjectEgressBody) -> Self {
-        Self { tcp_ports: value.tcp_ports }
+        Self {
+            tcp_ports: value.tcp_ports,
+        }
     }
 }
 
-fn project_egress_patch<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<ProjectEgressBody>>, D::Error>
+fn project_egress_patch<'de, D>(deserializer: D) -> Result<Option<Option<ProjectEgressBody>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {

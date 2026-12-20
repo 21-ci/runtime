@@ -63,16 +63,15 @@ async fn tcp_fails_closed_without_node_capability_and_rejects_unbounded_io() {
         let result = tcp::HostConnection::read(&mut state, Resource::new_borrow(u32::MAX), size).await;
         assert_eq!(result.expect_err("invalid read size").code, "validation_failed");
     }
-    let result = tcp::HostConnection::write(
-        &mut state,
-        Resource::new_borrow(u32::MAX),
-        vec![0; 65537],
-    ).await;
+    let result = tcp::HostConnection::write(&mut state, Resource::new_borrow(u32::MAX), vec![0; 65537]).await;
     assert_eq!(result.expect_err("oversized write").code, "validation_failed");
     let result = tcp::HostConnection::read(&mut state, Resource::new_borrow(u32::MAX), 1).await;
     assert_eq!(result.expect_err("invalid resource").code, "socket_closed");
     let result = tcp::HostConnection::start_tls(&mut state, Resource::new_borrow(u32::MAX)).await;
-    assert_eq!(result.expect_err("upgrade requires live resource").code, "socket_closed");
+    assert_eq!(
+        result.expect_err("upgrade requires live resource").code,
+        "socket_closed"
+    );
 }
 
 fn opts() -> kv::SetOptions {

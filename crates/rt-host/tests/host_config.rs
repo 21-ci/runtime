@@ -164,7 +164,8 @@ async fn tcp_ports_intersect_project_and_tenant_and_fail_closed_when_unavailable
         "runtime": "wasm", "project_id": rt_types::ProjectId::new(), "config": {},
         "name": null, "profile": null, "live_version": null, "etag": 1,
         "created_at_ms": 0, "updated_at_ms": 0
-    })).expect("service");
+    }))
+    .expect("service");
     for (project_ports, expected) in [
         (Some(Some(vec![587, 2525])), vec![587]),
         (Some(Some(vec![])), vec![]),
@@ -172,21 +173,30 @@ async fn tcp_ports_intersect_project_and_tenant_and_fail_closed_when_unavailable
         (None, vec![]),
     ] {
         let control = Arc::new(CountingControl {
-            service: Some(service.clone()), project_ports, ..Default::default()
+            service: Some(service.clone()),
+            project_ports,
+            ..Default::default()
         });
         let rules = EgressRules {
-            tcp_ports: vec![465, 587, 2525], ..Default::default()
+            tcp_ports: vec![465, 587, 2525],
+            ..Default::default()
         };
         let host = host(control, Some(Arc::new(TablePolicy { rules })), &dir);
         assert_eq!(host.config_for(&spec).await.egress_policy.tcp_ports, expected);
     }
     let control = Arc::new(CountingControl {
-        project_ports: Some(None), ..Default::default()
+        project_ports: Some(None),
+        ..Default::default()
     });
-    let rules = EgressRules { tcp_ports: vec![465], ..Default::default() };
+    let rules = EgressRules {
+        tcp_ports: vec![465],
+        ..Default::default()
+    };
     let host = host(control, Some(Arc::new(TablePolicy { rules })), &dir);
-    assert!(host.config_for(&spec).await.egress_policy.tcp_ports.is_empty(),
-        "unknown service cannot inherit a project grant");
+    assert!(
+        host.config_for(&spec).await.egress_policy.tcp_ports.is_empty(),
+        "unknown service cannot inherit a project grant"
+    );
 }
 
 #[tokio::test]

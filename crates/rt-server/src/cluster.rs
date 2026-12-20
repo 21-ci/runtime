@@ -398,7 +398,11 @@ impl ClusterControl for ClusterAdapter {
                             return Err(ClusterApiError::new(421, "not_primary", "service placement changed"));
                         }
                         if tokio::time::Instant::now() >= deadline {
-                            return Err(ClusterApiError::new(503, "service_fenced", "service admission is fenced"));
+                            return Err(ClusterApiError::new(
+                                503,
+                                "service_fenced",
+                                "service admission is fenced",
+                            ));
                         }
                         tokio::time::sleep(Duration::from_millis(5)).await;
                     }

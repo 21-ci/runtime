@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 
 use crate::auth::Auth;
 use crate::control::{audit, fingerprint, idem_replay, idem_store, page_req, value_resp};
-use crate::dto::{CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView};
+use crate::dto::{
+    CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView,
+};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::ApiState;
@@ -25,7 +27,10 @@ pub(crate) fn project_view(s: &ApiState, p: &Project) -> ProjectView {
     let cfg = s.config.load();
     let plan = s.plans.plan_arc(p.tenant_id);
     let mut effective_tcp_ports = if cfg.egress.tcp_enabled {
-        cfg.egress.tcp_allowed_ports.iter().copied()
+        cfg.egress
+            .tcp_allowed_ports
+            .iter()
+            .copied()
             .filter(|port| plan.egress_tcp_ports.contains(port))
             .filter(|port| p.egress.as_ref().is_none_or(|e| e.tcp_ports.contains(port)))
             .collect::<Vec<_>>()
@@ -40,7 +45,9 @@ pub(crate) fn project_view(s: &ApiState, p: &Project) -> ProjectView {
         slug: p.slug.clone(),
         name: p.name.clone(),
         environments: p.environments.clone(),
-        egress: p.egress.as_ref().map(|e| crate::dto::ProjectEgressBody { tcp_ports: e.tcp_ports.clone() }),
+        egress: p.egress.as_ref().map(|e| crate::dto::ProjectEgressBody {
+            tcp_ports: e.tcp_ports.clone(),
+        }),
         effective_tcp_ports,
         created_at: p.created_at_ms,
         updated_at: p.updated_at_ms,
@@ -338,7 +345,10 @@ pub(crate) async fn environments_add(
     if !envs.contains(&b.name) {
         let plan = s.plans.plan_arc(cur.tenant_id);
         crate::limits::check_environment_count(&plan, envs.len() + 1, envs.len())?;
-        if s.meta.add_project_environment(cur.tenant_id, &cur.slug, &b.name).await? {
+        if s.meta
+            .add_project_environment(cur.tenant_id, &cur.slug, &b.name)
+            .await?
+        {
             status = StatusCode::CREATED;
             audit(
                 &s,
@@ -372,32 +382,74 @@ mod tests {
         let node = test_support::node().await;
         let tenant = test_support::tenant(&node, "tcp-policy").await;
         let other = test_support::tenant(&node, "tcp-other").await;
-        let (status, _, created) = node.call(Method::POST, "/v1/projects", Some(tenant),
-            Some(json!({"slug":"tcp-project","egress":{"tcp_ports":[465,587]}}))).await;
+        let (status, _, created) = node
+            .call(
+                Method::POST,
+                "/v1/projects",
+                Some(tenant),
+                Some(json!({"slug":"tcp-project","egress":{"tcp_ports":[465,587]}})),
+            )
+            .await;
         assert_eq!(status, StatusCode::CREATED, "{created}");
         assert_eq!(created["egress"], json!({"tcp_ports":[465,587]}));
         assert_eq!(created["effective_tcp_ports"], json!([]), "node TCP is off by default");
 
-        let (_, _, renamed) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
-            Some(json!({"name":"Renamed"}))).await;
+        let (_, _, renamed) = node
+            .call(
+                Method::PATCH,
+                "/v1/projects/tcp-project",
+                Some(tenant),
+                Some(json!({"name":"Renamed"})),
+            )
+            .await;
         assert_eq!(renamed["egress"], created["egress"], "omitted leaves unchanged");
-        let (status, _, _) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(other),
-            Some(json!({"egress":null}))).await;
+        let (status, _, _) = node
+            .call(
+                Method::PATCH,
+                "/v1/projects/tcp-project",
+                Some(other),
+                Some(json!({"egress":null})),
+            )
+            .await;
         assert_eq!(status, StatusCode::NOT_FOUND);
-        for invalid in [json!({"tcp_ports":[0]}), json!({"tcp_ports":[65536]}),
-            json!({"tcp_ports":[465],"allow_private":true}), json!({})] {
-            let (status, _, _) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
-                Some(json!({"egress":invalid}))).await;
+        for invalid in [
+            json!({"tcp_ports":[0]}),
+            json!({"tcp_ports":[65536]}),
+            json!({"tcp_ports":[465],"allow_private":true}),
+            json!({}),
+        ] {
+            let (status, _, _) = node
+                .call(
+                    Method::PATCH,
+                    "/v1/projects/tcp-project",
+                    Some(tenant),
+                    Some(json!({"egress":invalid})),
+                )
+                .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }
-        let (_, _, denied) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
-            Some(json!({"egress":{"tcp_ports":[]}}))).await;
+        let (_, _, denied) = node
+            .call(
+                Method::PATCH,
+                "/v1/projects/tcp-project",
+                Some(tenant),
+                Some(json!({"egress":{"tcp_ports":[]}})),
+            )
+            .await;
         assert_eq!(denied["egress"], json!({"tcp_ports":[]}));
-        let (status, _, inherited) = node.call(Method::PATCH, "/v1/projects/tcp-project", Some(tenant),
-            Some(json!({"egress":null}))).await;
+        let (status, _, inherited) = node
+            .call(
+                Method::PATCH,
+                "/v1/projects/tcp-project",
+                Some(tenant),
+                Some(json!({"egress":null})),
+            )
+            .await;
         assert_eq!(status, StatusCode::OK, "{inherited}");
         assert!(inherited["egress"].is_null());
-        let (_, _, reloaded) = node.call(Method::GET, "/v1/projects/tcp-project", Some(tenant), None).await;
+        let (_, _, reloaded) = node
+            .call(Method::GET, "/v1/projects/tcp-project", Some(tenant), None)
+            .await;
         assert!(reloaded["egress"].is_null());
     }
 
@@ -406,7 +458,10 @@ mod tests {
         struct TcpPlans;
         impl rt_sec::PlanSource for TcpPlans {
             fn plan_for(&self, _: TenantId) -> rt_types::Plan {
-                rt_types::Plan { egress_tcp_ports: vec![465, 587], ..Default::default() }
+                rt_types::Plan {
+                    egress_tcp_ports: vec![465, 587],
+                    ..Default::default()
+                }
             }
         }
         let mut node = test_support::node().await;
@@ -419,10 +474,16 @@ mod tests {
         for (policy, expected) in [
             (json!({"tcp_ports":[587,2525]}), json!([587])),
             (json!({"tcp_ports":[]}), json!([])),
-            (json!(null), json!([465,587])),
+            (json!(null), json!([465, 587])),
         ] {
-            let (status, _, view) = node.call(Method::PATCH, "/v1/projects/default", Some(tenant),
-                Some(json!({"egress":policy}))).await;
+            let (status, _, view) = node
+                .call(
+                    Method::PATCH,
+                    "/v1/projects/default",
+                    Some(tenant),
+                    Some(json!({"egress":policy})),
+                )
+                .await;
             assert_eq!(status, StatusCode::OK, "{view}");
             assert_eq!(view["effective_tcp_ports"], expected);
         }
@@ -434,13 +495,25 @@ mod tests {
         let tenant = test_support::tenant(&node, "tcp-overrides").await;
         let uri = format!("/v1/tenants/{tenant}");
         for invalid in [json!(null), json!([0]), json!([65536]), json!("587")] {
-            let (status, _, _) = node.call(Method::PATCH, &uri, None,
-                Some(json!({"overrides":{"egress_tcp_ports":invalid}}))).await;
+            let (status, _, _) = node
+                .call(
+                    Method::PATCH,
+                    &uri,
+                    None,
+                    Some(json!({"overrides":{"egress_tcp_ports":invalid}})),
+                )
+                .await;
             assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
         }
-        for ports in [json!([]), json!([465,587])] {
-            let (status, _, view) = node.call(Method::PATCH, &uri, None,
-                Some(json!({"overrides":{"egress_tcp_ports":ports}}))).await;
+        for ports in [json!([]), json!([465, 587])] {
+            let (status, _, view) = node
+                .call(
+                    Method::PATCH,
+                    &uri,
+                    None,
+                    Some(json!({"overrides":{"egress_tcp_ports":ports}})),
+                )
+                .await;
             assert_eq!(status, StatusCode::OK, "{view}");
             assert_eq!(view["overrides"]["egress_tcp_ports"], ports);
         }
@@ -540,17 +613,36 @@ mod tests {
         let t = test_support::tenant(&node, "acme").await;
         let other = test_support::tenant(&node, "other").await;
         let (st, _, body) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
             .await;
         assert_eq!(st, StatusCode::CREATED, "{body}");
-        assert!(body["environments"].as_array().expect("envs").iter().any(|e| e == "staging"));
+        assert!(body["environments"]
+            .as_array()
+            .expect("envs")
+            .iter()
+            .any(|e| e == "staging"));
         let (st, _, again) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "staging"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
             .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(body, again);
         let (st, _, _) = node
-            .call(Method::POST, "/v1/projects/default/environments", Some(t), Some(serde_json::json!({"name": "Bad Name"})))
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "Bad Name"})),
+            )
             .await;
         assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
 
@@ -560,7 +652,12 @@ mod tests {
             .call(Method::GET, &format!("/v1/services?tenant={t}"), None, None)
             .await;
         assert_eq!(st, StatusCode::OK, "{list}");
-        let slugs: Vec<_> = list["items"].as_array().expect("items").iter().map(|x| x["slug"].clone()).collect();
+        let slugs: Vec<_> = list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|x| x["slug"].clone())
+            .collect();
         assert_eq!(slugs, vec![serde_json::json!("a-svc")]);
     }
 }

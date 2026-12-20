@@ -241,7 +241,10 @@ impl MigrationAuthority {
                 from,
                 to,
             } => {
-                let p = self.placements.get(&service).ok_or_else(|| invalid("placement_changed"))?;
+                let p = self
+                    .placements
+                    .get(&service)
+                    .ok_or_else(|| invalid("placement_changed"))?;
                 if p.gen != expected_generation || p.primary != from || !p.standbys.contains(&to) {
                     return Err(invalid("placement_changed"));
                 }

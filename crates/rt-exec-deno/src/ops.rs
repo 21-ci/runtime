@@ -684,11 +684,15 @@ pub async fn op_rt_assets_get(
     exact: bool,
 ) -> Result<Option<AssetOut>, JsErrorBox> {
     let host = host_of(&state)?;
-    Ok(host.asset_get(&path, exact).await.map_err(host_err)?.map(|(e, data)| AssetOut {
-        path: e.path,
-        content_type: e.content_type,
-        data: ToJsBuffer::from(data.to_vec()),
-    }))
+    Ok(host
+        .asset_get(&path, exact)
+        .await
+        .map_err(host_err)?
+        .map(|(e, data)| AssetOut {
+            path: e.path,
+            content_type: e.content_type,
+            data: ToJsBuffer::from(data.to_vec()),
+        }))
 }
 
 #[op2]

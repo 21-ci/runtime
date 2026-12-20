@@ -47,8 +47,8 @@ use crate::error::{ApiError, ErrorBody, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::limits::limits_get;
 use crate::projects::{
-    check_environment_in_project, environments_add, environments_get, find_project, project_slug_of, projects_create, projects_delete,
-    projects_get, projects_list, projects_patch,
+    check_environment_in_project, environments_add, environments_get, find_project, project_slug_of, projects_create,
+    projects_delete, projects_get, projects_list, projects_patch,
 };
 use crate::promote::PromoteReq;
 use crate::state::{
@@ -184,10 +184,15 @@ fn check_overrides(o: Option<&Value>) -> Result<(), ApiError> {
         return Err(ApiError::invalid("`overrides` must be an object"));
     }
     if let Some(ports) = o.and_then(|o| o.get("egress_tcp_ports")) {
-        let ports: Vec<u16> = serde_json::from_value(ports.clone())
-            .map_err(|_| ApiError::invalid("overrides.egress_tcp_ports must be an array of ports in 1..=65535; omit the key to inherit"))?;
+        let ports: Vec<u16> = serde_json::from_value(ports.clone()).map_err(|_| {
+            ApiError::invalid(
+                "overrides.egress_tcp_ports must be an array of ports in 1..=65535; omit the key to inherit",
+            )
+        })?;
         if ports.contains(&0) {
-            return Err(ApiError::invalid("overrides.egress_tcp_ports must contain ports in 1..=65535"));
+            return Err(ApiError::invalid(
+                "overrides.egress_tcp_ports must contain ports in 1..=65535",
+            ));
         }
     }
     Ok(())
@@ -1771,9 +1776,10 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
     };
     let scope = match (q.tenant.as_deref(), &a.principal) {
         (None, _) => a.scope,
-        (Some(t), Principal::Operator) => {
-            TenantScope::Tenant(t.parse().map_err(|_| ApiError::invalid("`tenant` is not a tenant id"))?)
-        }
+        (Some(t), Principal::Operator) => TenantScope::Tenant(
+            t.parse()
+                .map_err(|_| ApiError::invalid("`tenant` is not a tenant id"))?,
+        ),
         (Some(_), _) => return Err(ApiError::new("insufficient_scope", "operator token required")),
     };
     let filter = ServiceFilter {
@@ -1785,10 +1791,7 @@ async fn services_list(State(s): State<ApiState>, a: Auth, ApiQuery(q): ApiQuery
         hide_scratch: q.include.as_deref() != Some("scratch"),
         scratch_of: None,
     };
-    let page = s
-        .meta
-        .list_services(scope, filter, page_req(q.limit, q.cursor))
-        .await?;
+    let page = s.meta.list_services(scope, filter, page_req(q.limit, q.cursor)).await?;
     let mut items = Vec::new();
     for svc in &page.items {
         items.push(service_view(&s, svc).await?);
@@ -4432,7 +4435,10 @@ pub fn control_router(state: ApiState) -> Router {
             "/v1/projects/{p}",
             get(projects_get).patch(projects_patch).delete(projects_delete),
         )
-        .route("/v1/projects/{p}/environments", get(environments_get).post(environments_add))
+        .route(
+            "/v1/projects/{p}/environments",
+            get(environments_get).post(environments_add),
+        )
         // services
         .route("/v1/services", post(services_create).get(services_list))
         .route(
@@ -4673,7 +4679,10 @@ mod tests {
             .iter()
             .filter_map(|p| p["name"].as_str())
             .collect();
-        assert_eq!(names, ["limit", "cursor", "slug", "project", "environment", "include"]);
+        assert_eq!(
+            names,
+            ["limit", "cursor", "slug", "project", "environment", "tenant", "include"]
+        );
     }
 
     #[test]

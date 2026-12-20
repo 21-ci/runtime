@@ -193,6 +193,7 @@ async fn adoption_across_tenants_or_projects_behaves_as_missing() {
             slug: "web".into(),
             name: None,
             environments: vec!["production".into()],
+            egress: None,
         },
     )
     .await

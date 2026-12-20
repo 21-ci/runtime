@@ -353,23 +353,20 @@ async fn follower_replication_reports_only_verified_generations() {
     })
     .await
     .unwrap();
-    assert!(
-        b.runtime
-            .meta
-            .get_service(TenantScope::Operator, service)
-            .await
-            .unwrap()
-            .is_some()
-    );
+    assert!(b
+        .runtime
+        .meta
+        .get_service(TenantScope::Operator, service)
+        .await
+        .unwrap()
+        .is_some());
     b.adapter.is_warm.set(Arc::new(|_| true)).ok().unwrap();
     let reports = a.adapter.placement_status().await.unwrap();
-    assert!(
-        reports["items"][0]["nodes"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item["node"] == b.adapter.node_id && item["status"] == "cached_ready")
-    );
+    assert!(reports["items"][0]["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item["node"] == b.adapter.node_id && item["status"] == "cached_ready"));
     task.abort();
     let _ = task.await;
 }
@@ -487,13 +484,11 @@ async fn placement_configuration_and_dry_run_validate_without_starting() {
         .control(Some(service), request(b.adapter.node_id.clone()))
         .await
         .unwrap();
-    assert!(
-        check["checks"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|check| check["ok"] == true)
-    );
+    assert!(check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|check| check["ok"] == true));
     assert_eq!(
         runtime.control(Some(service), MigrationAction::List).await.unwrap()["items"],
         json!([])

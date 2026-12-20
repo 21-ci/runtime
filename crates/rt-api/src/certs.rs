@@ -63,7 +63,14 @@ pub(crate) async fn certificate_put(
         .put_custom(&host, tenant, &body.certificate, &body.private_key)
         .await
         .map_err(ApiError::invalid)?;
-    audit(&s, &a, "host.certificate_uploaded", Some(tenant), None, json!({"host": host}));
+    audit(
+        &s,
+        &a,
+        "host.certificate_uploaded",
+        Some(tenant),
+        None,
+        json!({"host": host}),
+    );
     Ok(Json(view))
 }
 
@@ -97,6 +104,13 @@ pub(crate) async fn certificate_delete(
     if !s.tls.delete_custom(&host).await.map_err(ApiError::invalid)? {
         return Err(ApiError::not_found());
     }
-    audit(&s, &a, "host.certificate_removed", Some(tenant), None, json!({"host": host}));
+    audit(
+        &s,
+        &a,
+        "host.certificate_removed",
+        Some(tenant),
+        None,
+        json!({"host": host}),
+    );
     Ok(StatusCode::NO_CONTENT)
 }
