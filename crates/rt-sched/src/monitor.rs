@@ -280,6 +280,8 @@ impl SchedInner {
                 .cloned();
             if let Some(spare) = spare {
                 m.hog_handled.store(true, Ordering::Release);
+                self.warm.clear_ready_rank(m.id.0);
+                self.warm.clear_ready_rank(spare.id.0);
                 m.set_proc(None);
                 spare.set_proc(Some(pid));
                 p.set_machine(Some(spare.id));
@@ -387,6 +389,7 @@ impl SchedInner {
 
     /// Switch an idle P to another kind (`Idle → Rekinding → Idle`) and wake its Machine.
     fn apply_rekind(&self, r: Rekind, now: Instant) -> bool {
+        let mut topology = self.placement_procs.write();
         let p = self.proc(r.proc).clone();
         if p.kind() != r.from || !p.cas_status(rt_types::ProcStatus::Idle, rt_types::ProcStatus::Rekinding) {
             return false;
@@ -408,6 +411,11 @@ impl SchedInner {
         if had_left {
             self.grq[r.from.idx()].push_batch(left);
         }
+        if let Some(m) = &machine {
+            self.warm.clear_ready_rank(m.id.0);
+        }
+        topology[r.from.idx()].retain(|&id| id != r.proc);
+        topology[r.to.idx()].push(r.proc);
         p.set_kind(r.to);
         p.stats.rekinds.fetch_add(1, Ordering::Relaxed);
         *p.last_rekind.lock() = Some(now);
@@ -426,6 +434,7 @@ impl SchedInner {
             }
         }
         p.set_status(rt_types::ProcStatus::Idle);
+        drop(topology);
         match &machine {
             Some(m) => {
                 self.unpark_machine(m, true);
@@ -551,12 +560,22 @@ impl SchedInner {
     fn publish_warm(&self, reports: &[ServiceReport], pressure: Pressure) -> ([u64; 3], HashMap<ServiceId, u32>) {
         let mut keys = Vec::new();
         let mut wants = Vec::new();
+        let mut totals = Vec::new();
+        let eligible = self.placement_procs.read();
+        let mut ranks = HashMap::new();
+        for kind in [RuntimeKind::Wasm, RuntimeKind::Deno] {
+            let machines: Vec<u32> = eligible[TaskKind::Exec(kind).idx()]
+                .iter()
+                .filter_map(|id| self.proc(*id).machine().map(|m| m.0))
+                .collect();
+            ranks.insert(kind, machines);
+        }
         for r in reports {
             let m = &r.meta;
             let (TaskKind::Exec(_), Some(key)) = (m.kind, m.key) else {
                 continue;
             };
-            let procs = self.count_procs(m.kind) as u32;
+            let procs = ranks.get(&key.kind).map_or(0, |ranks| ranks.len() as u32);
             // `min_instances` is kept warm whatever the demand and the idle TTL (D-B2), within
             // the floors' share of the warm budget
             let floor = if procs == 0 { 0 } else { m.floor_instances() };
@@ -581,8 +600,24 @@ impl SchedInner {
                 m.service,
                 m.kind,
             ));
+            let weighted = r.demand * f64::from(m.scaling.warm_headroom_pct) / 100.0;
+            totals.push(
+                if per_proc == 0 || !weighted.is_finite() || weighted < autoscale::WARM_MIN_INSTANCES {
+                    0
+                } else {
+                    (weighted.ceil() as u64).min(u64::from(procs) * u64::from(m.scaling.warm_max_per_proc))
+                },
+            );
+            let warm_key = WarmKey {
+                service: m.service.service,
+                key,
+            };
+            let setup = self
+                .warm
+                .setup_cost(warm_key)
+                .map_or(1.0, |cost| cost.as_secs_f64().max(0.000_001));
             wants.push(WarmWant {
-                demand: r.demand,
+                demand: r.demand * setup,
                 per_proc,
                 floor,
                 procs,
@@ -590,7 +625,7 @@ impl SchedInner {
             });
         }
         let budget = (self.mem.budget_bytes() as f64 * self.cfg.warm_share.clamp(0.0, 1.0)) as u64;
-        autoscale::fit_warm(&mut wants, pressure, budget);
+        autoscale::fit_warm_exact(&mut wants, &totals, pressure, budget);
         let mut totals = [0u64; 3];
         let mut per_service: HashMap<ServiceId, u32> = HashMap::new();
         let mut targets = HashMap::with_capacity(keys.len());
@@ -608,21 +643,19 @@ impl SchedInner {
                     per_proc: base + u32::from(extra > 0),
                 },
             );
-            if extra > 0 {
-                spread.insert(
-                    wk,
-                    WarmSpread {
-                        base,
-                        extra,
-                        procs: w.procs,
-                    },
-                );
-            }
+            spread.insert(
+                wk,
+                WarmSpread {
+                    base,
+                    extra,
+                    procs: w.procs,
+                },
+            );
             totals[kind.idx()] += n;
             let s = per_service.entry(wk.service).or_insert(0);
             *s = s.saturating_add(u32::try_from(n).unwrap_or(u32::MAX));
         }
-        self.warm.publish_spread(targets, spread);
+        self.warm.publish_eligible(targets, spread, ranks);
         (totals, per_service)
     }
 

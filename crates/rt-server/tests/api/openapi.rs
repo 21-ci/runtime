@@ -254,7 +254,10 @@ async fn ac_api_01_every_response_validates_against_the_openapi_schemas() {
         statuses.insert(resp.s());
         let label = format!("{} {url} -> {}", method.to_uppercase(), resp.s());
 
-        if resp.s() >= 500 {
+        // A node with no ingress instances configured answers the documented `503 disabled`; that is the
+        // feature's off state, validated below like any other documented error.
+        let ingress_off = path == "/v1/cluster/ingress" && resp.s() == 503 && resp.code() == "disabled";
+        if resp.s() >= 500 && !ingress_off {
             failures.push(format!("{label}: server error: {}", resp.text));
             continue;
         }

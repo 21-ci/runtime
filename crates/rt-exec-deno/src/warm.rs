@@ -25,6 +25,73 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
+/// Counts parked, usable instances, never in-flight construction or claimed instances.
+pub(crate) struct ReadyPool {
+    targets: Arc<rt_sched::WarmTargets>,
+    counts: Mutex<HashMap<(rt_sched::WarmKey, u32), u32>>,
+    association: Option<(u32, u64)>,
+}
+
+impl ReadyPool {
+    pub(crate) fn new(targets: Arc<rt_sched::WarmTargets>) -> Arc<Self> {
+        let association = rt_sched::warm::current_machine_rank().map(|rank| (rank, targets.ready_epoch(rank)));
+        Arc::new(Self {
+            targets,
+            counts: Mutex::new(HashMap::new()),
+            association,
+        })
+    }
+
+    fn claim(self: &Arc<Self>, key: rt_sched::WarmKey) -> Option<PublishedReady> {
+        let (rank, epoch) = self.association?;
+        let mut counts = self.counts.lock().expect("ready counts");
+        let count = counts.entry((key, rank)).or_default();
+        *count += 1;
+        self.targets.observe_ready_epoch(key, *count, rank, epoch);
+        Some(PublishedReady {
+            pool: self.clone(),
+            key,
+            rank,
+        })
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.association
+            .is_some_and(|(rank, epoch)| self.targets.ready_epoch(rank) == epoch)
+    }
+
+    pub(crate) fn refresh(&self) {
+        for (&(key, rank), &count) in self.counts.lock().expect("ready counts").iter() {
+            if let Some((_, epoch)) = self.association {
+                self.targets.observe_ready_epoch(key, count, rank, epoch);
+            }
+        }
+    }
+}
+
+struct PublishedReady {
+    pool: Arc<ReadyPool>,
+    key: rt_sched::WarmKey,
+    rank: u32,
+}
+
+impl Drop for PublishedReady {
+    fn drop(&mut self) {
+        let mut counts = self.pool.counts.lock().expect("ready counts");
+        if let Some(count) = counts.get_mut(&(self.key, self.rank)) {
+            *count -= 1;
+            if let Some((_, epoch)) = self.pool.association {
+                self.pool
+                    .targets
+                    .observe_ready_epoch(self.key, *count, self.rank, epoch);
+            }
+            if *count == 0 {
+                counts.remove(&(self.key, self.rank));
+            }
+        }
+    }
+}
+
 pub(crate) type WarmReadiness = Arc<Mutex<HashMap<ServiceId, usize>>>;
 
 /// Counts only parked isolates; taking, evicting or dropping one removes its readiness.
@@ -102,6 +169,7 @@ pub struct Keep {
 pub struct Kept {
     pub iso: Isolate,
     _ready: Option<ReadyGuard>,
+    _published: Option<PublishedReady>,
     pub parked: Instant,
     /// Not taken nor kept (above the protected count) from this instant on.
     pub expires: Instant,
@@ -126,6 +194,7 @@ struct Entry {
 #[derive(Default)]
 pub struct WarmStore {
     pub(crate) readiness: Option<WarmReadiness>,
+    pub(crate) publisher: Option<Arc<ReadyPool>>,
     services: HashMap<(TenantId, ServiceId), Entry>,
     total: usize,
 }
@@ -217,6 +286,12 @@ impl WarmStore {
         }
         entry.idle.push_back(Kept {
             iso,
+            _published: self.publisher.as_ref().and_then(|pool| {
+                pool.claim(rt_sched::WarmKey {
+                    service: id.service.service,
+                    key: id.key,
+                })
+            }),
             _ready: self
                 .readiness
                 .as_ref()
@@ -323,6 +398,43 @@ impl WarmStore {
 mod tests {
     use super::*;
     use rt_types::{Digest, RuntimeKind, VersionNo};
+
+    #[test]
+    fn ready_publication_tracks_claim_and_cross_thread_disposal() {
+        let targets = rt_sched::WarmTargets::new();
+        rt_sched::set_machine_rank(Some(3));
+        let pool = ReadyPool::new(targets.clone());
+        let key = rt_sched::WarmKey {
+            service: ServiceId::from_u128(7),
+            key: PreparedKey {
+                kind: RuntimeKind::Deno,
+                digest: rt_types::Digest::of(b"ready"),
+                engine_fp: 0,
+            },
+        };
+        rt_sched::set_machine_rank(Some(3));
+        let a = pool.claim(key).unwrap();
+        let b = pool.claim(key).unwrap();
+        rt_sched::set_machine_rank(None);
+        assert_eq!(targets.ready_count(key), 2);
+        drop(a);
+        assert_eq!(targets.ready_count(key), 1);
+        targets.clear_ready_rank(3);
+        pool.refresh();
+        assert_eq!(targets.ready_count(key), 0, "old executor refresh stays fenced");
+        rt_sched::set_machine_rank(Some(3));
+        let replacement = ReadyPool::new(targets.clone());
+        let current = replacement.claim(key).unwrap();
+        rt_sched::set_machine_rank(None);
+        std::thread::spawn(move || drop(b)).join().unwrap();
+        assert_eq!(
+            targets.ready_count(key),
+            1,
+            "old disposal cannot clear a new association"
+        );
+        drop(current);
+        assert_eq!(targets.ready_count(key), 0);
+    }
 
     #[test]
     fn taking_for_a_service_with_nothing_kept_leaves_no_entry() {

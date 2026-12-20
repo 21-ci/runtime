@@ -42,8 +42,8 @@
 //! baseline (sub-millisecond services do not oscillate on noise).
 //!
 //! **Warm targets.** Demand is a decaying peak of running tasks (half-life [`DEMAND_HALF_LIFE`]);
-//! `per_proc = ceil(demand × headroom / Ps of the kind)` (0 below half an instance), capped by
-//! the profile, then by the node's warm memory share (lowest demand trimmed first); halved at
+//! Node-wide demand is rounded once (0 below half an instance), capped by
+//! the profile, then fitted to the node's warm memory share by marginal benefit per byte; halved at
 //! `High` pressure, zero at `Critical`; a service idle longer than its idle TTL gets no target
 //! (scale to zero). `min_instances` is a **floor** under all of that: exactly `min` instances
 //! node-wide (`min / Ps` per P, the first `min % Ps` Ps one more), not cut by the profile cap or
@@ -316,13 +316,108 @@ pub fn floor_spread(min_instances: u32, procs: u32) -> (u32, u32) {
     }
 }
 
+/// Bounded, exponentially aged inter-arrival learner. No request samples are retained.
+#[derive(Clone, Debug, Default)]
+pub struct RetentionModel {
+    bins: [f64; 16],
+    last: Option<Duration>,
+    setup: f64,
+    samples: u64,
+    error: f64,
+    prediction: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RetentionCalibration {
+    pub samples: u64,
+    /// EWMA absolute error of the previous inter-arrival prediction, seconds.
+    pub prediction_error: f64,
+    pub setup_cost: Duration,
+}
+
+impl RetentionModel {
+    pub fn observe_setup(&mut self, setup: Duration) {
+        if !setup.is_zero() {
+            self.setup = if self.setup == 0.0 {
+                setup.as_secs_f64()
+            } else {
+                self.setup * 0.8 + setup.as_secs_f64() * 0.2
+            };
+        }
+    }
+
+    pub fn observe(&mut self, now: Duration, setup: Duration) {
+        if let Some(last) = self.last {
+            let gap = now.saturating_sub(last).as_secs_f64();
+            if gap >= 300.0 {
+                self.bins = [0.0; 16];
+                self.samples = 0;
+                self.prediction = None;
+                self.last = Some(now);
+                self.observe_setup(setup);
+                self.samples = 1;
+                return;
+            }
+            let decay = (-gap / 120.0).exp();
+            for bin in &mut self.bins {
+                *bin *= decay;
+            }
+            let bucket = ((gap * 1000.0).max(1.0).log2().ceil() as usize).min(15);
+            self.bins[bucket] += 1.0;
+            if let Some(predicted) = self.prediction {
+                self.error += 0.125 * ((gap - predicted).abs() - self.error);
+            }
+            self.prediction = Some(self.quantile(0.8));
+        }
+        self.observe_setup(setup);
+        self.samples = self.samples.saturating_add(1);
+        self.last = Some(now);
+    }
+
+    fn quantile(&self, fraction: f64) -> f64 {
+        let total: f64 = self.bins.iter().sum();
+        let mut accumulated = 0.0;
+        for (i, n) in self.bins.iter().enumerate() {
+            accumulated += n;
+            if accumulated >= total * fraction && total > 0.0 {
+                return (1u64 << i) as f64 / 1000.0;
+            }
+        }
+        0.0
+    }
+
+    pub fn retention(&self, now: Duration, explicit: Option<Duration>, cap: Duration) -> Duration {
+        if let Some(explicit) = explicit {
+            return explicit.min(cap);
+        }
+        let Some(last) = self.last else { return Duration::ZERO };
+        let age = now.saturating_sub(last).as_secs_f64();
+        if self.samples < 3 || age >= 300.0 {
+            return Duration::ZERO;
+        }
+        // Expensive cold starts justify covering more of the observed gap distribution.
+        let percentile = if self.setup >= 0.01 { 0.9 } else { 0.7 };
+        let learned = self.quantile(percentile) * (-age / 120.0).exp();
+        Duration::from_secs_f64(learned.max(0.0)).min(cap)
+    }
+
+    pub fn snapshot(&self) -> RetentionCalibration {
+        RetentionCalibration {
+            samples: self.samples,
+            prediction_error: self.error,
+            setup_cost: Duration::from_secs_f64(self.setup),
+        }
+    }
+}
+
 /// One candidate warm target before the memory cap.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WarmWant {
     pub demand: f64,
     /// Wanted per P from demand (the floor is accounted separately).
     pub per_proc: u32,
-    /// Instances kept node-wide for `scaling.min_instances` (spread by [`floor_spread`]).
+    /// Before fitting: approved `scaling.min_instances`. After fitting: the granted floor or,
+    /// for a partial processor group, the exact total (spread by [`floor_spread`]).
     pub floor: u32,
     /// Ps of the artifact's kind.
     pub procs: u32,
@@ -348,11 +443,21 @@ impl WarmWant {
 }
 
 /// Apply pressure and the memory budget to the wanted targets, in place. `Critical` zeroes
-/// everything. Otherwise `High` halves the demand targets; floors are granted first, one instance
-/// at a time round-robin by descending demand, within [`FLOOR_SHARE_NORMAL`] of `budget_bytes`
-/// ([`FLOOR_SHARE_HIGH`] at `High`); then demand targets above the granted floors, by descending
-/// demand (stable on input order), until `budget_bytes` is used up.
+/// everything. Otherwise `High` halves node-wide demand; floors are granted first, round-robin
+/// by benefit per byte, within [`FLOOR_SHARE_NORMAL`] of `budget_bytes`
+/// ([`FLOOR_SHARE_HIGH`] at `High`). Remaining bytes are water-filled by marginal benefit.
+/// A residual exact total is returned in `floor`, with the uniform base in `per_proc`.
 pub fn fit_warm(wants: &mut [WarmWant], pressure: Pressure, budget_bytes: u64) {
+    let totals: Vec<u64> = wants
+        .iter()
+        .map(|w| u64::from(w.per_proc) * u64::from(w.procs))
+        .collect();
+    fit_warm_exact(wants, &totals, pressure, budget_bytes);
+}
+
+/// Fit node-wide discretionary totals, rounding only after the byte budget is applied.
+/// `totals` has one entry per candidate; missing entries request no discretionary copies.
+pub fn fit_warm_exact(wants: &mut [WarmWant], totals: &[u64], pressure: Pressure, budget_bytes: u64) {
     let floor_share = match pressure {
         Pressure::Normal => FLOOR_SHARE_NORMAL,
         Pressure::High => FLOOR_SHARE_HIGH,
@@ -365,20 +470,31 @@ pub fn fit_warm(wants: &mut [WarmWant], pressure: Pressure, budget_bytes: u64) {
         }
     };
     for w in wants.iter_mut() {
-        if pressure == Pressure::High {
-            w.per_proc /= 2;
-        }
         if w.procs == 0 {
             w.floor = 0;
         }
     }
     let bytes = |w: &WarmWant| w.instance_bytes.max(1);
+    let wanted_instances: Vec<u64> = wants
+        .iter()
+        .enumerate()
+        .map(|(i, w)| {
+            let n = totals
+                .get(i)
+                .copied()
+                .unwrap_or(0)
+                .min(u64::from(w.per_proc) * u64::from(w.procs));
+            if pressure == Pressure::High {
+                n / 2
+            } else {
+                n
+            }
+        })
+        .collect();
     let mut order: Vec<usize> = (0..wants.len()).collect();
     order.sort_by(|&a, &b| {
-        wants[b]
-            .demand
-            .partial_cmp(&wants[a].demand)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        let score = |i: usize| wants[i].demand.max(0.0) / bytes(&wants[i]) as f64;
+        score(b).total_cmp(&score(a))
     });
     // floors: round-robin one instance each until the floor cap is spent
     let mut floor_left = (budget_bytes as f64 * floor_share) as u64;
@@ -386,15 +502,29 @@ pub fn fit_warm(wants: &mut [WarmWant], pressure: Pressure, budget_bytes: u64) {
     for w in wants.iter_mut() {
         w.floor = 0;
     }
-    let mut progress = true;
-    while progress {
-        progress = false;
-        for &i in &order {
-            let w = &mut wants[i];
-            if w.floor < wanted[i] && bytes(w) <= floor_left {
-                floor_left -= bytes(w);
-                w.floor += 1;
-                progress = true;
+    loop {
+        let eligible: Vec<usize> = order
+            .iter()
+            .copied()
+            .filter(|&i| wants[i].floor < wanted[i] && bytes(&wants[i]) <= floor_left)
+            .collect();
+        if eligible.is_empty() {
+            break;
+        }
+        let round_bytes = eligible.iter().fold(0u64, |n, &i| n.saturating_add(bytes(&wants[i])));
+        let remaining = eligible.iter().map(|&i| wanted[i] - wants[i].floor).min().unwrap_or(0);
+        let rounds = (floor_left / round_bytes).min(u64::from(remaining));
+        if rounds > 0 {
+            for i in eligible {
+                wants[i].floor += rounds as u32;
+                floor_left -= rounds * bytes(&wants[i]);
+            }
+        } else {
+            for i in eligible {
+                if bytes(&wants[i]) <= floor_left {
+                    floor_left -= bytes(&wants[i]);
+                    wants[i].floor += 1;
+                }
             }
         }
     }
@@ -402,26 +532,148 @@ pub fn fit_warm(wants: &mut [WarmWant], pressure: Pressure, budget_bytes: u64) {
     for w in wants.iter() {
         left = left.saturating_sub(bytes(w).saturating_mul(u64::from(w.floor)));
     }
-    // demand targets: what they add above the granted floor must fit what is left
-    for i in order {
-        let w = &mut wants[i];
-        let affordable = u64::from(w.floor).saturating_add(left / bytes(w));
-        let per_proc = if w.procs == 0 {
-            0
+    // Water-fill by marginal benefit per byte, rather than donating the entire budget to
+    // the hottest service. Fixed iterations bound work independently of instance ceilings.
+    let score = |i: usize, n: u64| wants[i].demand.max(0.0) / ((n.saturating_add(1)) as f64 * bytes(&wants[i]) as f64);
+    let mut low = 0.0f64;
+    let mut high = order
+        .iter()
+        .map(|&i| score(i, u64::from(wants[i].floor)))
+        .fold(0.0, f64::max)
+        * 2.0;
+    let allocation = |i: usize, threshold: f64| -> u64 {
+        let floor = u64::from(wants[i].floor);
+        if wants[i].procs == 0 {
+            return 0;
+        }
+        let desired = if threshold > 0.0 {
+            (wants[i].demand.max(0.0) / (threshold * bytes(&wants[i]) as f64)) as u64
         } else {
-            u32::try_from(affordable / u64::from(w.procs))
-                .unwrap_or(u32::MAX)
-                .min(w.per_proc)
+            wanted_instances[i]
         };
-        let added = (u64::from(per_proc) * u64::from(w.procs)).saturating_sub(u64::from(w.floor));
-        left = left.saturating_sub(added.saturating_mul(bytes(w)));
-        w.per_proc = per_proc;
+        desired.min(wanted_instances[i]).max(floor)
+    };
+    for _ in 0..64 {
+        let threshold = (low + high) / 2.0;
+        let cost = order.iter().fold(0u64, |sum, &i| {
+            sum.saturating_add(
+                allocation(i, threshold)
+                    .saturating_sub(u64::from(wants[i].floor))
+                    .saturating_mul(bytes(&wants[i])),
+            )
+        });
+        if cost > left {
+            low = threshold;
+        } else {
+            high = threshold;
+        }
+    }
+    let mut granted: Vec<u64> = (0..wants.len()).map(|i| allocation(i, high)).collect();
+    for (i, n) in granted.iter_mut().enumerate() {
+        let floor = u64::from(wants[i].floor);
+        // Integer charging is authoritative even at floating-point threshold boundaries.
+        *n = (*n).min(floor.saturating_add(left / bytes(&wants[i])));
+        left -= n.saturating_sub(floor).saturating_mul(bytes(&wants[i]));
+    }
+    order.sort_by(|&a, &b| score(b, granted[b]).total_cmp(&score(a, granted[a])));
+    for i in order {
+        if wants[i].procs > 0 && granted[i] < wanted_instances[i] && bytes(&wants[i]) <= left {
+            granted[i] += 1;
+            left -= bytes(&wants[i]);
+        }
+    }
+    for (w, n) in wants.iter_mut().zip(granted) {
+        // Preserve the public representation: a residual exact total uses the spread field.
+        let n = n.min(u64::from(u32::MAX)) as u32;
+        w.per_proc = n.checked_div(w.procs).unwrap_or(0).min(w.per_proc);
+        if w.procs > 0 && !n.is_multiple_of(w.procs) {
+            w.floor = n;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_node_demand_is_not_rounded_to_processor_width() {
+        let base = WarmWant {
+            demand: 1.0,
+            per_proc: 1,
+            floor: 0,
+            procs: 4,
+            instance_bytes: 10,
+        };
+        for budget in [0, 9, 10, 30, 40] {
+            let mut wants = [base];
+            fit_warm_exact(&mut wants, &[1], Pressure::Normal, budget);
+            assert_eq!(wants[0].instances(), u64::from(budget >= 10));
+            assert!(wants[0].instances() * 10 <= budget);
+        }
+        let mut wants = [base];
+        fit_warm_exact(&mut wants, &[1], Pressure::High, 40);
+        assert_eq!(wants[0].instances(), 0);
+        let mut wants = [WarmWant { floor: 2, ..base }];
+        fit_warm_exact(&mut wants, &[1], Pressure::Normal, 40);
+        assert_eq!(wants[0].instances(), 2);
+    }
+
+    #[test]
+    fn inherited_retention_learns_gaps_ages_and_honors_overrides() {
+        let mut model = RetentionModel::default();
+        for n in 0..12 {
+            model.observe(Duration::from_secs(n * 2), Duration::from_millis(100));
+        }
+        let learned = model.retention(Duration::from_secs(22), None, Duration::from_secs(60));
+        assert!(learned >= Duration::from_secs(2));
+        assert!(learned <= Duration::from_secs(60));
+        assert_eq!(
+            model.retention(Duration::from_secs(22), Some(Duration::ZERO), Duration::from_secs(60)),
+            Duration::ZERO
+        );
+        assert_eq!(
+            model.retention(
+                Duration::from_secs(22),
+                Some(Duration::from_secs(7)),
+                Duration::from_secs(60)
+            ),
+            Duration::from_secs(7)
+        );
+        assert_eq!(
+            model.retention(Duration::from_secs(900), None, Duration::from_secs(60)),
+            Duration::ZERO
+        );
+        assert!(model.snapshot().samples > 0);
+        assert!(model.snapshot().prediction_error.is_finite());
+    }
+
+    #[test]
+    fn demand_can_use_a_partial_processor_group_without_exceeding_bytes() {
+        let mut wants = [WarmWant {
+            demand: 4.0,
+            per_proc: 1,
+            floor: 0,
+            procs: 8,
+            instance_bytes: 10,
+        }];
+        fit_warm(&mut wants, Pressure::Normal, 30);
+        assert_eq!(wants[0].instances(), 3);
+        assert_eq!(wants[0].spread(), (0, 3));
+        let mut wants = [WarmWant {
+            demand: 4.0,
+            per_proc: 1,
+            floor: 0,
+            procs: 8,
+            instance_bytes: 10,
+        }];
+        fit_warm(&mut wants, Pressure::High, 100);
+        assert_eq!(
+            wants[0].instances(),
+            4,
+            "High halves instances, not rounded per-P units"
+        );
+    }
 
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
@@ -727,11 +979,7 @@ mod tests {
         };
         let mut wants = [w(1.0, 3), w(9.0, 3), w(5.0, 3)];
         fit_warm(&mut wants, Pressure::Normal, 100);
-        assert_eq!(
-            wants.map(|w| w.per_proc),
-            [0, 3, 2],
-            "highest demand first: 60 + 40 bytes"
-        );
+        assert_eq!(wants.map(|w| w.per_proc), [0, 3, 2], "marginal benefit: 60 + 40 bytes");
         let mut wants = [w(1.0, 3), w(9.0, 3)];
         fit_warm(&mut wants, Pressure::High, 1000);
         assert_eq!(wants.map(|w| w.per_proc), [1, 1]);
@@ -1212,8 +1460,8 @@ mod tests {
         fit_warm(&mut wants, Pressure::Normal, 60);
         assert_eq!(
             wants.map(|w| w.instances()),
-            [4, 2, 0],
-            "20 B floor first, then 40 B: highest demand gets 2 per P"
+            [3, 2, 1],
+            "20 B floor first, then marginal benefit shares the remaining 40 B"
         );
         // High halves demand first, and floors get a quarter of the budget
         let mut wants = [w(9.0, 4, 0), w(0.0, 0, 4)];

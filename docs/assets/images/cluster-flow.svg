@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" viewBox="0 0 480 740" role="img" aria-labelledby="title desc">
+  <title id="title">Scheduling and fenced migration</title>
+  <desc id="desc">The request data path checks admission limits, then queues or executes work on ready capacity; ordinary requests do not trigger migration. The separate migration control path first preflights an eligible destination, then drains and fences the source, imports state and commits placement before reopening destination admission. Automatic balancing requires RT_AUTO_BALANCE=1. Decorative emphasis ends after four seconds; all information remains visible without motion.</desc>
+  <style>
+    .box { fill: #f8fafc; stroke: #475569; stroke-width: 2; }
+    text { fill: #172033; font-family: Inter, system-ui, sans-serif; font-size: 18px; text-anchor: middle; }
+    .heading { font-weight: 600; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+    .focus { animation: emphasis 4s ease-out 1; }
+    @keyframes emphasis { 0%, 100% { stroke-width: 2; } 50% { stroke-width: 5; } }
+    @media (prefers-reduced-motion: reduce) { .focus { animation: none; } }
+  </style>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker></defs>
+  <rect width="480" height="740" rx="12" fill="#fff"/>
+  <text x="240" y="35" class="heading">Request data path</text>
+  <rect x="35" y="55" width="410" height="68" rx="8" class="box"/>
+  <text x="240" y="83">Admission</text><text x="240" y="108">Service limits and bounded queue</text>
+  <path d="M240 123 V157" class="arrow"/>
+  <rect x="35" y="160" width="410" height="68" rx="8" class="box focus"/>
+  <text x="240" y="188">Queue or execute on ready capacity</text><text x="240" y="213">Ordinary requests do not migrate Apps</text>
+  <path d="M35 252 H445" stroke="#475569" stroke-dasharray="6 5"/>
+  <rect x="35" y="265" width="410" height="68" rx="8" class="box"/>
+  <text x="240" y="293" class="heading">Separate migration control path</text><text x="240" y="318">Manual move or opted-in balancing</text>
+  <path d="M240 333 V367" class="arrow"/>
+  <rect x="35" y="370" width="410" height="68" rx="8" class="box"/>
+  <text x="240" y="398">Preflight destination and eligibility</text><text x="240" y="423">Before source drain or fencing</text>
+  <path d="M240 438 V472" class="arrow"/>
+  <rect x="35" y="475" width="410" height="68" rx="8" class="box focus"/>
+  <text x="240" y="503">Drain source → fence ownership</text><text x="240" y="528">Transfer and import prepared state</text>
+  <path d="M240 543 V577" class="arrow"/>
+  <rect x="35" y="580" width="410" height="68" rx="8" class="box"/>
+  <text x="240" y="608">Commit authoritative placement</text><text x="240" y="633">Then reopen destination admission</text>
+  <text x="240" y="687">Failure: inspect placement and fences.</text>
+  <text x="240" y="714">Never reopen two writable owners.</text>
+</svg>

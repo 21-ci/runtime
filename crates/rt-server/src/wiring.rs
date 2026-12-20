@@ -15,6 +15,7 @@
 mod migration_hooks;
 
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -92,6 +93,9 @@ const NO_ROOT_TOKEN_CONTROL: &str = "disabled (503 control_disabled)";
 /// How long a graceful shutdown waits for in-flight tasks (`shutdown.grace`).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// How often tenant storage is re-measured on disk for the storage quota.
+/// Cadence of the ingress reconciler (`RT_INGRESS_CONFIG`), and the bound on one pass.
+const INGRESS_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+const INGRESS_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 const STORAGE_SCAN_INTERVAL: Duration = Duration::from_secs(30);
 /// How often unreferenced asset blobs and expired upload sessions are collected.
 const ASSET_GC_INTERVAL: Duration = Duration::from_secs(600);
@@ -986,6 +990,82 @@ where
         }
     });
     (task, pass)
+}
+
+/// Ingress reconciler loop: every `every`, while `gate` holds (the fenced cluster leader, the one
+/// writer), one bounded `pass`; a failing pass is logged and retried next tick. Ends on shutdown.
+/// Without `RT_INGRESS_CONFIG` the caller never spawns it, so a disabled ingress does no I/O.
+fn spawn_ingress_loop<G, F, Fut>(
+    every: Duration,
+    bound: Duration,
+    shutdown: watch::Receiver<bool>,
+    gate: G,
+    pass: F,
+) -> JoinHandle<()>
+where
+    G: Fn() -> bool + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    spawn_healthy_maintenance(every, bound, shutdown, gate, pass)
+}
+
+/// Bounded, serial background work which is cancelled when leadership or resource health is lost.
+fn spawn_healthy_maintenance<G, F, Fut>(
+    every: Duration,
+    bound: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    gate: G,
+    pass: F,
+) -> JoinHandle<()>
+where
+    G: Fn() -> bool + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            if !gate() {
+                continue;
+            }
+            let work = tokio::time::timeout(bound, pass());
+            tokio::pin!(work);
+            let mut health = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return,
+                    _ = health.tick() => {
+                        if !gate() {
+                            tracing::warn!("background maintenance cancelled after health or leadership loss; pending work will be retried");
+                            break;
+                        }
+                    }
+                    result = &mut work => {
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => tracing::warn!(%error, "background preparation failed"),
+                            Err(_) => tracing::warn!("background preparation timed out"),
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    })
 }
 
 struct Inner {
@@ -2911,6 +2991,82 @@ pub async fn start_with(
         periodic.push(pass);
     }
 
+    if std::env::var_os("RT_INGRESS_CONFIG").is_some_and(|p| !p.is_empty()) {
+        // Single writer: only the fenced leader reconciles; stopped by the shutdown signal.
+        let cluster = cluster.clone();
+        let gate_node = node.clone();
+        background.push(spawn_ingress_loop(
+            INGRESS_RECONCILE_INTERVAL,
+            INGRESS_RECONCILE_TIMEOUT,
+            shutdown_rx.clone(),
+            move || {
+                gate_node.healthy()
+                    && !gate_node.draining()
+                    && rt_api::state::ClusterControl::is_fenced_leader(&*cluster)
+            },
+            crate::ingress::reconcile,
+        ));
+    }
+
+    {
+        // Only the healthy fenced leader prepares likely live deployments. No tenant invocation,
+        // download or build is admitted: prefetch only promotes verified T2 artifacts.
+        let gate_node = node.clone();
+        let gate_cluster = cluster.clone();
+        let prefetch_node = node.clone();
+        let cursor = Arc::new(Mutex::new(0usize));
+        // The interval fires at once: the first pass is skipped so a start is not warmed behind the
+        // preload settings; only the node's own lifetime (a full period) justifies a prefetch.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        background.push(spawn_healthy_maintenance(
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            shutdown_rx.clone(),
+            move || {
+                gate_node.healthy()
+                    && !gate_node.draining()
+                    && gate_node.governor.pressure() == rt_mem::Pressure::Normal
+                    && rt_api::state::ClusterControl::is_fenced_leader(&*gate_cluster)
+            },
+            move || {
+                let node = prefetch_node.clone();
+                let cursor = cursor.clone();
+                let first = !started.swap(true, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    let services = node.specs.services.load();
+                    if first || services.is_empty() {
+                        return Ok(());
+                    }
+                    let mut offset = cursor.lock();
+                    *offset %= services.len();
+                    for service in services.values().cycle().skip(*offset).take(services.len().min(2)) {
+                        let Some((entry, _)) = node.specs.lookup(service.id) else {
+                            continue;
+                        };
+                        let key = PreparedKey {
+                            digest: entry.digest,
+                            kind: entry.runtime,
+                            engine_fp: match entry.runtime {
+                                RuntimeKind::Deno => deno_fp,
+                                RuntimeKind::Wasm => wasm_fp,
+                            },
+                        };
+                        match entry.runtime {
+                            RuntimeKind::Deno => {
+                                node.deno_cache.prefetch(std::slice::from_ref(&key), 1, 4 * MIB);
+                            }
+                            RuntimeKind::Wasm => {
+                                node.wasm_cache.prefetch(std::slice::from_ref(&key), 1, 4 * MIB);
+                            }
+                        }
+                    }
+                    *offset = (*offset + 2) % services.len();
+                    Ok(())
+                }
+            },
+        ));
+    }
+
     if cfg.backup.enabled {
         {
             let cluster = cluster.clone();
@@ -2958,6 +3114,120 @@ pub async fn start_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_loop_runs_only_as_leader_and_stops_on_shutdown_without_duplicates() {
+        let (tx, rx) = watch::channel(false);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader = Arc::new(AtomicBool::new(false));
+        let (r, l) = (runs.clone(), leader.clone());
+        let h = spawn_ingress_loop(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            rx,
+            move || l.load(Ordering::SeqCst),
+            move || {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("boom")
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "follower must not reconcile");
+        leader.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let n = runs.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&n), "failures are retried each tick, got {n}");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), n, "no pass after shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_cancels_inflight_work_when_health_is_lost() {
+        let (tx, rx) = watch::channel(false);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let completed = Arc::new(AtomicBool::new(false));
+        let (gate, done) = (healthy.clone(), completed.clone());
+        let task = spawn_healthy_maintenance(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            move || gate.load(Ordering::SeqCst),
+            move || {
+                let done = done.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        healthy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "lost health must cancel the running pass"
+        );
+        tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_does_not_start_after_shutdown() {
+        let (tx, rx) = watch::channel(true);
+        let task = spawn_healthy_maintenance(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            || true,
+            || async { panic!("shutdown must prevent maintenance") },
+        );
+        task.await.unwrap();
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_cancels_a_running_pass_on_lost_gate_and_retries_when_restored() {
+        let (tx, rx) = watch::channel(false);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gate, starts, finishes) = (allowed.clone(), started.clone(), completed.clone());
+        let task = spawn_ingress_loop(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            move || gate.load(Ordering::SeqCst),
+            move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let finishes = finishes.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    finishes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        allowed.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        allowed.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            completed.load(Ordering::SeqCst) >= 1,
+            "durable pending work must be retried"
+        );
+        tx.send(true).unwrap();
+        task.await.unwrap();
+    }
 
     #[test]
     fn schedules_missing_from_the_restored_catalog_are_stale() {

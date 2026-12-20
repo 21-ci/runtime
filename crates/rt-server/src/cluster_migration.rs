@@ -43,6 +43,7 @@ pub struct MigrationRuntime {
     artifacts: Arc<dyn ArtifactStore>,
     local: DashMap<String, Arc<Mutex<LocalTransfer>>>,
     running: DashMap<String, ()>,
+    copy_budgets: DashMap<String, u64>,
     operations: DashMap<ServiceId, Arc<tokio::sync::Mutex<()>>>,
     phase_started: DashMap<String, Instant>,
     pub observer: OnceLock<Arc<dyn Fn(MigrationObservation) + Send + Sync>>,
@@ -89,6 +90,7 @@ impl MigrationRuntime {
             artifacts,
             local: DashMap::new(),
             running: DashMap::new(),
+            copy_budgets: DashMap::new(),
             operations: DashMap::new(),
             phase_started: DashMap::new(),
             observer: OnceLock::new(),
@@ -107,6 +109,10 @@ impl MigrationRuntime {
             .migration_authority()
             .migration(id)
             .ok_or_else(|| failure(404, "migration_not_found", "migration not found"))?;
+        let exhausted = self
+            .copy_budgets
+            .get(id)
+            .is_some_and(|budget| m.progress.bytes_copied.saturating_add(bytes) > *budget);
         let progress = MigrationProgress {
             bytes_copied: m.progress.bytes_copied.saturating_add(bytes),
             bytes_total: m
@@ -122,7 +128,11 @@ impl MigrationRuntime {
             progress,
             now_ms: now(),
         })
-        .await
+        .await?;
+        if exhausted {
+            return Err(failure(409, "migration_copy_budget", "automatic copy budget exhausted"));
+        }
+        Ok(())
     }
 
     pub fn manages(&self, service: ServiceId) -> bool {
@@ -294,6 +304,14 @@ impl MigrationRuntime {
         }
     }
     async fn create(self: &Arc<Self>, service: ServiceId, req: MigrationRequest) -> Result<Value, ClusterApiError> {
+        self.create_budgeted(service, req, None).await
+    }
+    async fn create_budgeted(
+        self: &Arc<Self>,
+        service: ServiceId,
+        req: MigrationRequest,
+        budget: Option<u64>,
+    ) -> Result<Value, ClusterApiError> {
         if !self.node.is_fenced_leader() {
             return Err(failure(503, "not_leader", "migration requires the control leader"));
         }
@@ -375,6 +393,9 @@ impl MigrationRuntime {
             "migration.started",
             json!({"migration":m.id,"service":m.service,"from":m.from,"to":m.to}),
         );
+        if let Some(budget) = budget {
+            self.copy_budgets.insert(m.id.clone(), budget);
+        }
         self.spawn(m.id.clone(), false);
         Ok(json!(m))
     }
@@ -401,9 +422,12 @@ impl MigrationRuntime {
                 }
             }
             this.running.remove(&id);
+            this.copy_budgets.remove(&id);
         });
     }
     pub async fn run(self: Arc<Self>) {
+        let automatic = std::env::var("RT_AUTO_BALANCE").is_ok_and(|v| v == "1");
+        let mut last_balance = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(500));
         loop {
             tick.tick().await;
@@ -414,6 +438,95 @@ impl MigrationRuntime {
                 self.spawn(m.id, true);
             }
             self.fail_over_dead_primaries().await;
+            if automatic && last_balance.elapsed() >= Duration::from_secs(60) {
+                last_balance = Instant::now();
+                self.balance_once().await;
+            }
+        }
+    }
+    /// Deliberately serialized and rate-limited. Reconciliation never replays owner work:
+    /// it submits an ordinary migration, whose recovery either aborts or completes the flip.
+    async fn balance_once(self: &Arc<Self>) {
+        let view = self.node.view();
+        if !self.node.is_fenced_leader() || !view.has_quorum {
+            return;
+        }
+        let authority = self.node.migration_authority();
+        if !authority.active_migrations().is_empty() {
+            return;
+        }
+        let Ok(nodes) = self.node.nodes().await else { return };
+        let timestamp = now();
+        let ttl = i64::from(view.settings.heartbeat_ms).saturating_mul(3);
+        let mut recent_moves = 0usize;
+        let mut copied = 0u64;
+        let placements = authority.placements();
+        let Ok(adapter) = self.adapter() else { return };
+        let Ok(readiness) = adapter.placement_status().await else {
+            return;
+        };
+        for placement in &placements {
+            for migration in authority.migrations(placement.service) {
+                if timestamp.saturating_sub(migration.started_at) < 3_600_000 {
+                    recent_moves += 1;
+                    copied = copied.saturating_add(migration.progress.bytes_total);
+                }
+            }
+        }
+        // One copy at a time, four attempts/hour, and no further copies after 256 MiB/hour.
+        if recent_moves >= 4 || copied >= 256 * 1024 * 1024 {
+            return;
+        }
+        for placement in placements {
+            if placement.pinned
+                || authority
+                    .migrations(placement.service)
+                    .iter()
+                    .any(|m| timestamp.saturating_sub(m.updated_at) < 900_000)
+            {
+                continue;
+            }
+            let Some(source) = nodes.iter().find(|n| n.id == placement.primary) else {
+                continue;
+            };
+            for target in &nodes {
+                if !super::balance::eligible(source, target, timestamp, ttl) {
+                    continue;
+                }
+                // Require an existing resident replica; never create a new residency implicitly.
+                if !placement.standbys.contains(&target.id) {
+                    continue;
+                }
+                let ready = readiness["items"].as_array().is_some_and(|items| {
+                    items.iter().any(|item| {
+                        item["service"] == placement.service.to_string()
+                            && item["gen"] == placement.gen
+                            && item["nodes"].as_array().is_some_and(|reports| {
+                                reports
+                                    .iter()
+                                    .any(|report| report["node"] == target.id && report["status"] == "cached_ready")
+                            })
+                    })
+                });
+                if !ready {
+                    continue;
+                }
+                let epoch = self.node.epoch();
+                if !self.node.is_fenced_leader() || !self.node.view().has_quorum {
+                    return;
+                }
+                let request = MigrationRequest {
+                    to: target.id.clone(),
+                    opts: MigrationOptions::default(),
+                };
+                if self.node.epoch() != epoch {
+                    return;
+                }
+                let _ = self
+                    .create_budgeted(placement.service, request, Some(256 * 1024 * 1024 - copied))
+                    .await;
+                return;
+            }
         }
     }
     /// Promote a standby for every placed service whose primary node is down. The leader's own
@@ -486,7 +599,12 @@ impl MigrationRuntime {
         let source = self.peer(&m, &m.from, "prepare_source", json!({})).await?;
         self.peer(&m, &m.to, "prepare", source).await?;
         self.transition(id, CopyingData, None, None).await?;
-        self.peer(&m, &m.to, "sync", json!({})).await?;
+        let copied = self.peer(&m, &m.to, "sync", json!({})).await?;
+        let bytes = copied
+            .get("bytes")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| failure(409, "migration_manifest_invalid", "target did not report copied bytes"))?;
+        self.progress(id, bytes, 0).await?;
         self.transition(id, CatchingUp, None, None).await?;
         let deadline = Instant::now() + Duration::from_secs(600);
         let mut converged = 0;

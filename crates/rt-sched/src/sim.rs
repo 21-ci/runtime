@@ -38,6 +38,148 @@ use crate::scheduler::Scheduler;
 use crate::task::{Task, TaskHandle, TaskState};
 use crate::trace::{PickSource, TraceEvent};
 
+#[cfg(test)]
+mod retention_tests {
+    use super::*;
+
+    #[test]
+    fn replay_charges_expiry_waste_and_cold_setup_in_all_policies() {
+        let arrivals = [
+            RetentionArrival {
+                at: Duration::ZERO,
+                setup: Duration::from_millis(80),
+            },
+            RetentionArrival {
+                at: Duration::from_secs(1),
+                setup: Duration::from_millis(80),
+            },
+            RetentionArrival {
+                at: Duration::from_secs(100),
+                setup: Duration::from_millis(80),
+            },
+        ];
+        let replay = replay_retention(&arrivals, Duration::from_secs(10), Duration::from_secs(60));
+        assert_eq!(replay.fixed.requests, 3);
+        assert_eq!(replay.fixed.cold, 2);
+        assert_eq!(replay.fixed.setup, Duration::from_millis(160));
+        assert_eq!(replay.fixed.retained, Duration::from_secs(21));
+        for outcome in [replay.adaptive, replay.histogram] {
+            assert_eq!(outcome.requests, 3);
+            assert!(outcome.cold >= 1);
+            assert!(outcome.retained <= Duration::from_secs(180));
+            assert!(outcome.setup >= Duration::from_millis(80));
+        }
+    }
+
+    #[test]
+    fn replay_is_causal_and_empty_input_has_no_cost() {
+        let empty = replay_retention(&[], Duration::from_secs(10), Duration::from_secs(60));
+        assert_eq!(empty.fixed, RetentionOutcome::default());
+        assert_eq!(empty.adaptive, RetentionOutcome::default());
+        assert_eq!(empty.histogram, RetentionOutcome::default());
+        let arrivals: Vec<_> = (0..20)
+            .map(|n| RetentionArrival {
+                at: Duration::from_secs(n),
+                setup: Duration::from_millis(50),
+            })
+            .collect();
+        let result = replay_retention(&arrivals, Duration::from_secs(10), Duration::from_secs(60));
+        assert!(
+            result.adaptive.final_ttl < Duration::from_secs(20),
+            "five warm hits subtract retention"
+        );
+        assert!(result.histogram.final_ttl <= Duration::from_secs(2));
+    }
+}
+
+/// One measured setup cost and arrival in a single-service, single-idle-copy replay.
+/// Times must be monotonic. There is no concurrency or scheduler-policy change in this model.
+#[derive(Clone, Copy, Debug)]
+pub struct RetentionArrival {
+    pub at: Duration,
+    pub setup: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionOutcome {
+    pub requests: u64,
+    pub cold: u64,
+    pub setup: Duration,
+    /// Idle copy-seconds, including the final unused retention tail.
+    pub retained: Duration,
+    pub expired_unused: u64,
+    pub final_ttl: Duration,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RetentionReplay {
+    pub fixed: RetentionOutcome,
+    pub adaptive: RetentionOutcome,
+    pub histogram: RetentionOutcome,
+}
+
+/// Replay the same causal trace through tuned fixed TTL, multiplicative-on-cold /
+/// additive-after-five-warm retention, and the aged histogram learner. Charging the final
+/// unused tail prevents policies from hiding retained memory beyond the last arrival.
+pub fn replay_retention(arrivals: &[RetentionArrival], fixed: Duration, cap: Duration) -> RetentionReplay {
+    fn replay(arrivals: &[RetentionArrival], fixed: Duration, cap: Duration, policy: u8) -> RetentionOutcome {
+        let mut out = RetentionOutcome::default();
+        let mut model = crate::autoscale::RetentionModel::default();
+        let mut previous: Option<Duration> = None;
+        let mut ttl = fixed.min(cap);
+        let mut warm_hits = 0;
+        let adaptive_min = Duration::from_secs(10).min(cap);
+        for arrival in arrivals {
+            let cold = match previous {
+                None => true,
+                Some(previous) => {
+                    assert!(arrival.at >= previous, "retention replay arrivals must be monotonic");
+                    let gap = arrival.at - previous;
+                    out.retained = out.retained.saturating_add(gap.min(ttl));
+                    if gap >= ttl {
+                        out.expired_unused += u64::from(!ttl.is_zero());
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            out.requests += 1;
+            if cold {
+                out.cold += 1;
+                out.setup = out.setup.saturating_add(arrival.setup);
+            }
+            model.observe(arrival.at, arrival.setup);
+            if policy == 1 {
+                if cold {
+                    ttl = ttl.saturating_mul(2).max(adaptive_min).min(cap);
+                    warm_hits = 0;
+                } else {
+                    warm_hits += 1;
+                    if warm_hits == 5 {
+                        ttl = ttl.saturating_sub(Duration::from_secs(2)).max(adaptive_min);
+                        warm_hits = 0;
+                    }
+                }
+            } else if policy == 2 && model.snapshot().samples >= 3 {
+                ttl = model.retention(arrival.at, None, cap);
+            }
+            previous = Some(arrival.at);
+        }
+        if previous.is_some() {
+            out.retained = out.retained.saturating_add(ttl);
+            out.expired_unused += u64::from(!ttl.is_zero());
+            out.final_ttl = ttl;
+        }
+        out
+    }
+    RetentionReplay {
+        fixed: replay(arrivals, fixed, cap, 0),
+        adaptive: replay(arrivals, fixed, cap, 1),
+        histogram: replay(arrivals, fixed, cap, 2),
+    }
+}
+
 /// Result of one [`SimScheduler::step`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepResult {

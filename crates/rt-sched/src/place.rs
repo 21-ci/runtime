@@ -273,7 +273,11 @@ impl SchedInner {
     /// if that one is full (so both are), to `GRQ[kind]`.
     fn place_external(&self, task: &Arc<Task>) {
         let kind = task.shared.kind;
-        let n = self.count_procs(kind);
+        // Keep membership stable until enqueue: re-kind drains the old queue under the
+        // exclusive side of this lock before publishing the new kind.
+        let topology = self.placement_procs.read();
+        let candidates = &topology[kind.idx()];
+        let n = candidates.len();
         if n == 0 {
             self.place_grq(task);
             return;
@@ -290,17 +294,62 @@ impl SchedInner {
                 (a, b)
             }
         });
-        let nth = |i: usize| self.procs.iter().filter(|p| p.kind() == kind).nth(i).cloned();
-        let (Some(pa), Some(pb)) = (nth(a), nth(b)) else {
-            self.place_grq(task);
-            return;
-        };
-        let chosen = if pb.lrq.len() < pa.lrq.len() { pb } else { pa };
+        let pa = self.proc(candidates[a]);
+        let pb = self.proc(candidates[b]);
+        let fallback = if pb.lrq.len() < pa.lrq.len() { pb } else { pa };
+        let chosen = self.ready_placement(task, fallback).unwrap_or(fallback);
         if chosen.lrq.len() >= chosen.lrq.capacity() {
             self.place_grq(task);
         } else {
-            self.place_on_proc(task, &chosen);
+            self.place_on_proc(task, chosen);
         }
+    }
+
+    /// A ready hint is not a reservation. Validate the reciprocal live binding and retain
+    /// the ordinary winner whenever readiness would cost more queue time than it saves.
+    fn ready_placement<'a>(&'a self, task: &Task, fallback: &Processor) -> Option<&'a Arc<Processor>> {
+        let key = {
+            let ext = task.shared.ext.lock();
+            let info = ext.info.as_ref()?;
+            if !info.affine {
+                return None;
+            }
+            crate::WarmKey {
+                service: info.service,
+                key: info.key,
+            }
+        };
+        let rank = self.warm.ready_rank(key)?;
+        let machine = self.machines.get(rank as usize)?;
+        let pid = machine.proc()?;
+        let p = self.procs.get(pid.0 as usize)?;
+        if p.machine() != Some(machine.id)
+            || p.kind() != task.shared.kind
+            || p.status() == rt_types::ProcStatus::Rekinding
+            || p.lrq.len() >= p.lrq.capacity()
+        {
+            return None;
+        }
+        let load = |p: &Processor| {
+            p.lrq
+                .len()
+                .saturating_add(usize::from(p.runnext.lock().is_some()))
+                .saturating_add(usize::from(p.status() == rt_types::ProcStatus::Running))
+        };
+        let extra = load(p).saturating_sub(load(fallback));
+        if extra == 0 {
+            return Some(p);
+        }
+        // Queue length alone cannot distinguish CPU and I/O. Without measured history
+        // never accept additional wait just to chase a hint.
+        let setup = self.warm.setup_cost(key)?;
+        let wait_ns = self.p90_wait_ns[task.shared.kind.idx()].load(Ordering::Relaxed);
+        if wait_ns == 0 {
+            return None;
+        }
+        let wait = Duration::from_nanos(wait_ns).saturating_mul(u32::try_from(extra).unwrap_or(u32::MAX));
+        // Leave a 1/8 noise margin and use strict comparison at the boundary.
+        (wait.saturating_add(setup / 8) < setup).then_some(p)
     }
 
     fn place_grq(&self, task: &Arc<Task>) {

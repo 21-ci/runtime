@@ -14,6 +14,8 @@
 //! node, witness-only cluster) the barrier adds nothing. Invoke traffic is not covered: `data.db`
 //! changes replicate on the next pull, so a write acknowledged in that window can be lost on failover.
 
+#[path = "balance.rs"]
+mod balance;
 #[path = "cluster_migration.rs"]
 pub(crate) mod migration;
 
@@ -151,9 +153,22 @@ impl ClusterAdapter {
         if let Some(queue) = self.queue.get() {
             queue.set_service_active(service, false);
         }
+        let deadline = tokio::time::Instant::now() + drain;
         hold.freeze(generation, drain)
             .await
-            .map_err(|_| ClusterApiError::new(503, "drain_timeout", "service did not drain"))
+            .map_err(|_| ClusterApiError::new(503, "drain_timeout", "service did not drain"))?;
+        // Response-body and WebSocket lifetimes extend beyond request dispatch.
+        while rt_obs::active_streams(service) != 0 {
+            if tokio::time::Instant::now() >= deadline {
+                return Err(ClusterApiError::new(
+                    503,
+                    "drain_timeout",
+                    "service streams did not drain",
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Ok(())
     }
 
     pub(crate) async fn migration_activate(&self, service: ServiceId, generation: u64) -> Result<(), ClusterApiError> {
@@ -362,6 +377,31 @@ impl ClusterAdapter {
 }
 
 impl ClusterControl for ClusterAdapter {
+    fn ingress(
+        &self,
+        update: Option<serde_json::Value>,
+    ) -> ClusterFuture<'_, Result<serde_json::Value, ClusterApiError>> {
+        Box::pin(async move {
+            if update.is_some() && self.is_member() {
+                if !self.node.is_fenced_leader() {
+                    return Err(ClusterApiError::new(503, "not_leader", "leader authority required"));
+                }
+                let health = self.node.heartbeat().await.map_err(|e| self.api_err(e))?;
+                if !health.healthy {
+                    return Err(ClusterApiError::new(503, "no_quorum", "cluster authority unavailable"));
+                }
+            }
+            crate::ingress::ingress(update).await.map_err(|error| {
+                let (status, code) = match error.to_string().as_str() {
+                    "stale_generation" => (409, "stale_generation"),
+                    "invalid_instance" => (400, "invalid_instance"),
+                    _ => (503, "disabled"),
+                };
+                ClusterApiError::new(status, code, code)
+            })
+        })
+    }
+
     fn owns_service(&self, service: ServiceId) -> bool {
         if !self.is_member() {
             return true;

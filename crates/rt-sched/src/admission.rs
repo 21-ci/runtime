@@ -738,11 +738,15 @@ impl SvcSlot {
         if **cur == next {
             return;
         }
-        if cur.service.version != next.service.version {
-            // A new version: what the old one took says nothing about it.
+        if cur.service.version != next.service.version || cur.key != next.key {
+            // Learned capacity and latency belong to an artifact, not just the service ID.
             for p in &self.pred_ns {
                 p.store(0, SeqCst);
             }
+            let mut scale = self.scale.lock();
+            scale.st = ScaleState::default();
+            scale.last_ns = Some(req.now_ns);
+            scale.wait_ewma_ns = 0.0;
         }
         drop(cur);
         let (min, max) = next.bounds();
@@ -1813,6 +1817,7 @@ impl<T> Admission<T> {
         for (si, shard) in self.services.iter().enumerate() {
             slots.extend(shard.read().values().map(|s| (si, s.clone())));
         }
+        slots.sort_by_key(|(_, slot)| slot.service);
         let mut idle: Vec<(usize, ServiceId)> = Vec::new();
         reports.reserve(slots.len());
         for (si, slot) in &slots {
@@ -1985,6 +1990,23 @@ mod edge_tests {
 
     fn svc() -> ServiceId {
         ServiceId::from_u128(2)
+    }
+
+    #[test]
+    fn a_new_artifact_does_not_inherit_old_demand_or_latency() {
+        let req = version_req(1, SlotClass::Throttled);
+        let slot = SvcSlot::new(&req, Arc::new(TenantSlot::new(req.service.tenant)));
+        {
+            let mut scale = slot.scale.lock();
+            scale.st.demand = 90.0;
+            scale.st.baseline = Some(Duration::from_secs(4));
+            scale.timeouts = 3;
+        }
+        slot.observe(&version_req(2, SlotClass::Throttled));
+        let scale = slot.scale.lock();
+        assert_eq!(scale.st.demand, 0.0);
+        assert_eq!(scale.st.baseline, None);
+        assert_eq!(scale.timeouts, 3, "cumulative service outcomes survive version churn");
     }
 
     #[test]

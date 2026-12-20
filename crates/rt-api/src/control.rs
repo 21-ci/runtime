@@ -4231,6 +4231,8 @@ async fn data_export_hint(State(s): State<ApiState>, a: Auth, Path(id): Path<Str
         crate::cluster::nodes_delete, crate::cluster::tokens_issue, crate::cluster::settings_put,
         crate::cluster::leader_transfer, crate::cluster::cluster_promote, crate::cluster::events_list,
         crate::cluster::heartbeat,
+        crate::cluster::ingress_get, crate::cluster::ingress_put,
+        crate::cluster::performance_get, crate::cluster::service_performance_get,
         crate::cluster::migration_api::migrations_create,
         crate::cluster::migration_api::migrations_list,
         crate::cluster::migration_api::migrations_get,
@@ -4683,6 +4685,14 @@ mod tests {
             names,
             ["limit", "cursor", "slug", "project", "environment", "tenant", "include"]
         );
+        let tenant = services
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "tenant")
+            .unwrap();
+        assert_eq!(tenant["in"], "query");
+        assert_ne!(tenant["required"], json!(true), "tenant filtering must remain optional");
     }
 
     #[test]

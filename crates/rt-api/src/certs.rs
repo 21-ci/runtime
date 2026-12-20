@@ -13,7 +13,6 @@ use crate::dto::TlsView;
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::state::ApiState;
 use rt_sec::Scope;
-use rt_store::MetaStore;
 
 /// An uploaded certificate for one host.
 #[derive(Debug, Deserialize, ToSchema)]

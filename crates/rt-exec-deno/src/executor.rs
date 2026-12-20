@@ -206,11 +206,13 @@ impl DenoExecutor {
     /// process (flags, platform with `v8_platform_threads` workers).
     pub fn new(cfg: DenoExecutorConfig, host: HostServices) -> Self {
         init_v8_once(&cfg);
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        shared.borrow_mut().warm.publisher = cfg.warm_targets.clone().map(crate::warm::ReadyPool::new);
         Self {
             cfg,
             host,
             interrupter: DenoInterrupter::new(),
-            shared: Rc::default(),
+            shared,
             metrics: None,
         }
     }
@@ -253,6 +255,16 @@ impl Executor for DenoExecutor {
     type Prepared = DenoPrepared;
 
     fn start(&mut self, spec: TaskSpec, prepared: Arc<DenoPrepared>, cx: ExecCx) -> TaskFuture {
+        if let Some(warm) = &self.cfg.warm_targets {
+            let mut shared = self.shared.borrow_mut();
+            if !shared.warm.publisher.as_ref().is_some_and(|p| p.current()) {
+                shared.warm.publisher = Some(crate::warm::ReadyPool::new(warm.clone()));
+            }
+            warm.observe_arrival(WarmKey {
+                service: spec.service.service,
+                key: prepared.key,
+            });
+        }
         self.note_template(&spec, &prepared);
         let run = TaskRun {
             cfg: self.cfg.clone(),
@@ -429,6 +441,19 @@ impl DenoExecutor {
         } else {
             warm.shed_to(|id| target_of(&self.cfg, id).max(migration_services.get(&id.service).copied().unwrap_or(0)))
         };
+        if !kept.is_empty() {
+            if let Some(warm) = &self.cfg.warm_targets {
+                for id in s.templates.values().map(|t| t.id) {
+                    warm.observe_lifecycle(
+                        WarmKey {
+                            service: id.service.service,
+                            key: id.key,
+                        },
+                        rt_sched::warm::WarmLifecycle::Pressure,
+                    );
+                }
+            }
+        }
         keepalive(self.metrics.as_deref(), "shed", kept.len());
         s.dispose.extend(kept);
         pressure
@@ -442,6 +467,9 @@ impl DenoExecutor {
         let now = Instant::now();
         let cfg = &self.cfg;
         let pool_size = self.pool_size();
+        if let Some(publisher) = &self.shared.borrow().warm.publisher {
+            publisher.refresh();
+        }
         let mut s = self.shared.borrow_mut();
         let Shared {
             warm,
@@ -519,7 +547,7 @@ impl DenoExecutor {
         let now = Instant::now();
         let picked = {
             let s = self.shared.borrow();
-            if s.templates.is_empty() {
+            if s.templates.is_empty() || !s.warming.is_empty() {
                 return;
             }
             let building: usize = s.warming.values().sum();
@@ -569,7 +597,7 @@ impl DenoExecutor {
             started: now,
             warmup: true,
         };
-        let deadline = now + limits.wall;
+        let deadline = now + limits.wall.min(Duration::from_secs(1));
         let building = Building {
             shared: self.shared.clone(),
             key,
@@ -947,6 +975,15 @@ async fn take_kept(
             keepalive(metrics, "reused", 1);
             return Some(iso);
         }
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_lifecycle(
+                WarmKey {
+                    service: id.service.service,
+                    key: id.key,
+                },
+                rt_sched::warm::WarmLifecycle::Invalidated,
+            );
+        }
         dispose_later(shared, cfg.dispose_backlog, iso);
         env_ok?;
     }
@@ -1012,6 +1049,8 @@ async fn run_task_as(
         Some(id) if !warmup => take_kept(&cfg, &shared, metrics.as_deref(), id, &handle, limit_bytes).await,
         _ => None,
     };
+    let cold = kept.is_none();
+    let acquire_started = Instant::now();
     let instance_source = if kept.as_ref().is_some_and(|i| i.reuse.uses > 0) {
         "reuse"
     } else {
@@ -1112,6 +1151,24 @@ async fn run_task_as(
         } // LCOV_EXCL_STOP
     };
     let init = started.elapsed();
+    tracing::trace!(
+        runtime = "deno",
+        phase = "acquire_dispatch",
+        cold,
+        elapsed_us = acquire_started.elapsed().as_micros() as u64,
+        "instance lifecycle"
+    );
+    if cold {
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_setup(
+                WarmKey {
+                    service: spec.service.service,
+                    key: prepared.key,
+                },
+                acquire_started.elapsed(),
+            );
+        }
+    }
 
     // 5. drive the isolate inside this task's future until the response head exists, so the
     // scheduler's per-poll accounting (CPU limit, billing, autoscaler load) sees the guest's work;
@@ -1140,7 +1197,15 @@ async fn run_task_as(
     let mut slot = DriverSlot(Some(Box::pin(driver.run(iso, promise))));
 
     // 6. the outcome is decided by the response head
+    let evaluation_started = Instant::now();
     let head = slot.until_head(&mut head_rx).await;
+    tracing::trace!(
+        runtime = "deno",
+        phase = "evaluate_to_head",
+        cold,
+        elapsed_us = evaluation_started.elapsed().as_micros() as u64,
+        "instance lifecycle"
+    );
     head_cpu.set(Some(guard.used()));
     drop(slot);
     let elapsed = started.elapsed();
@@ -1536,7 +1601,19 @@ impl Driver {
         let metrics = self.metrics.as_deref();
         let now = Instant::now();
         let (expires, handoff) = match after_answer(self.min_run_time, waiting_of(cfg, &id), self.queue_timeout) {
-            AfterAnswer::Inherit => (now + cfg.reuse_idle_ttl, false),
+            AfterAnswer::Inherit => {
+                let ttl = cfg.warm_targets.as_ref().map_or(cfg.reuse_idle_ttl, |warm| {
+                    warm.retention(
+                        WarmKey {
+                            service: id.service.service,
+                            key: id.key,
+                        },
+                        None,
+                        cfg.reuse_idle_ttl,
+                    )
+                });
+                (now + ttl, false)
+            }
             AfterAnswer::For(t) => (now + t, false),
             AfterAnswer::Handoff { cap } => (now + cap, true),
             AfterAnswer::Dispose => {
@@ -1564,6 +1641,15 @@ impl Driver {
             s.warm
                 .park(&id, iso, now, expires, handoff, bound, total, |i| target_of(cfg, i))
         };
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_lifecycle(
+                WarmKey {
+                    service: id.service.service,
+                    key: id.key,
+                },
+                rt_sched::warm::WarmLifecycle::Retain,
+            );
+        }
         keepalive(metrics, if handoff { "handoff" } else { "kept" }, 1);
         keepalive(metrics, "evicted", out.len());
         for i in out {

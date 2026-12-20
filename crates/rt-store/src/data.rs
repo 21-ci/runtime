@@ -817,6 +817,7 @@ fn run_prepared(
     st: &SqlStatement,
     budget: &mut ResultBudget,
 ) -> Result<SqlResult> {
+    let _statement = StoragePhase::new("statement");
     let params = rusqlite::params_from_iter(st.args.iter().map(to_value));
     let before = c.total_changes();
     let mut out_rows: Vec<Vec<SqlValue>> = Vec::new();
@@ -869,6 +870,31 @@ pub(crate) enum ConnRole {
     Reader,
     /// In-memory stand-in for a purged service.
     Scratch,
+}
+
+/// Scope timing contains no SQL, parameters, tenant identity or filesystem paths.
+struct StoragePhase {
+    phase: &'static str,
+    started: Instant,
+}
+
+impl StoragePhase {
+    fn new(phase: &'static str) -> Self {
+        Self {
+            phase,
+            started: Instant::now(),
+        }
+    }
+}
+
+impl Drop for StoragePhase {
+    fn drop(&mut self) {
+        tracing::debug!(
+            phase = self.phase,
+            elapsed_us = self.started.elapsed().as_micros() as u64,
+            "storage phase"
+        );
+    }
 }
 
 /// One open `data.db` connection plus the knobs the authorizer / progress handler read.
@@ -1093,8 +1119,9 @@ fn open_conn(o: &OpenOpts, s: ServiceId, limit: DbLimit) -> Result<Conn> {
 }
 
 /// How long a Machine-local connection waits for another connection while it opens (creating the
-/// file, switching to WAL, bootstrapping): rare, and once per connection.
-const LOCAL_OPEN_BUSY: Duration = Duration::from_millis(250);
+/// file, switching to WAL, bootstrapping): rare, and once per connection. Long enough for a loaded
+/// disk to finish the pool writer's own open (250 ms made the first statement fail with `sql_busy`).
+const LOCAL_OPEN_BUSY: Duration = Duration::from_secs(5);
 
 /// A read-write connection with the writer's setup, for `role` `Writer` or `Local`.
 pub(crate) fn open_rw(o: &OpenOpts, s: ServiceId, limit: DbLimit, role: ConnRole) -> Result<Conn> {
@@ -1265,6 +1292,8 @@ struct Lease {
     shared: Arc<Shared>,
     entry: Arc<ServiceConn>,
     gate: Option<tokio::sync::OwnedMutexGuard<()>>,
+    held_since: Instant,
+    service: ServiceId,
 }
 
 impl Drop for Lease {
@@ -1273,6 +1302,8 @@ impl Drop for Lease {
             .tick
             .store(self.shared.clock.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
         drop(self.gate.take());
+        tracing::debug!(service_id = %self.service, phase = "writer_gate_hold",
+            elapsed_us = self.held_since.elapsed().as_micros() as u64, "storage phase");
         self.shared.freed.notify_waiters();
     }
 }
@@ -1534,7 +1565,10 @@ impl Shared {
     /// connection slots, closing the least recently used idle service when necessary.
     async fn lease(self: &Arc<Self>, s: ServiceId) -> Result<Lease> {
         let entry = self.entry(s);
+        let waiting = Instant::now();
         let gate = entry.gate.clone().lock_owned().await;
+        tracing::debug!(service_id = %s, phase = "writer_gate_wait",
+            elapsed_us = waiting.elapsed().as_micros() as u64, "storage phase");
         self.claim_writer(s, entry, gate).await
     }
 
@@ -1553,6 +1587,8 @@ impl Shared {
             shared: self.clone(),
             entry: entry.clone(),
             gate: Some(gate),
+            held_since: Instant::now(),
+            service: s,
         };
         let cap = self.pool_cap();
         loop {
@@ -1976,7 +2012,11 @@ fn run_group(conn: &Conn, mut jobs: Vec<Queued>, commits: &AtomicU64) {
             }
             continue;
         }
-        match conn.c.execute_batch("COMMIT") {
+        let commit = {
+            let _wal = StoragePhase::new("wal_commit");
+            conn.c.execute_batch("COMMIT")
+        };
+        match commit {
             Ok(()) => {
                 commits.fetch_add(1, Ordering::Relaxed);
                 for (q, r) in jobs.into_iter().zip(results) {
@@ -2781,7 +2821,11 @@ fn run_batch(conn: &Conn, stmts: &[SqlStatement], mode: BatchMode) -> Result<Vec
             }
         }
     }
-    if let Err(e) = conn.c.execute_batch("COMMIT") {
+    let commit = {
+        let _wal = StoragePhase::new("wal_commit");
+        conn.c.execute_batch("COMMIT")
+    };
+    if let Err(e) = commit {
         if !conn.c.is_autocommit() {
             let _ = conn.c.execute_batch("ROLLBACK");
         }
@@ -3274,6 +3318,7 @@ impl TxShared {
                 Err(StoreError::Sql("transaction is no longer active".into()))
             } else if let Some(conn) = g.as_mut() {
                 let r = if commit {
+                    let _wal = StoragePhase::new("wal_commit");
                     conn.c.execute_batch("COMMIT")
                 } else if !conn.c.is_autocommit() {
                     conn.c.execute_batch("ROLLBACK")

@@ -14,6 +14,7 @@ pub mod build_exec;
 pub mod cli;
 pub mod cluster;
 pub mod control_plane;
+pub mod ingress;
 pub mod policy;
 pub mod reseal;
 pub mod specs;

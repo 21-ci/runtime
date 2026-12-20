@@ -326,3 +326,6 @@ pub async fn bind_tls(
     }));
     Ok(local)
 }
+
+#[cfg(test)]
+mod tests;
