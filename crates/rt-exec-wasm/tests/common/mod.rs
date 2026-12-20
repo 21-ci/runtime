@@ -77,10 +77,10 @@ pub struct Shared {
 pub const MIB: u64 = 1024 * 1024;
 
 pub fn engine_config() -> WasmEngineConfig {
-    // 4 GiB wasm budget / 128 MiB plan maximum = 32 slots: every test in a binary shares this engine
-    // and they run in parallel, so the pool must not be the thing that limits them.
+    // 32 slots with a 128 MiB plan maximum: every test in a binary shares this engine and they
+    // run in parallel, so the pool must not be the thing that limits them.
     WasmEngineConfig {
-        pool: PoolSizing::from_budget(4096 * MIB, 128 * MIB, 0),
+        pool: PoolSizing::from_budget(32 * rt_exec_wasm::SLOT_FOOTPRINT_BYTES, 128 * MIB, 0),
         fuel: false,
     }
 }
@@ -148,11 +148,11 @@ pub fn prepared_unique(engine: &Engine, fixture: &str) -> Arc<WasmPrepared> {
     Arc::new(WasmPrepared::new(key, component, pre, bytes.len() as u64).expect("the fixture exports the HTTP handler"))
 }
 
-/// An engine whose pool has exactly `slots` slots of 16 MiB (pool-exhaustion tests), with its
-/// own epoch ticker.
+/// An engine whose pool has exactly `slots` slots of 16 MiB plan maximum (pool-exhaustion tests),
+/// with its own epoch ticker.
 pub fn small_engine(slots: u64) -> (Engine, EpochTicker) {
     let cfg = WasmEngineConfig {
-        pool: PoolSizing::from_budget(slots * 16 * MIB, 16 * MIB, 0),
+        pool: PoolSizing::from_budget(slots * rt_exec_wasm::SLOT_FOOTPRINT_BYTES, 16 * MIB, 0),
         fuel: false,
     };
     let engine = build_engine(&cfg).expect("build a small engine");
@@ -163,7 +163,7 @@ pub fn small_engine(slots: u64) -> (Engine, EpochTicker) {
 /// An engine nobody ticks: the epoch never moves, so no guest code is ever asked to yield.
 pub fn untick_engine(slots: u64) -> Engine {
     let cfg = WasmEngineConfig {
-        pool: PoolSizing::from_budget(slots * 16 * MIB, 16 * MIB, 0),
+        pool: PoolSizing::from_budget(slots * rt_exec_wasm::SLOT_FOOTPRINT_BYTES, 16 * MIB, 0),
         fuel: false,
     };
     build_engine(&cfg).expect("build an engine without a ticker")
@@ -172,7 +172,7 @@ pub fn untick_engine(slots: u64) -> Engine {
 /// An engine that meters fuel (the deterministic CPU backstop), with its own epoch ticker.
 pub fn fuel_engine() -> (Engine, EpochTicker) {
     let cfg = WasmEngineConfig {
-        pool: PoolSizing::from_budget(512 * MIB, 128 * MIB, 0),
+        pool: PoolSizing::from_budget(4 * rt_exec_wasm::SLOT_FOOTPRINT_BYTES, 128 * MIB, 0),
         fuel: true,
     };
     let engine = build_engine(&cfg).expect("build a fuel-metering engine");

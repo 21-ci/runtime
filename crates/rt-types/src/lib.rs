@@ -6,6 +6,7 @@
 
 pub mod body;
 pub mod challenge;
+pub mod cluster;
 pub mod codes;
 pub mod compat;
 pub mod control;
@@ -14,6 +15,7 @@ pub mod events;
 pub mod ids;
 pub mod kinds;
 pub mod limits;
+pub mod migration;
 pub mod migrations;
 pub mod mime;
 pub mod model;

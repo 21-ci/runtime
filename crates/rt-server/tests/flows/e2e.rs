@@ -85,7 +85,8 @@ node_test! {
 /// E2E-03: v2 activates while 100 slow v1 requests are in flight: every in-flight request
 /// completes on v1; every request that starts after the activation is served by v2.
 async fn ac_e2e_03_activating_v2_does_not_disturb_inflight_v1_requests() {
-    let node = start_node().await;
+    // 100 concurrent isolates need more than the harness's 1 GiB default budget
+    let node = start_node_with(|c| c.memory.budget_mb = 4096).await;
     let t = new_tenant(&node, "pro").await;
     let slug = uniq("e2e03");
     let created = post(

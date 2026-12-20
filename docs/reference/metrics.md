@@ -121,6 +121,8 @@ Only `tier="t1"` is populated for entries, bytes, hits and misses; the `t2` seri
 | `rt_deno_code_cache_total` | counter | `result` = `hit`, `miss`, `rejected` | V8 code cache use when modules are loaded |
 | `rt_wasm_instantiate_seconds` | histogram | | Time to instantiate a WASM component for a task |
 | `rt_wasm_pool_slots` | gauge | | Size of the WASM pooling allocator (slots), set at startup |
+| `rt_dispatch_runtime_switch_total` | counter | `from`, `to` = `deno`, `wasm` | Runtime changes between consecutive executor entries on one Machine thread; not OS context switches or HTTP request adjacency |
+| `rt_dispatch_to_start_seconds` | histogram | `runtime` = `deno`, `wasm`; `source` = `fresh`, `reuse` | Executor entry to acquired instance ready, including host/environment preparation but excluding scheduler queueing and guest execution; fresh includes prewarmed-unused instances |
 
 ## Builds
 

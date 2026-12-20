@@ -141,6 +141,11 @@ fn run_picked(core: &Arc<SchedInner>, m: &Arc<Machine>, mrt: &mut MachineRt, tas
 
 async fn machine_loop(core: Arc<SchedInner>, m: Arc<Machine>) {
     let mut mrt = MachineRt::new();
+    // Migration preparation arrives without admitting a guest task. Construct the cheap Deno
+    // facade now so its Machine-local command receiver exists even on an untouched destination.
+    if core.kind_slot[rt_types::TaskKind::DENO.idx()].is_some() {
+        let _ = mrt.executor(&core, rt_types::TaskKind::DENO);
+    }
     // Picks since the executors last housekept (`Executor::between_tasks`).
     let mut streak = 0u32;
     loop {

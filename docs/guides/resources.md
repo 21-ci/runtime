@@ -43,9 +43,9 @@ When use reaches `memory.high` (0.70 / 0.80 / 0.90 of `B` by profile) the node s
 the high watermark under normal load is undersized for its workload.
 
 !!! warning "The WASM concurrency ceiling is set by `B` and your largest plan memory limit"
-    The WASM pooling allocator is sized at startup. Slots = `(B / 4) / max(128 MB, largest limits_max.memory_mb of any plan)`,
-    at most 10,000. Every running **or idle** WASM instance holds a slot, and the metric `rt_wasm_pool_slots` shows the
-    count. A 2 GiB container has `B` = 1,740 MB, so with a 128 MB plan maximum there are 3 slots: only three WASM
+    The WASM pooling allocator is sized at startup. Slots = `(B / 4) / 8 MiB` (per-slot footprint; plan memory maxima only reserve address space, growth is charged to task memory reservations),
+    at most 254 (each slot reserves 4 GiB + 32 MiB of address space; the pool stays under ~1 TiB). Every running **or idle** WASM instance holds a slot, and the metric `rt_wasm_pool_slots` shows the
+    count. A 2 GiB container has `B` = 1,740 MB, so there are 54 slots: at most 54 WASM
     instances can exist at once. To run more concurrent WASM instances, raise the memory limit or keep plan memory
     maxima tight. This is the single most surprising sizing rule, so check it before you size a WASM-heavy node.
 
@@ -87,7 +87,7 @@ A service has several states with different costs. "Resident" means memory the n
 |---|---|---|
 | **Registered, idle** (no traffic, not in the cache) | A row in `meta.db`, source in `artifacts/` and, once built, a compiled bundle in T2 on disk. No RAM beyond a route-table entry | Same, with a precompiled `.cwasm` in T2 once built. No RAM beyond a route-table entry |
 | **Cached (T1)** | The prepared bundle plus its V8 code cache, in RAM until evicted by pressure or `cache.idle_ttl`. Grows with bundle size | The pre-linked component (`InstancePre`); compiled code is memory-mapped, so pages count only when touched. Grows with component size |
-| **Warm, waiting** | A kept isolate: V8 heap after its last task (kept only if within three quarters of `memory_mb`), up to `deno.reuse_max_idle` per version per machine and `deno.reuse_max_idle_total` per machine; pre-created isolates hold only the base snapshot (`deno.isolate_base_mb`) | An idle instance holds a pool slot and `wasm.linear_memory_keep_resident` MB of resident linear memory, up to `wasm.reuse_max_idle` per processor |
+| **Warm, waiting** | A kept isolate: V8 heap after its last task, charged at its measured resident size rather than its heap limit while idle (kept only if within three quarters of `memory_mb`), up to `deno.reuse_max_idle` per version per machine and `deno.reuse_max_idle_total` per machine; pre-created isolates hold only the base snapshot (`deno.isolate_base_mb`) | An idle instance holds a pool slot and `wasm.linear_memory_keep_resident` MB of resident linear memory, up to `wasm.reuse_max_idle` per processor |
 | **Running a task** | `deno.isolate_base_mb` at start, growing in 8 MB steps toward `limits.memory_mb` (default 128 MB). Counted as `deno_heap` | Linear memory up to `limits.memory_mb`, in one pool slot. Counted as `wasm_linear` |
 | **Per-request CPU** | Isolate creation (skipped by reuse), module evaluation (skipped by reuse), the handler, GC | Instantiation, the component's start code (skipped by reuse), the handler. Epoch ticks cost little |
 

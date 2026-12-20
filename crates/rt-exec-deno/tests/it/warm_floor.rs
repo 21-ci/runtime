@@ -193,7 +193,9 @@ fn ac_dno_29_pressure_high_keeps_the_target_and_critical_drops_it() {
         let mut f = floor(Duration::from_millis(60), |_| {}).await;
         f.publish(2);
         f.burst(reuse, 3).await;
-        assert_eq!(f.kept(), 2, "a target of 2 bounds what a service keeps");
+        f.h.settle(Duration::from_millis(150)).await;
+        f.h.exec.between_tasks(Duration::from_millis(50));
+        assert_eq!(f.kept(), 2, "a target of 2 is kept; the one above it expires");
 
         // High (the harness governor has 512 MiB, high = 0.80, critical = 0.92)
         let high =

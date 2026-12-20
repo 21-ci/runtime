@@ -238,8 +238,13 @@ async fn ac_trg_15_recursive_call_chain_is_cut_at_depth_15() {
         }
     })
     .await;
-    let metrics = send(node.http().get(node.metrics_url("/metrics"))).await.text;
-    assert_eq!(metric_sum(&metrics, "rt_inflight_tasks"), 0.0, "rt_inflight_tasks is back to zero");
+    // Scheduler gauges are sampled once a second, independently of the live scheduler API.
+    // A sample taken while the chain was running can outlive its final reservation.
+    eventually(Duration::from_secs(5), "rt_inflight_tasks is back to zero", || async {
+        let metrics = send(node.http().get(node.metrics_url("/metrics"))).await.text;
+        metric_sum(&metrics, "rt_inflight_tasks") == 0.0
+    })
+    .await;
     // The node serves normally afterwards.
     assert_eq!(invoke(&node, &slug, "/nothing").await.s(), 404);
     node.shutdown().await;

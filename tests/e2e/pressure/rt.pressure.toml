@@ -1,0 +1,19 @@
+# Node config for tests/e2e/pressure/run.sh: a `pro` plan wide enough that the ramp to 500
+# concurrent requests measures the executors, not the per-tenant admission limits.
+[plans.pro]
+max_services         = 50
+max_concurrency      = 2000
+max_instances        = 0
+rps                  = 1_000_000
+invocations_per_day  = 100_000_000
+storage_mb           = 500
+egress_mb_per_day    = 100_000
+max_schedules        = 10
+min_schedule_seconds = 10
+max_queue_depth      = 10_000
+max_pinned_mb        = 0
+allowed_triggers     = ["http", "interval", "cron", "queue", "call"]
+limits_max           = { wall_ms = 60_000, cpu_ms = 5_000, memory_mb = 256 }
+builds_per_hour      = 200
+custom_host_suffixes = []
+blocking_share       = 0.5

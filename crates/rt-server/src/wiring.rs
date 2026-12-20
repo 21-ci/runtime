@@ -11,6 +11,9 @@
 //! 7. API routers on the four listeners; `harden_process` (seccomp/Landlock, no-dump);
 //! 8. report `ready` (`/readyz`).
 
+#[path = "migration_hooks.rs"]
+mod migration_hooks;
+
 use std::collections::{BTreeMap, HashMap};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -30,7 +33,7 @@ use rt_api::{
 use rt_build::{DefaultBuilder, DefaultResolver, FetcherConfig, GuardedFetcher, ResolverConfig, UploadLimits};
 use rt_cache::{CacheSettings, PreparedCache, T2Store, TamperSink, WTinyLfu};
 use rt_config::{Config, LoadOptions, NodeSecrets};
-use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, V8CodeCacheProducer};
+use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, DenoMigrationBridge, V8CodeCacheProducer};
 use rt_exec_wasm::{
     build_engine, publish_pool_slots, EpochTicker, IdleSlots, PoolSizing, WasmEngineConfig, WasmExecutor, WasmLoader,
     WasmPrecompiler, EPOCH_TICK,
@@ -763,6 +766,10 @@ impl NodeInfo for NodeImpl {
         !self.draining.load(Ordering::Relaxed)
     }
 
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
+    }
+
     fn apply_live_config(&self, update: &NodeConfigUpdate) -> Result<Vec<String>, String> {
         if let Some(p) = &update.default_profile {
             let profile: Profile = p.parse()?;
@@ -989,6 +996,7 @@ struct Inner {
     shutdown_tx: watch::Sender<bool>,
     servers: Mutex<Vec<JoinHandle<std::io::Result<()>>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
+    cluster_node: rt_cluster::ClusterNode,
     /// The passes of the periodic jobs in `background`, for [`RunningServer::run_periodic_for_test`].
     periodic: Vec<PeriodicPass>,
     api: ApiState,
@@ -1121,6 +1129,7 @@ impl RunningServer {
         for b in inner.background.lock().drain(..) {
             b.abort();
         }
+        inner.cluster_node.shutdown().await;
         inner.control.flush_usage().await;
         save_cache_freq(&*inner.api.meta, &inner.node.deno_cache, &inner.node.wasm_cache).await;
         if let Err(e) = inner.logs.flush() {
@@ -1251,7 +1260,7 @@ fn bind_private_unix(path: &Path) -> Result<tokio::net::UnixListener, ServerErro
 }
 
 /// Free bytes available to this process on the filesystem holding `path` (`statvfs`).
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` is a plain C struct of integers, for which all-zero bytes are a valid value.
@@ -1368,6 +1377,54 @@ async fn load_tables(
     Ok(())
 }
 
+/// Schedules the engine runs that the freshly restored catalog no longer has.
+fn stale_schedules(
+    known: &HashMap<ScheduleId, ServiceId>,
+    fresh: &std::collections::HashSet<ScheduleId>,
+) -> Vec<ScheduleId> {
+    known.keys().filter(|id| !fresh.contains(id)).copied().collect()
+}
+
+/// A follower applied the leader's catalog (cluster): rebuild the tenant, key, route and service tables
+/// from `meta.db`, dropping tenants the catalog no longer has.
+async fn reload_catalog(
+    meta: &Arc<dyn MetaStore>,
+    tenants: &DashMap<TenantId, Tenant>,
+    keys: &KeyCache,
+    state: &ApiState,
+    node: &NodeImpl,
+) {
+    node.control.invalidate_all_env();
+    match meta.all_schedules().await {
+        Ok(all) => {
+            let stale = stale_schedules(&node.sched_services.lock(), &all.iter().map(|s| s.id).collect());
+            for id in stale {
+                node.sched_services.lock().remove(&id);
+                node.schedules.remove(id);
+            }
+            for s in all {
+                node.sched_services.lock().insert(s.id, s.service_id);
+                if let Err(e) = node.schedules.upsert(s) {
+                    tracing::warn!(error = %e, "schedule rejected by the engine");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "schedules not reloaded from the replicated catalog"),
+    }
+    let fresh = DashMap::new();
+    if let Err(e) = load_tables(meta, &fresh, keys).await {
+        tracing::warn!(error = %e, "tenant tables not reloaded from the replicated catalog");
+    } else {
+        tenants.retain(|id, _| fresh.contains_key(id));
+        for (id, t) in fresh {
+            tenants.insert(id, t);
+        }
+    }
+    if let Err(e) = rt_api::refresh_routes(state).await {
+        tracing::warn!(error = %e.message, "routes not refreshed from the replicated catalog");
+    }
+}
+
 pub async fn start_with(
     config: Config,
     secrets: NodeSecrets,
@@ -1481,6 +1538,7 @@ pub async fn start_with(
     let backup_meta = meta_db.clone();
     let tls_meta = backup_meta.clone();
     let asset_meta = backup_meta.clone();
+    let catalog_meta = backup_meta.clone();
     let meta: Arc<dyn MetaStore> = meta_db;
     // queue.db also holds the one-off schedules of std:schedule (its `delayed` table).
     let queue_db = SqliteQueueStore::open(
@@ -1705,7 +1763,8 @@ pub async fn start_with(
     .with_streams(late_events.clone());
 
     // 6. engines and caches
-    let dcfg = DenoExecutorConfig::from_config(&cfg);
+    let machines = cfg.resolve_processors(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+    let dcfg = DenoExecutorConfig::from_config(&cfg).with_budget(budget.bytes, machines);
     rt_exec_deno::init_v8_once(&dcfg);
     let deno_fp = rt_exec_deno::engine_fingerprint(&dcfg.v8_flags);
     let max_memory = u64::from(
@@ -1726,7 +1785,7 @@ pub async fn start_with(
         pool: sizing,
         fuel: cfg.wasm.fuel,
     })
-    .map_err(startup("wasmtime engine"))?;
+    .map_err(|e| ServerError::Startup(format!("wasmtime engine: {e:#}")))?;
     // Idle (reusable / warm) WASM instances of all Machines hold at most half the pool's slots.
     let idle_slots = IdleSlots::for_pool(&sizing);
     let ticker = EpochTicker::spawn(engine.clone(), EPOCH_TICK);
@@ -1842,6 +1901,8 @@ pub async fn start_with(
     // Warm-capacity targets the autoscaler publishes (D-A3/D-A4); both executors read this same
     // `Arc` (`Scheduler::warm_targets` returns it too).
     let warm_targets = WarmTargets::new();
+    let deno_migrations = DenoMigrationBridge::default();
+    let machine_migrations = deno_migrations.clone();
     let (host_d, metrics_d) = (host.clone(), metrics.clone());
     let dcfg_d = dcfg.clone().with_warm_targets(warm_targets.clone());
     let (host_w, engine_w, warm_w) = (host.clone(), engine.clone(), warm_targets.clone());
@@ -1851,7 +1912,8 @@ pub async fn start_with(
     let mut sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone())
         .warm_targets(warm_targets.clone())
         .executor(
-            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone()).with_metrics(metrics_d.clone()),
+            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone())
+                .with_metrics(metrics_d.clone()).with_migration_bridge(machine_migrations.clone()),
             deno_cache.clone(),
             deno_fp,
         )
@@ -1878,6 +1940,7 @@ pub async fn start_with(
         sb = sb.schedtrace(Duration::from_millis(ms), Arc::new(|line: &str| eprintln!("{line}")));
     }
     let scheduler = sb.build().map_err(startup("scheduler"))?;
+    deno_migrations.expect_machines(scheduler.snapshot().machines.len());
     deno_cache.bind_scheduler(scheduler.clone());
     wasm_cache.bind_scheduler(scheduler.clone());
 
@@ -1901,12 +1964,27 @@ pub async fn start_with(
             });
         })
     };
+    let fence = Arc::new(rt_store::EpochFence::new());
+    let cluster_node = rt_cluster::ClusterNode::open(&data_dir, &cfg.cluster)
+        .await
+        .map_err(startup("cluster"))?;
+    let cluster = Arc::new(crate::cluster::ClusterAdapter::new(
+        cluster_node.clone(),
+        &data_dir,
+        &cfg.cluster.peer_listen,
+    ));
     let schedule_engine = Arc::new(
         ScheduleEngine::new(clock.clone(), scheduler.clone(), specs.clone())
             .with_metrics(metrics.clone())
             .with_persist(persist_next_due)
             // `plan.allowed_triggers` at fire time too (in-memory plan cache, never meta.db).
-            .with_plans(plans.clone()),
+            .with_plans(plans.clone())
+            // Disarmed until `cluster::arm_initial` / the leadership task decide (single mode arms at once).
+            .with_fence(fence.clone())
+            .with_service_gate({
+                let cluster = cluster.clone();
+                Arc::new(move |service| cluster.dispatches_service(service))
+            }),
     );
     let queue_engine = Arc::new(
         QueueEngine::new(
@@ -2099,6 +2177,17 @@ pub async fn start_with(
 
     // The first sample at startup: the node series and the status deltas have a base right away.
     node.host.sample(now_ms(), governor.stats().committed_bytes);
+    {
+        // Heartbeats carry the host sample: cpu from the sampler, memory as committed / budget.
+        let (host, gov) = (node.host.clone(), governor.clone());
+        cluster_node.set_host_metrics(Arc::new(move || {
+            let cpu = host.live(now_ms()).cpu_pct;
+            let budget = gov.budget_bytes();
+            let mem =
+                (budget > 0).then(|| (gov.stats().committed_bytes as f64 / budget as f64 * 100.0).clamp(0.0, 100.0));
+            (cpu, mem)
+        }));
+    }
 
     // 10. API state and routers
     let buckets = Arc::new(IngressBuckets::default());
@@ -2180,8 +2269,55 @@ pub async fn start_with(
         archives,
         tls: tls_status,
         dns: Arc::new(rt_api::state::NoDns),
+        cluster: cluster.clone(),
         assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
+    // Catalog writes on the leader wait (bounded) for one follower to pull them: see `cluster`.
+    let replication = Arc::new(crate::cluster::ReplicationSync::new(
+        cluster.clone(),
+        catalog_meta.clone(),
+    ));
+    let barrier = axum::middleware::from_fn_with_state(replication.clone(), crate::cluster::replication_barrier);
+    {
+        let migrations = crate::cluster::migration::MigrationRuntime::new(
+            &cluster, local_data.clone(), queue_db.clone(), catalog_meta.clone(), artifacts.clone(),
+        );
+        migration_hooks::install(&migrations, node.clone(), deno_migrations.clone(), t2.clone());
+        let _ = cluster.migrations.set(migrations.clone());
+        let _ = cluster.metrics.set(metrics.clone());
+        let _ = cluster.queue.set(queue_db.clone());
+        let _ = cluster.services.set(service_table.clone());
+        let standby_deno = deno_migrations.clone();
+        let _ = cluster.is_warm.set(Arc::new(move |service| standby_deno.is_warm(service)));
+        let migration_metrics = metrics.clone();
+        let _ = migrations.observer.set(Arc::new(move |observation| {
+            use crate::cluster::migration::MigrationObservation;
+            match observation {
+                MigrationObservation::Phase { phase, seconds } => {
+                    let phase = format!("{phase:?}");
+                    migration_metrics.migration_phase_seconds.with_label_values(&[&phase]).observe(seconds);
+                }
+                MigrationObservation::Pause { seconds } => migration_metrics.migration_pause_seconds.observe(seconds),
+                MigrationObservation::Result { result } => migration_metrics.migration_total.with_label_values(&[result]).inc(),
+                MigrationObservation::Bytes { kind, bytes } => migration_metrics.migration_bytes_copied.with_label_values(&[kind]).inc_by(bytes),
+                MigrationObservation::Catchup => migration_metrics.migration_catchup_rounds.inc(),
+            }
+        }));
+        let peer_routes = crate::cluster::peer_routes(
+            cluster_node.clone(),
+            local_data.clone(),
+            artifacts.clone(),
+            catalog_meta.clone(),
+            replication,
+            invoke_router(state.clone(), Listener::Public),
+            control_router(state.clone()).layer(barrier.clone()),
+        );
+        cluster.set_peer_routes(peer_routes.merge(migrations.routes()).merge(cluster.data_plane_routes()));
+        crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
+        if cluster.is_member() {
+            cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;
+        }
+    }
     rt_api::refresh_routes(&state)
         .await
         .map_err(|e| ServerError::Startup(e.message))?;
@@ -2285,7 +2421,7 @@ pub async fn start_with(
     .await?;
     let control_addr = bind_tcp(
         &cfg.listeners.control,
-        control_router(state.clone()),
+        control_router(state.clone()).layer(barrier),
         &limits,
         &shutdown_rx,
         &mut servers,
@@ -2346,6 +2482,24 @@ pub async fn start_with(
         periodic.push(pass);
     }
     {
+        // The cluster's shared S3 blob backend: switched on/off on every node as the replicated settings change.
+        let assets = asset_store.clone();
+        let mut rx = cluster_node.blob_store_watch();
+        background.push(tokio::spawn(async move {
+            loop {
+                let cfg = rx.borrow_and_update().clone();
+                let on = cfg.is_some();
+                match assets.set_remote(cfg) {
+                    Ok(()) => tracing::info!(shared = on, "blob store backend updated"),
+                    Err(e) => tracing::warn!(error = %e, "blob store backend rejected"),
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    {
         // Unreferenced asset blobs and expired upload sessions.
         let assets = asset_store.clone();
         let (task, pass) = spawn_periodic(ASSET_GC_INTERVAL, true, move |_| {
@@ -2376,6 +2530,38 @@ pub async fn start_with(
     {
         let e = schedule_engine.clone();
         background.push(tokio::spawn(async move { e.run().await }));
+        // Cluster: leader-driven arming of schedules (+ epoch fence) and WAL replication on followers.
+        background.push(tokio::spawn(crate::cluster::run_leadership(
+            cluster.clone(),
+            schedule_engine.clone(),
+            fence.clone(),
+        )));
+        let on_catalog: crate::cluster::CatalogHook = {
+            let (meta, tenants, keys, state, node) = (
+                meta.clone(),
+                tenant_table.clone(),
+                keys.clone(),
+                state.clone(),
+                node.clone(),
+            );
+            Arc::new(move || {
+                let (meta, tenants, keys, state, node) =
+                    (meta.clone(), tenants.clone(), keys.clone(), state.clone(), node.clone());
+                Box::pin(async move { reload_catalog(&meta, &tenants, &keys, &state, &node).await })
+            })
+        };
+        if let Some(migrations) = cluster.migrations.get() {
+            let _ = migrations.catalog_hook.set(on_catalog.clone());
+            background.push(tokio::spawn(migrations.clone().run()));
+        }
+        background.push(tokio::spawn(crate::cluster::run_replication(
+            cluster.clone(),
+            local_data.clone(),
+            service_table.clone(),
+            catalog_meta,
+            artifacts.clone(),
+            on_catalog,
+        )));
         let q = queue_engine.clone();
         background.push(tokio::spawn(async move { q.run().await }));
         let d = delayed_engine.clone();
@@ -2703,6 +2889,12 @@ pub async fn start_with(
     }
 
     if cfg.backup.enabled {
+        {
+            let cluster = cluster.clone();
+            backups.set_leader_gate(Arc::new(move || {
+                rt_api::state::ClusterControl::is_fenced_leader(&*cluster)
+            }));
+        }
         let (backups, mem) = (backups.clone(), mem.clone());
         let (task, pass) = spawn_periodic(BACKUP_TICK, true, move |_| {
             let (backups, mem) = (backups.clone(), mem.clone());
@@ -2723,6 +2915,7 @@ pub async fn start_with(
         logs: log_store,
         shutdown_tx,
         servers: Mutex::new(servers),
+        cluster_node,
         background: Mutex::new(background),
         periodic,
         api: state,
@@ -2742,6 +2935,13 @@ pub async fn start_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schedules_missing_from_the_restored_catalog_are_stale() {
+        let (a, b) = (ScheduleId::from_u128(1), ScheduleId::from_u128(2));
+        let known: HashMap<_, _> = [(a, ServiceId::from_u128(9)), (b, ServiceId::from_u128(9))].into();
+        assert_eq!(stale_schedules(&known, &[a].into()), vec![b]);
+    }
     use rt_host::SocketHost as _;
 
     fn ctx() -> TaskCtx {

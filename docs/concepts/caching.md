@@ -103,10 +103,12 @@ Entries also leave T1 when:
 Eviction is safe for running requests: an entry in use stays alive until the last task holding it finishes, and only
 then is its memory released.
 
-!!! note "`keep_resident` is not active yet"
-    <span class="rt-badge rt-badge--planned">planned</span> A service's `scaling.keep_resident` (bounded by the plan's `max_pinned_mb`) is accepted and shown in `effective`,
-    but this release does not pin the service's T1 entry yet. Use the `min_latency` profile (long idle TTL, preload)
-    for services that must stay warm.
+!!! note "Resident code is not resident application state"
+    `scaling.keep_resident` defaults to `false` in every profile, including `min_latency`.
+    The cache has a pinning primitive, but service-level pinning is not wired up yet.
+    Use preload and idle TTL for code warming; isolate reuse is separate.
+    None of these make module globals durable or keep a handler running.
+    Check the service's `effective` settings before relying on a profile.
 
 ## Memory governor
 

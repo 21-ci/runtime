@@ -34,6 +34,8 @@ use crate::state::ApiState;
 /// `/s/{slug}` and `/s/{slug}/{*rest}` plus a host-based fallback. `listener` is `Public` or
 /// `Internal` (the internal listener trusts the peer and honors `x-rt-invoker`).
 pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
+    // One `Arc` clone per request instead of a ~45-field `ApiState` clone per extractor (shared-line atomics).
+    let state = Arc::new(state);
     let metrics = state.metrics.clone();
     let label = if listener == Listener::Internal {
         "internal"
@@ -44,6 +46,11 @@ pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
         .route("/s/{slug}", any(invoke))
         .route("/s/{slug}/{*rest}", any(invoke))
         .fallback(invoke)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::cluster::invoke_gate,
+        ))
+        // Placement resolution in the gate needs the listener before entering the handler.
         .layer(Extension(listener))
         .with_state(state);
     with_http_metrics(router, metrics, label)
@@ -63,10 +70,15 @@ async fn count_response(
     next: Next,
 ) -> Response {
     let resp = next.run(req).await;
-    let class = format!("{}xx", resp.status().as_u16() / 100);
-    m.http_requests_total
-        .with_label_values(&[listener, class.as_str()])
-        .inc();
+    let class = match resp.status().as_u16() / 100 {
+        1 => "1xx",
+        2 => "2xx",
+        3 => "3xx",
+        4 => "4xx",
+        5 => "5xx",
+        _ => "other",
+    };
+    m.http_requests_total.with_label_values(&[listener, class]).inc();
     resp
 }
 
@@ -528,7 +540,11 @@ fn switching(key: &HeaderValue, protocol: Option<&str>) -> Response {
     resp
 }
 
-async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listener>, req: Request<AxBody>) -> Response {
+async fn invoke(
+    State(s): State<Arc<ApiState>>,
+    Extension(listener): Extension<Listener>,
+    req: Request<AxBody>,
+) -> Response {
     let (mut parts, body) = req.into_parts();
     crate::auth::seed_peer(&mut parts, &s);
     let internal = listener == Listener::Internal;

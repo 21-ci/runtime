@@ -107,7 +107,9 @@ async fn ac_wsm_14_buffered_or_streamed_a_body_never_passes_the_limit() {
     LocalSet::new()
         .run_until(async move {
             match fut.await {
-                Outcome::GuestError => {}
+                Outcome::Ok(reply) if reply.status.as_u16() == 502 => {
+                    assert_eq!(reply.headers["x-rt-reason"], "response_too_large");
+                }
                 Outcome::Ok(reply) => {
                     let (chunks, err) = read_chunks(reply.body, Instant::now()).await;
                     assert!(chunks.iter().map(|(c, _)| c.len()).sum::<usize>() <= 1000);
@@ -380,7 +382,9 @@ async fn an_object_task_whose_response_passes_the_size_limit_fails_whether_it_st
         let req = Req::get(&format!("/?chunks=5&delay_ms={delay}&size=1000"))
             .object("o")
             .max_stream_bytes(2500);
-        rig.run(&p, req).await.expect_guest_error();
+        let reply = rig.run(&p, req).await.reply();
+        assert_eq!(reply.status, 502);
+        assert_eq!(reply.headers["x-rt-reason"], "response_too_large");
         assert!(
             logged(&rig, "response exceeds the size limit"),
             "delay {delay}: {:?}",
@@ -450,7 +454,9 @@ async fn a_chunk_written_in_the_guests_last_run_still_counts_against_the_size_li
         })
         .await;
     // The same for a request to an object, which holds the response until the run ended.
-    rig.run(&p, req_gated()).await.expect_guest_error();
+    let reply = rig.run(&p, req_gated()).await.reply();
+    assert_eq!(reply.status, 502);
+    assert_eq!(reply.headers["x-rt-reason"], "response_too_large");
 }
 
 fn req_gated() -> Req {

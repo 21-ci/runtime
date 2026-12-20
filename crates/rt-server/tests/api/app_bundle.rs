@@ -380,14 +380,35 @@ async fn a_bundle_over_the_limit_is_413_counted_or_declared() {
     let node = start_node_with(|c| c.import.max_bundle_mb = 1).await;
     let t = new_tenant(&node, "pro").await;
     let big = vec![0u8; (1 << 20) + 1];
-    let r = import(&node, &t.key, "slug=toobig", big.clone()).await;
-    assert_eq!((r.s(), r.code().as_str()), (413, "too_large"), "{}", r.text);
+    // The server answers 413 without reading the body and closes, so the client can see the
+    // socket die mid-upload (broken pipe) before it reads the response: retry until one arrives.
+    let post = |body: reqwest::Body| {
+        api(&node, &t.key, Method::POST, "/v1/services/import?slug=toobig")
+            .header("content-type", "application/zstd")
+            .body(body)
+    };
+    let mut r = None;
+    for _ in 0..10 {
+        if let Ok(resp) = post(reqwest::Body::from(big.clone())).send().await {
+            r = Some(resp);
+            break;
+        }
+    }
+    let r = r.expect("a response to the declared-size upload");
+    assert_eq!(r.status().as_u16(), 413);
+    assert_eq!(r.json::<Value>().await.expect("json")["error"]["code"], "too_large");
     // Chunked: no Content-Length to believe.
-    let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(big)]);
-    let rb = api(&node, &t.key, Method::POST, "/v1/services/import?slug=toobig")
-        .body(reqwest::Body::wrap_stream(stream));
-    let r = send(rb).await;
-    assert_eq!((r.s(), r.code().as_str()), (413, "too_large"), "{}", r.text);
+    let mut r = None;
+    for _ in 0..10 {
+        let stream = futures_util::stream::iter(vec![Ok::<_, std::io::Error>(big.clone())]);
+        if let Ok(resp) = post(reqwest::Body::wrap_stream(stream)).send().await {
+            r = Some(resp);
+            break;
+        }
+    }
+    let r = r.expect("a response to the chunked upload");
+    assert_eq!(r.status().as_u16(), 413);
+    assert_eq!(r.json::<Value>().await.expect("json")["error"]["code"], "too_large");
     node.shutdown().await;
 }
 }

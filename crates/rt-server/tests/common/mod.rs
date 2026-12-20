@@ -191,6 +191,9 @@ pub async fn start_node_opts(
         move |setup| boot(setup, opts, handle),
         |c| {
             c.plans.insert("pro".to_string(), pro_plan());
+            // dozens of nodes share this process: a fixed budget keeps each WASM pool small
+            // (32 slots, ~130 GiB of address space) instead of sized from the host's memory
+            c.memory.budget_mb = 1024;
             tweak(c);
         },
     )
@@ -214,6 +217,7 @@ impl Restartable {
         let dir = tempfile::tempdir().expect("temp data dir");
         let mut setup = NodeSetup::new(dir.path());
         setup.config.plans.insert("pro".to_string(), pro_plan());
+        setup.config.memory.budget_mb = 1024;
         tweak(&mut setup.config);
         let mut me = Restartable {
             dir,

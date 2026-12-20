@@ -278,7 +278,7 @@ fn mrt_dno_07_high_pressure_sheds_isolates_inside_their_min_run_time() {
         assert_eq!(k.kept(), 1);
         let high =
             k.h.gov
-                .reserve(MemCategory::Other, 400 * MIB, Owner::NONE)
+                .reserve(MemCategory::Other, 420 * MIB, Owner::NONE)
                 .expect("reserve");
         k.h.settle(Duration::from_millis(100)).await;
         k.h.exec.on_idle(Duration::from_millis(100));

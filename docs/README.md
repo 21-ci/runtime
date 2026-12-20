@@ -19,6 +19,34 @@ folder holds the site's logo, stylesheet and the API explorer script; `docs/asse
 build from [`openapi/openapi.json`](../openapi/openapi.json) by [`scripts/docs_hooks.py`](../scripts/docs_hooks.py) and
 is not committed.
 
+## Start reading
+
+- New operator: [quick start](getting-started/index.md), then [production](guides/production.md).
+- Cluster operator: [create, join, fail over and renew certificates](deploy.md#multi-node-cluster).
+- Service developer: [first service](getting-started/first-service.md), then [configure](guides/configure.md).
+- AI client: [MCP](mcp.md); use scoped keys rather than a root token.
+
+## Focused tests and benchmarks
+
+Run checks on a build machine with enough disk for V8 and wasmtime. Start with the
+smallest affected crate or test; a docs-only edit does not need a runtime rebuild.
+
+```bash
+scripts/test.sh --fast -- -p rt-config
+cargo test -p rt-cluster --test ca_renewal
+cargo test -p rt-cluster --test cluster_ops
+```
+
+Streaming upload, SSE and WebSocket forwarding checks are in the `rt-server` cluster
+unit tests. Use a test-name filter when running that crate. WASM executor tests need
+the fixtures built by `make fixtures`; `--fast` only skips rebuilding existing fixtures.
+
+For HTTP load tests, start a release node and deploy the target sample first.
+`make bench` lists scenarios; `scripts/bench.sh prf-01 --quick` checks a small WASM
+hello setup. Use `oha`: the script's curl fallback is only a smoke check, not a comparable
+benchmark. Record profile, reuse settings, concurrency, hardware and errors alongside latency.
+Historical figures are not cluster capacity or failover measurements.
+
 ## Build
 
 ```bash

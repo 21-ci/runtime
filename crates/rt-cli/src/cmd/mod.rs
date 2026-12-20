@@ -15,6 +15,7 @@ use crate::fmt;
 pub mod app;
 pub mod backup;
 pub mod branch;
+pub mod cluster;
 pub mod config;
 pub mod data;
 pub mod deploy;

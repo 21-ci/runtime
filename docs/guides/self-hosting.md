@@ -19,8 +19,9 @@ the quickest to the most controlled. When the node serves customers, continue wi
 
 A node is one process (`rt`) with one data directory. That makes it simple to run and sets honest limits:
 
-- **It runs on one machine.** There is no clustering and no failover. If the machine is down, the node is down;
-  availability comes from restarting fast and from backups.
+- **Each node runs on one machine.** Alone, it needs a restart policy and backups.
+  For active-passive failover, [join nodes into a cluster](../deploy.md#multi-node-cluster).
+  Replication can lag; keep backups in either setup.
 - **It hosts other people's code in one process.** For a personal node or a team you trust that is fine. Do not put
   mutually hostile tenants on one node ([Multi-tenancy](../concepts/multi-tenancy.md)).
 - **It does not terminate TLS.** Put a reverse proxy in front of the public listener.

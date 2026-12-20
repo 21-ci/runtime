@@ -144,7 +144,7 @@ master key and every tenant's data on that node.
 | WASI 0.2 only | WASI 0.3 components are not accepted |
 | Weaker wall than a VM | One process holds all tenants, the master key and decrypted secrets. The V8 sandbox is not enabled and there is no seccomp filter on guests (the process only drops dumpability and sets `NO_NEW_PRIVS` and `RLIMIT_CORE=0`). A V8 or wasmtime vulnerability is a node-wide event |
 | Side channels | Tenants share CPU caches and a process. The frozen clock removes local high-resolution timers, which raises the cost of timing attacks but does not remove the class |
-| Single node | No clustering, replication or failover. Scale up, and use backups for availability |
+| Availability | Optional active-passive cluster with replicated state; execution remains leader-owned and recent writes can be lost on failover |
 | SQLite per service | One writer per service database, no cross-service transactions, local disk only |
 | Fixed task limits | Wall, CPU and memory ceilings per task, set by plan. Long batch jobs must be split across schedules and queue messages |
 

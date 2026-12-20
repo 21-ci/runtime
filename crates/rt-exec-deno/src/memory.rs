@@ -322,6 +322,23 @@ impl MemAccount {
         !s.admit(total)
     }
 
+    /// The isolate is kept idle for reuse: charge the governor what it measurably holds (V8's
+    /// committed heap pages plus backing stores, wasm memories and blob parts), not its heap
+    /// limit. An idle isolate runs no code, so it cannot grow; the next task's `attach` charges
+    /// the full usage (heap limit included) to that task's reservation again.
+    pub fn settle_idle(&self, scope: &mut v8::PinScope<'_, '_, ()>) {
+        let physical = scope.get_heap_statistics().total_physical_size() as u64;
+        let mut s = self.state.lock();
+        let held = physical
+            .saturating_add(s.buffers.max(s.external))
+            .saturating_add(s.wasm)
+            .saturating_add(s.blobs);
+        if let Some(r) = s.reservation.as_mut() {
+            let over = r.bytes().saturating_sub(held);
+            r.shrink(over);
+        }
+    }
+
     /// The isolate is gone: release the reservation now (backing stores Rust still holds are no
     /// longer the task's) and forget the wasm memories. Runs on the isolate's thread.
     pub fn close(&self) {
@@ -433,19 +450,35 @@ fn allocate_with(account: &MemAccount, len: usize, alloc: impl FnOnce(usize) -> 
     p
 }
 
+/// Backing stores go through the process allocator (MiMalloc in `rt`), not libc malloc: glibc
+/// arenas kept gigabytes of freed buffers resident after a burst. `len.max(1)` keeps the layout
+/// non-zero; V8 hands the same `len` back to `ab_free`, so the layout is reproducible there.
+fn buffer_layout(len: usize) -> Option<std::alloc::Layout> {
+    std::alloc::Layout::from_size_align(len.max(1), 16).ok()
+}
+
 unsafe extern "C" fn ab_allocate(account: &MemAccount, len: usize) -> *mut c_void {
-    // SAFETY: plain C allocation, freed by `ab_free`.
-    allocate_with(account, len, |n| unsafe { libc::calloc(n, 1) })
+    allocate_with(account, len, |_| match buffer_layout(len) {
+        // SAFETY: non-zero layout; freed by `ab_free` with the same layout.
+        Some(l) => unsafe { std::alloc::alloc_zeroed(l) }.cast(),
+        None => std::ptr::null_mut(),
+    })
 }
 
 unsafe extern "C" fn ab_allocate_uninitialized(account: &MemAccount, len: usize) -> *mut c_void {
-    // SAFETY: plain C allocation, freed by `ab_free`.
-    allocate_with(account, len, |n| unsafe { libc::malloc(n) })
+    allocate_with(account, len, |_| match buffer_layout(len) {
+        // SAFETY: non-zero layout; freed by `ab_free` with the same layout.
+        Some(l) => unsafe { std::alloc::alloc(l) }.cast(),
+        None => std::ptr::null_mut(),
+    })
 }
 
 unsafe extern "C" fn ab_free(account: &MemAccount, data: *mut c_void, len: usize) {
-    // SAFETY: `data` came from `ab_allocate*` (V8 passes back what this allocator returned).
-    unsafe { libc::free(data) };
+    if let (false, Some(l)) = (data.is_null(), buffer_layout(len)) {
+        // SAFETY: `data` came from `ab_allocate*` with `len` (V8 passes back what this allocator
+        // returned and the length it asked for), so the layout matches.
+        unsafe { std::alloc::dealloc(data.cast(), l) };
+    }
     account.release_buffer(len as u64);
 }
 

@@ -229,6 +229,20 @@ pub struct SqliteStreamStore {
 }
 
 impl SqliteStreamStore {
+    /// Whether persistent consumer cursors or dead letters bind this service to streams.
+    pub async fn service_uses_streams(&self, service: ServiceId) -> Result<bool> {
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM cursors WHERE service_id = ?1) \
+                 OR EXISTS(SELECT 1 FROM dead WHERE service_id = ?1)",
+                    [service.to_string()],
+                    |r| r.get(0),
+                )?)
+            })
+            .await
+    }
+
     pub fn open(path: &Path) -> Result<Arc<Self>> {
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             std::fs::create_dir_all(dir)?;

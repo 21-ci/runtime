@@ -209,7 +209,30 @@ fn a_streamed_response_past_max_response_stream_bytes_is_cut() {
             .collect(1 << 20)
             .await
             .expect_err("the stream is cut at the limit");
-        assert!(matches!(err, rt_types::BodyError::Aborted(_)), "{err:?}");
+        assert!(matches!(err, rt_types::BodyError::TooLarge { limit: 16 }), "{err:?}");
+        assert!(
+            h.log_records().iter().any(|r| r.msg.contains("response_too_large")),
+            "{:?}",
+            h.log_records()
+        );
+    });
+}
+
+#[test]
+fn a_response_one_byte_over_the_cap_errors_even_with_a_backpressured_body() {
+    run_local(async {
+        let mut h = Harness::new(cfg0());
+        let code = "export default () => new Response(new ReadableStream({ start(c) { for (let i = 0; i < 4; i++) c.enqueue(new Uint8Array(8)); c.enqueue(new Uint8Array(1)); c.close(); } }));";
+        let out = outcome_of(&mut h, code, |s| s.limits.max_response_stream_bytes = 32).await;
+        let Outcome::Ok(reply) = out else { panic!("{out:?}") };
+        // Leave all four channel slots occupied when the cap+1 chunk is rejected.
+        h.settle(std::time::Duration::from_millis(30)).await;
+        let err = reply
+            .body
+            .collect(1024)
+            .await
+            .expect_err("cap+1 must not cleanly end at cap");
+        assert!(matches!(err, rt_types::BodyError::TooLarge { limit: 32 }), "{err:?}");
         assert!(
             h.log_records().iter().any(|r| r.msg.contains("response_too_large")),
             "{:?}",
