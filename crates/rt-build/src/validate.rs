@@ -105,8 +105,18 @@ impl Checker<'_> {
             }
             SpecifierKind::Npm | SpecifierKind::Jsr | SpecifierKind::Remote => None,
             SpecifierKind::File => Some(format!("`file:` imports are not allowed: `{spec}`")),
-            SpecifierKind::Node => Some(format!("`node:` imports are not allowed: `{spec}`")),
-            SpecifierKind::Bare => Some(format!("bare specifier `{spec}` needs an `imports` entry in rt.json")),
+            SpecifierKind::Node => match rt_types::node_module(spec) {
+                Some(rt_types::NodeModule::Supported(_)) => None,
+                Some(rt_types::NodeModule::Unsupported(_)) => Some(format!(
+                    "{}: `{spec}` is not supported on rt",
+                    rt_types::codes::NODE_MODULE_UNSUPPORTED
+                )),
+                None => Some(format!("`node:` imports are not allowed: `{spec}`")),
+            },
+            SpecifierKind::Bare => match rt_types::node_module(spec) {
+                Some(rt_types::NodeModule::Supported(_)) => None,
+                _ => Some(format!("bare specifier `{spec}` needs an `imports` entry in rt.json")),
+            },
         }
     }
 

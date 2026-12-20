@@ -120,6 +120,23 @@ kept 24 h when they succeeded and 7 d when they failed; a service keeps at most 
 | Egress | `fetch` goes through the SSRF guard: public internet only (loopback, private ranges, metadata addresses denied; ports 25/465/587 denied by default). Failures reject with a `TypeError` whose message is a code: `egress_denied`, `egress_limit` (fetches per task), `egress_too_large`, `egress_quota`, `egress_timeout`, `egress_dns`, `egress_upstream` |
 | Env / secrets | `Deno.env.get(name)` (`undefined` if unset), `.has(name)`, `.toObject()`; `set` / `delete` throw; reads throw `env_unavailable` if the env could not be fetched. Env (readable through the API) and secrets (write-only, AES-256-GCM at rest) appear together; names `[A-Z_][A-Z0-9_]*`, `RT_` reserved, ≤ 100 entries, values ≤ 32 KB. Changes apply to the next task. `std:secrets` reads only the secret values (table below) |
 
+## Node compatibility (`nodejs_compat`)
+
+Set `compatibility_flags = ["nodejs_compat"]` on the service to import curated `node:*` modules
+(`node:x` or the bare name, e.g. `events`). Without the flag the build fails with
+`node_compat_required`; modules outside the list fail with `node_module_unsupported`
+(`node:fs`, `node:child_process`, `node:http`, ...).
+
+Available: `assert`, `async_hooks` (`AsyncLocalStorage` is synchronous-extent only), `buffer`,
+`crypto` (random, `createHash`/`createHmac` for md5/sha1/sha256/sha384/sha512, `timingSafeEqual`,
+`pbkdf2`, `hkdf`, `subtle`; no ciphers or `createSign`), `events`, `os` (constants only), `path`
+(posix), `process` (read-only; `env` reads the service env and secrets), `querystring`,
+`stream` (+ `stream/promises`, `stream/web`), `string_decoder`, `timers`, `url`, `util`, `zlib`
+(async gzip/deflate only). `net`, `tls` and `dns` resolve but every call throws
+`ERR_NOT_IMPLEMENTED`; use `cloudflare:sockets` for TCP.
+
+Under the flag `Buffer`, `process`, `global` and `setImmediate` are installed as globals.
+
 ## Instance lifetime and min_run_time
 
 An instance (a Deno isolate or a WASM instance) can be reused by the next task of the same service version on the same
@@ -325,6 +342,24 @@ Consumer rules: `batch.messages` is ordered and contiguous. A normal return comm
 commits the records before `m` and redelivers from `m`. A throw commits nothing and retries. A record that keeps
 failing gets `max_attempts` deliveries, then `on_exhausted` decides (`dlq`, `skip` or `block`); the records next to it
 are not dead-lettered.
+
+### `cloudflare:sockets` / `std:sockets/tcp`: outbound TCP
+
+```ts
+import { connect } from "cloudflare:sockets"; // or "std:sockets/tcp"
+const s = connect({ hostname: "smtp.gmail.com", port: 465 }, { secureTransport: "on" });
+await s.opened;                 // { remoteAddress, localAddress }
+const w = s.writable.getWriter(); // s.readable: ReadableStream<Uint8Array>
+await s.close();
+```
+
+`secureTransport` is `"off"` (default), `"on"` (TLS from the first byte) or `"starttls"` (release the reader and
+writer, then `s.startTls()` returns the TLS socket). Ports must be opted in at the node
+(`egress.tcp_allowed_ports`), the plan (`egress_tcp_ports`) and the service (`egress.tcp_ports`); private,
+loopback and link-local addresses are refused; bytes count toward the egress quota; sockets close when the task
+ends (`egress.tcp_max_sockets_per_task`, `egress.tcp_idle_timeout`). Errors carry `.code`: `tcp_disabled`,
+`egress_port_denied`, `egress_denied`, `egress_dns`, `egress_timeout`, `egress_quota`, `tcp_too_many_sockets`,
+`tls_handshake_failed`, `socket_closed`. Deno only (not WASM).
 
 ## WebSockets and durable objects
 

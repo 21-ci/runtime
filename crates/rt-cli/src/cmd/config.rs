@@ -1,4 +1,4 @@
-//! `21ci config set-context | use-context | get-contexts | current`.
+//! `21ci config set-context | use-context | get-contexts | current | schema | check`.
 
 use std::path::Path;
 
@@ -9,6 +9,31 @@ use crate::config::{config_path, ConfigFile, Context};
 use crate::error::{CliError, Result};
 use crate::fmt;
 
+/// `config check`: load and validate the project file; no node involved.
+fn check(json: bool, a: &crate::cli::ProjectArgs) -> Result<()> {
+    let eff = crate::project::load(a.file.as_deref(), a.env.as_deref())?;
+    if json {
+        fmt::print_json(&json!({
+            "ok": true,
+            "file": eff.file.display().to_string(),
+            "service": eff.slug,
+            "environment": eff.environment,
+            "project": eff.project,
+            "env": eff.env,
+            "manifest": eff.apply_manifest(true),
+        }));
+    } else {
+        fmt::emitln(&format!(
+            "{}: ok (service {}, project {}, environment {})",
+            eff.file.display(),
+            eff.slug,
+            eff.project,
+            eff.environment
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(
     cmd: &ConfigCmd,
     json: bool,
@@ -16,6 +41,14 @@ pub fn run(
     context_flag: Option<&str>,
     as_tenant: Option<&str>,
 ) -> Result<()> {
+    match cmd {
+        ConfigCmd::Schema => {
+            fmt::emit(crate::project::SCHEMA);
+            return Ok(());
+        }
+        ConfigCmd::Check(a) => return check(json, a),
+        _ => {}
+    }
     let path = config_path(explicit_path)?;
     let mut file = ConfigFile::load(&path)?;
     match cmd {
@@ -123,6 +156,7 @@ pub fn run(
                 }
             }
         }
+        ConfigCmd::Schema | ConfigCmd::Check(_) => unreachable!("handled above"),
     }
     Ok(())
 }

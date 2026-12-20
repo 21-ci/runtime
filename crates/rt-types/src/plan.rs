@@ -154,6 +154,15 @@ pub struct Plan {
     pub max_fetches_per_call: u32,
     /// Log lines of one call; the lower of this and the trigger's default. 0 = no cap.
     pub max_log_lines_per_call: u32,
+    /// Static-asset bytes across the tenant (content-addressed blobs, deduplicated per tenant).
+    pub assets_max_bytes: u64,
+    /// Ports `connect()` may use for services of the plan (intersected with the node's
+    /// `egress.tcp_allowed_ports` and the service's `egress.tcp_ports`). Empty = no outbound TCP.
+    pub egress_tcp_ports: Vec<u16>,
+    /// ACME certificates the tenant may hold (custom hosts with `tls = "acme"`).
+    pub acme_max_certs: u32,
+    /// Hosted DNS zones per tenant. 0 = no hosted DNS.
+    pub dns_max_zones: u32,
 }
 
 impl Default for Plan {
@@ -206,6 +215,10 @@ impl Default for Plan {
             log_retention_days: 0,
             max_fetches_per_call: 0,
             max_log_lines_per_call: 0,
+            assets_max_bytes: 1 << 30,
+            egress_tcp_ports: Vec::new(),
+            acme_max_certs: 10,
+            dns_max_zones: 0,
         }
     }
 }

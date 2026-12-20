@@ -117,6 +117,8 @@ pub struct BuildCx {
     /// `build.memory_mb` reserved from the governor for the duration of the build.
     pub reservation: Reservation,
     pub deadline: Instant,
+    /// Enabled compatibility flags of the service being built.
+    pub compat_flags: Vec<rt_types::CompatFlag>,
 }
 
 /// One file destined for T2 (`bundle`, `code_cache.bin`, `component.cwasm`).

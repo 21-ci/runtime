@@ -15,13 +15,13 @@ use crate::error::{CliError, Result};
 use crate::fmt;
 
 /// Progress line (`Label:   text`), table mode only.
-fn step(app: &App, label: &str, text: &str) {
+pub(super) fn step(app: &App, label: &str, text: &str) {
     if !app.json {
         fmt::emitln(&format!("{:<10}{text}", format!("{label}:")));
     }
 }
 
-fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
+pub(super) fn str_of<'a>(v: &'a Value, key: &str) -> &'a str {
     v.get(key).and_then(Value::as_str).unwrap_or("?")
 }
 
@@ -238,7 +238,7 @@ fn find_or_create(
 }
 
 /// Poll `GET …/versions/{n}` until the build is `ready` or `failed`.
-fn wait_for_build(c: &Client, id: &str, n: u64, timeout: Duration, interval: Duration) -> Result<Value> {
+pub(super) fn wait_for_build(c: &Client, id: &str, n: u64, timeout: Duration, interval: Duration) -> Result<Value> {
     let deadline = Instant::now() + timeout;
     loop {
         let v = c.get(&format!("/v1/services/{id}/versions/{n}"), &[])?;

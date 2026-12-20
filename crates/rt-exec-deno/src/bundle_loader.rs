@@ -17,12 +17,15 @@ use deno_error::JsErrorBox;
 use rt_build::ModuleKind;
 use rt_obs::Metrics;
 
-use crate::js::rt_module_source;
+use crate::js::{node_module_source, rt_module_source};
 use crate::prepared::DenoPrepared;
 
 type ModuleLoaderError = JsErrorBox;
 
 pub const MODULE_NOT_IN_BUNDLE: &str = "module_not_in_bundle";
+
+/// The compat flag that enables the `node:*` modules.
+const NODEJS_COMPAT: &str = "nodejs_compat";
 
 fn not_in_bundle(specifier: &str) -> ModuleLoaderError {
     match crate::js::renamed_module_message(specifier) {
@@ -35,7 +38,12 @@ fn not_in_bundle(specifier: &str) -> ModuleLoaderError {
 /// modules, relative imports against them, and the `rt:`/`sdk:` built-ins. Every other scheme
 /// (`node:`, `npm:`, `ext:`, `data:` ...) fails with `module_not_in_bundle`.
 fn resolve_specifier(specifier: &str, referrer: &str) -> Result<ModuleSpecifier, ModuleLoaderError> {
-    if specifier.starts_with("std:") || specifier.starts_with("rt:") || specifier.starts_with("sdk:") {
+    if specifier.starts_with("std:")
+        || specifier.starts_with("rt:")
+        || specifier.starts_with("sdk:")
+        || specifier.starts_with("cloudflare:")
+        || specifier.starts_with("node:")
+    {
         return ModuleSpecifier::parse(specifier).map_err(|_| not_in_bundle(specifier));
     }
     let url = deno_core::resolve_import(specifier, referrer).map_err(|_| not_in_bundle(specifier))?;
@@ -142,6 +150,22 @@ impl ModuleLoader for BundleLoader {
                 None,
             )));
         }
+        if spec.starts_with("node:") {
+            let enabled = self
+                .prepared
+                .borrow()
+                .as_ref()
+                .is_some_and(|p| p.bundle.has_compat_flag(NODEJS_COMPAT));
+            return match node_module_source(spec).filter(|_| enabled) {
+                Some(src) => ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(ModuleCodeString::from(src.to_string())),
+                    module_specifier,
+                    None,
+                ))),
+                None => ModuleLoadResponse::Sync(Err(not_in_bundle(spec))),
+            };
+        }
         let prepared = self.prepared.borrow();
         let Some(prepared) = prepared.as_ref() else {
             return ModuleLoadResponse::Sync(Err(not_in_bundle(spec)));
@@ -235,6 +259,17 @@ impl ModuleLoader for ProducerLoader {
                 module_specifier,
                 None,
             )));
+        }
+        if spec.starts_with("node:") {
+            return match node_module_source(spec).filter(|_| self.bundle.has_compat_flag(NODEJS_COMPAT)) {
+                Some(src) => ModuleLoadResponse::Sync(Ok(ModuleSource::new(
+                    ModuleType::JavaScript,
+                    ModuleSourceCode::String(ModuleCodeString::from(src.to_string())),
+                    module_specifier,
+                    None,
+                ))),
+                None => ModuleLoadResponse::Sync(Err(not_in_bundle(spec))),
+            };
         }
         let Some(m) = self.bundle.module(spec) else {
             return ModuleLoadResponse::Sync(Err(not_in_bundle(spec)));
@@ -476,10 +511,17 @@ mod tests {
 
     #[test]
     fn only_bundle_urls_and_the_embedded_schemes_resolve() {
-        for ok in ["std:kv", "rt:kv", "sdk:acme", "./lib.js", "https://cdn.example/x.js"] {
+        for ok in [
+            "std:kv",
+            "rt:kv",
+            "sdk:acme",
+            "./lib.js",
+            "https://cdn.example/x.js",
+            "node:fs",
+        ] {
             assert!(resolve_specifier(ok, "file:///main.js").is_ok(), "{ok}");
         }
-        for bad in ["node:fs", "npm:zod", "data:text/javascript,1", "ext:core/mod.js"] {
+        for bad in ["npm:zod", "data:text/javascript,1", "ext:core/mod.js"] {
             assert!(resolve_specifier(bad, "file:///main.js").is_err(), "{bad}");
         }
     }

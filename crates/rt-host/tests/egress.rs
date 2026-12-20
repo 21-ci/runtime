@@ -1041,6 +1041,7 @@ async fn ac_sec_12_03_denied_hosts_service_and_node_wide() {
         allowed_hosts: vec!["blocked.test".into()],
         denied_hosts: vec!["blocked.test".into()],
         default_deny: false,
+        tcp_ports: Vec::new(),
     };
     assert_denied(&r.guard, &format!("http://blocked.test:{p}/"), &both).await;
 

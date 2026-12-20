@@ -15,6 +15,9 @@
 #![warn(clippy::await_holding_lock, clippy::mem_forget, clippy::undocumented_unsafe_blocks)]
 
 pub mod app_bundle;
+pub mod apply;
+pub mod assets;
+pub mod assets_serve;
 pub mod auth;
 pub mod backups;
 pub mod branches;
@@ -36,6 +39,7 @@ pub mod mcp;
 pub mod migrations;
 pub mod projects;
 pub mod promote;
+pub mod public_block;
 pub mod scratch;
 pub mod sdks;
 pub mod secret_refs;

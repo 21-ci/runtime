@@ -16,6 +16,7 @@ members = [
   "crates/rt-exec-wasm",
   "crates/rt-triggers",
   "crates/rt-api",
+  "crates/rt-tls",
   "crates/rt-server",
   "crates/rt-testkit",
   "crates/rt-cli",
@@ -65,6 +66,7 @@ rt-exec-deno = { path = "crates/rt-exec-deno" }
 rt-exec-wasm = { path = "crates/rt-exec-wasm" }
 rt-triggers = { path = "crates/rt-triggers" }
 rt-api = { path = "crates/rt-api" }
+rt-tls = { path = "crates/rt-tls" }
 rt-server = { path = "crates/rt-server" }
 rt-testkit = { path = "crates/rt-testkit" }
 
@@ -92,6 +94,12 @@ url = { version = "2.5.9", features = ["serde"] }
 tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
 tokio-rustls = { version = "0.26.4", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1.0.4"
+# ACME (crates/rt-tls): client only, ring provider (the one tokio-rustls uses); CSR through rcgen.
+instant-acme = { version = "0.8.5", default-features = false, features = ["ring", "hyper-rustls", "rcgen"] }
+rcgen = { version = "0.14.12", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23.40", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+rustls-pemfile = "2.2.0"
+x509-parser = "0.18.1"
 ipnet = { version = "2.11.0", features = ["serde"] }
 # Custom-host DNS TXT verification (same version Deno already links: no second copy).
 hickory-resolver = { version = "0.26.3", default-features = false, features = ["tokio", "system-config"] }

@@ -32,6 +32,7 @@ mod meta_backups;
 mod meta_edges;
 mod meta_env_hosts;
 mod meta_key_scope;
+mod meta_project;
 mod meta_projects;
 mod meta_scratch;
 mod meta_sdk;

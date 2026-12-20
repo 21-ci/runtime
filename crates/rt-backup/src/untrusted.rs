@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 use rt_store::blob_file_name_ok;
-use rt_types::{Digest, ServiceId};
+use rt_types::{Digest, ServiceId, TenantId};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags};
 
@@ -65,6 +65,8 @@ pub enum EntryKind {
     Blob(ServiceId, String),
     ArtifactBlob(Digest),
     ArtifactMeta(Digest),
+    /// A static asset blob of a tenant (`assets/<tenant>/<sha256>`); stored sharded on disk.
+    AssetBlob(TenantId, Digest),
 }
 
 fn service_id(s: &str) -> Result<ServiceId> {
@@ -72,6 +74,14 @@ fn service_id(s: &str) -> Result<ServiceId> {
     // The canonical spelling only: the name becomes a directory.
     if id.to_string() != s {
         return Err(refuse("not a canonical service id"));
+    }
+    Ok(id)
+}
+
+fn tenant_id(s: &str) -> Result<TenantId> {
+    let id = TenantId::from_str(s).map_err(|_| refuse("not a tenant id"))?;
+    if id.to_string() != s {
+        return Err(refuse("not a canonical tenant id"));
     }
     Ok(id)
 }
@@ -98,6 +108,7 @@ impl EntryKind {
             }
             ["artifacts", hex, "blob"] => Ok(Self::ArtifactBlob(digest(hex)?)),
             ["artifacts", hex, "meta.json"] => Ok(Self::ArtifactMeta(digest(hex)?)),
+            ["assets", tenant, hex] => Ok(Self::AssetBlob(tenant_id(tenant)?, digest(hex)?)),
             _ => Err(refuse("an entry has a path outside the format")),
         }
     }
@@ -110,6 +121,7 @@ impl EntryKind {
             Self::Blob(id, file) => format!("blobs/{id}/objects/{file}"),
             Self::ArtifactBlob(d) => format!("artifacts/{}/blob", d.hex()),
             Self::ArtifactMeta(d) => format!("artifacts/{}/meta.json", d.hex()),
+            Self::AssetBlob(t, d) => format!("assets/{t}/{}", d.hex()),
         }
     }
 
@@ -121,6 +133,10 @@ impl EntryKind {
             Self::Blob(id, file) => Path::new("blobs").join(id.to_string()).join("objects").join(file),
             Self::ArtifactBlob(d) => Path::new("artifacts").join(d.hex()).join("blob"),
             Self::ArtifactMeta(d) => Path::new("artifacts").join(d.hex()).join("meta.json"),
+            Self::AssetBlob(t, d) => {
+                let hex = d.hex();
+                Path::new("assets").join(t.to_string()).join(&hex[..2]).join(hex)
+            }
         }
     }
 
@@ -202,8 +218,8 @@ pub fn quick_check(c: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Open and check a node database: integrity, schema version at most `newest`, no trigger or view
-/// (no migration makes one, and none may wait for the store to fire it).
+/// Open and check a node database: integrity, schema version at most `newest`, no view and no
+/// trigger but the ones a migration makes ([`rt_store::META_TRIGGERS`]).
 pub fn check_node_db(path: &Path, newest: u32) -> Result<u32> {
     let c = open_untrusted(path, false)?;
     quick_check(&c)?;
@@ -214,13 +230,13 @@ pub fn check_node_db(path: &Path, newest: u32) -> Result<u32> {
             "the archive comes from a newer version of rt; install that version first",
         ));
     }
-    let active: i64 = c.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger', 'view')",
-        [],
-        |r| r.get(0),
-    )?;
-    if active > 0 {
-        return Err(refuse("a node database holds a trigger or view"));
+    let mut st = c.prepare("SELECT type, name FROM sqlite_master WHERE type IN ('trigger', 'view')")?;
+    let mut rows = st.query([])?;
+    while let Some(r) = rows.next()? {
+        let (kind, name): (String, String) = (r.get(0)?, r.get(1)?);
+        if kind != "trigger" || !rt_store::META_TRIGGERS.contains(&name.as_str()) {
+            return Err(refuse("a node database holds a trigger or view"));
+        }
     }
     Ok(version)
 }

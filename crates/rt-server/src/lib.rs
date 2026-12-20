@@ -17,6 +17,7 @@ pub mod policy;
 pub mod reseal;
 pub mod specs;
 pub mod telemetry;
+pub mod tls;
 mod vault_sync;
 pub mod wiring;
 

@@ -782,6 +782,7 @@ pub fn build_cx(artifacts: Arc<MemArtifacts>, fetcher: Arc<dyn ModuleFetcher>, r
         sdks: None,
         reservation: Reservation::detached(MemCategory::Other, 256 * 1024 * 1024),
         deadline: Instant::now() + Duration::from_secs(60),
+        compat_flags: vec![],
     }
 }
 

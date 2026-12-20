@@ -177,6 +177,7 @@ async fn scratch_create(
     let egress = EgressRules {
         allowed_hosts: b.allowed_hosts.clone(),
         denied_hosts: Vec::new(),
+        tcp_ports: Vec::new(),
     };
     check_ingress_egress(None, Some(&egress))?;
     let plan = s.plans.plan_for(tenant);

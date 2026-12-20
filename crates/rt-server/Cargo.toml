@@ -39,6 +39,7 @@ rt-exec-deno.workspace = true
 rt-exec-wasm.workspace = true
 rt-triggers.workspace = true
 rt-api.workspace = true
+rt-tls.workspace = true
 clap.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
 tempfile.workspace = true
@@ -63,6 +64,11 @@ rand.workspace = true
 hex.workspace = true
 url.workspace = true
 axum.workspace = true
+tower.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["server-graceful"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
 libc.workspace = true
 
 [dev-dependencies]

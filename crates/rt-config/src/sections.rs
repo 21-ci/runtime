@@ -100,12 +100,16 @@ section! {
     pub struct RoutingConfig {
         /// e.g. `fn.example.com` → `{slug}.fn.example.com`. Empty = disabled.
         pub base_domain: String,
+        /// CNAME target custom hosts should point at (`dns_records` purpose `route`), e.g.
+        /// `edge.example.net`. Empty: route records come from `dns.public_ipv4/ipv6`, or none.
+        pub public_target: String,
     }
 }
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
             base_domain: String::new(),
+            public_target: String::new(),
         }
     }
 }
@@ -778,6 +782,17 @@ section! {
         /// Follow `https` → `http` redirects. Off: such a fetch fails with
         /// `egress_insecure_redirect` (SECURITY.md SEC-50).
         pub allow_https_downgrade: bool,
+        /// Guest `connect()` (`cloudflare:sockets`, `std:sockets/tcp`) is available at all.
+        pub tcp_enabled: bool,
+        /// Ports `connect()` may reach on this node (intersected with the plan's
+        /// `egress_tcp_ports` and the service's `egress.tcp_ports`). `denied_ports` does not
+        /// apply to `connect()`; it stays the `fetch` rule.
+        pub tcp_allowed_ports: Vec<u16>,
+        /// Open sockets one task may hold; one more fails with `tcp_too_many_sockets`.
+        pub tcp_max_sockets_per_task: u32,
+        /// A socket without traffic for this long is closed.
+        #[serde(with = "serde_duration")]
+        pub tcp_idle_timeout: Duration,
     }
 }
 impl Default for EgressConfig {
@@ -787,6 +802,164 @@ impl Default for EgressConfig {
             denied_hosts: Vec::new(),
             denied_cidrs: Vec::new(),
             allow_https_downgrade: false,
+            tcp_enabled: false,
+            tcp_allowed_ports: Vec::new(),
+            tcp_max_sockets_per_task: 4,
+            tcp_idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+section! {
+    /// `[assets]` — static assets of service versions (restart-only).
+    pub struct AssetsConfig {
+        /// Largest single asset file, in bytes (`assets_too_large`).
+        pub max_file_bytes: u64,
+        /// Most files in one version's asset manifest (`assets_too_many`).
+        pub max_files: u32,
+        /// How long an asset upload session stays open (`upload_expired` after).
+        #[serde(with = "serde_duration")]
+        pub upload_ttl: Duration,
+    }
+}
+impl Default for AssetsConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 25 * 1024 * 1024,
+            max_files: 20_000,
+            upload_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// `tls.min_version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TlsMinVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
+section! {
+    /// `[tls]` — HTTPS listener with certificates from `[acme]` (restart-only, off by default).
+    pub struct TlsConfig {
+        pub enabled: bool,
+        /// `host:port` of the HTTPS listener (same router as `listeners.public`).
+        pub listen: String,
+        /// The plain public listener answers `308` to `https://` except
+        /// `/.well-known/acme-challenge/`.
+        pub http_redirect: bool,
+        pub min_version: TlsMinVersion,
+    }
+}
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "0.0.0.0:443".into(),
+            http_redirect: true,
+            min_version: TlsMinVersion::Tls12,
+        }
+    }
+}
+
+/// One `acme.challenges` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcmeChallenge {
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "http-01")]
+    Http01,
+    /// Needs `[dns].enabled` and the host's zone hosted on this node.
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+section! {
+    /// `[acme]` — automatic certificates (restart-only, off by default; needs `[tls].enabled`).
+    pub struct AcmeConfig {
+        pub enabled: bool,
+        /// ACME directory (`https`; plain `http` to loopback only, for a local Pebble).
+        pub directory_url: String,
+        /// Account contacts, `mailto:` URLs.
+        pub contact: Vec<String>,
+        /// The CA's terms of service; must be `true` when `enabled`.
+        pub accept_terms: bool,
+        /// Challenge types in order of preference.
+        pub challenges: Vec<AcmeChallenge>,
+        /// Renew a certificate this long before it expires.
+        #[serde(with = "serde_duration")]
+        pub renew_before: Duration,
+        /// How often hosts are checked for missing or expiring certificates.
+        #[serde(with = "serde_duration")]
+        pub check_interval: Duration,
+        /// New orders per hour, node-wide (per tenant: plan `acme_max_certs`).
+        pub max_orders_per_hour: u32,
+        /// Order `*.{routing.base_domain}` via DNS-01 (the zone must be in `dns.operator_zones`).
+        pub base_domain_wildcard: bool,
+    }
+}
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory_url: "https://acme-v02.api.letsencrypt.org/directory".into(),
+            contact: Vec::new(),
+            accept_terms: false,
+            challenges: vec![AcmeChallenge::TlsAlpn01, AcmeChallenge::Http01],
+            renew_before: Duration::from_secs(30 * 86_400),
+            check_interval: Duration::from_secs(3600),
+            max_orders_per_hour: 20,
+            base_domain_wildcard: false,
+        }
+    }
+}
+
+section! {
+    /// `[dns]` — built-in authoritative DNS for tenant zones (restart-only, off by default).
+    pub struct DnsConfig {
+        pub enabled: bool,
+        pub listen_udp: String,
+        pub listen_tcp: String,
+        /// This node's name servers: the NS set of every hosted zone and what delegation checks
+        /// expect at the parent.
+        pub nameservers: Vec<String>,
+        /// A records of hosts attached under a hosted zone (and `route` records in host views).
+        pub public_ipv4: Vec<String>,
+        /// AAAA records, as `public_ipv4`.
+        pub public_ipv6: Vec<String>,
+        /// SOA RNAME as a host name (`hostmaster.example.net`).
+        pub soa_email: String,
+        /// TTL of records that do not set one.
+        #[serde(with = "serde_duration")]
+        pub default_ttl: Duration,
+        pub max_records_per_zone: u32,
+        /// How often pending zones are checked for NS delegation.
+        #[serde(with = "serde_duration")]
+        pub verify_interval: Duration,
+        /// Queries per second per client IP (token bucket); excess is dropped.
+        pub rate_limit_qps_per_ip: u32,
+        /// Zones the operator hosts (e.g. `routing.base_domain`), not owned by any tenant.
+        pub operator_zones: Vec<String>,
+    }
+}
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_udp: "0.0.0.0:53".into(),
+            listen_tcp: "0.0.0.0:53".into(),
+            nameservers: Vec::new(),
+            public_ipv4: Vec::new(),
+            public_ipv6: Vec::new(),
+            soa_email: String::new(),
+            default_ttl: Duration::from_secs(300),
+            max_records_per_zone: 500,
+            verify_interval: Duration::from_secs(300),
+            rate_limit_qps_per_ip: 100,
+            operator_zones: Vec::new(),
         }
     }
 }

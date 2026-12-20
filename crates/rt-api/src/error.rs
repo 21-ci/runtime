@@ -18,7 +18,7 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "reserved"
         | "scratch_source_reserved"
         | "async_not_allowed" => StatusCode::FORBIDDEN,
-        "not_found" => StatusCode::NOT_FOUND,
+        "not_found" | "version_not_found" => StatusCode::NOT_FOUND,
         "archive_gone" => StatusCode::GONE,
         "backup_disabled" => StatusCode::SERVICE_UNAVAILABLE,
         "backup_running"
@@ -45,11 +45,22 @@ pub fn status_for_code(code: &str) -> StatusCode {
         | "activate_with_migrations_needs_build"
         | "migrations_already_set"
         | "migrations_from_source"
-        | "version_is_live" => StatusCode::CONFLICT,
+        | "version_is_live"
+        | "assets_incomplete"
+        | "apply_partial" => StatusCode::CONFLICT,
+        "upload_expired" => StatusCode::GONE,
+        "egress_port_not_allowed" => StatusCode::FORBIDDEN,
+        "assets_rules_invalid"
+        | "asset_hash_mismatch"
+        | "secrets_missing"
+        | "compat_flag_unknown"
+        | "compat_date_unsupported" => StatusCode::UNPROCESSABLE_ENTITY,
         "egress_denied" => StatusCode::FORBIDDEN,
         "fetch_failed" => StatusCode::BAD_GATEWAY,
         "precondition_failed" => StatusCode::PRECONDITION_FAILED,
         "too_large"
+        | "assets_too_large"
+        | "assets_too_many"
         | "storage_quota"
         | "egress_quota"
         | "copy_data_too_large"

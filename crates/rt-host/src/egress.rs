@@ -204,6 +204,9 @@ pub struct EgressPolicy {
     pub denied_hosts: Vec<String>,
     /// Plan `egress_default = "deny"`: with an empty `allowed_hosts`, everything is denied.
     pub default_deny: bool,
+    /// Ports `connect()` may use: plan `egress_tcp_ports` ∩ service `egress.tcp_ports` (the node's
+    /// `tcp_allowed_ports` is applied by `TcpEgress`). Empty = no outbound TCP.
+    pub tcp_ports: Vec<u16>,
 }
 
 impl EgressPolicy {
@@ -212,7 +215,19 @@ impl EgressPolicy {
             allowed_hosts: rules.allowed_hosts.clone(),
             denied_hosts: rules.denied_hosts.clone(),
             default_deny,
+            tcp_ports: Vec::new(),
         }
+    }
+
+    /// Set the TCP ports to `rules.tcp_ports` ∩ `plan_ports`.
+    pub fn with_tcp_ports(mut self, rules: &EgressRules, plan_ports: &[u16]) -> Self {
+        self.tcp_ports = rules
+            .tcp_ports
+            .iter()
+            .copied()
+            .filter(|p| plan_ports.contains(p))
+            .collect();
+        self
     }
 
     /// Policy used by the builder's module fetcher (`build.allowed_hosts`).
@@ -221,6 +236,7 @@ impl EgressPolicy {
             allowed_hosts,
             denied_hosts: Vec::new(),
             default_deny: false,
+            tcp_ports: Vec::new(),
         }
     }
 }
@@ -354,6 +370,11 @@ pub trait EgressGuard: Send + Sync {
     async fn dial(&self, url: &Url, policy: &EgressPolicy) -> Result<Box<dyn EgressIo>, EgressError> {
         let _ = (url, policy);
         Err(EgressError::Denied)
+    }
+
+    /// The guest `connect()` guard (`cloudflare:sockets`); `None` = outbound TCP is not offered.
+    fn tcp(&self) -> Option<&crate::egress_tcp::TcpEgress> {
+        None
     }
 }
 
@@ -495,6 +516,7 @@ pub struct GuardedEgress {
     trusted: bool,
     metrics: Option<Arc<rt_obs::Metrics>>,
     pool: ClientPool,
+    tcp: Option<Arc<crate::egress_tcp::TcpEgress>>,
 }
 
 impl GuardedEgress {
@@ -508,7 +530,14 @@ impl GuardedEgress {
             trusted: false,
             metrics: None,
             pool,
+            tcp: None,
         }
+    }
+
+    /// Offer guest `connect()` through `tcp`.
+    pub fn with_tcp(mut self, tcp: Arc<crate::egress_tcp::TcpEgress>) -> Self {
+        self.tcp = Some(tcp);
+        self
     }
 
     /// Pinned clients currently cached for connection reuse.
@@ -849,6 +878,10 @@ impl GuardedEgress {
 
 #[async_trait]
 impl EgressGuard for GuardedEgress {
+    fn tcp(&self) -> Option<&crate::egress_tcp::TcpEgress> {
+        self.tcp.as_deref()
+    }
+
     async fn dial(&self, url: &Url, policy: &EgressPolicy) -> Result<Box<dyn EgressIo>, EgressError> {
         let tls = match url.scheme() {
             "ws" => false,
@@ -964,14 +997,14 @@ struct HopTarget {
     is_literal: bool,
 }
 
-fn is_localhost_name(host: &str) -> bool {
+pub(crate) fn is_localhost_name(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     h == "localhost" || h.ends_with(".localhost")
 }
 
 /// `is_blocked_ip` plus IPv6 forms that embed an IPv4 address (`::a.b.c.d`, NAT64 `64:ff9b::/96`),
 /// judged by the embedded address.
-fn address_blocked(ip: IpAddr) -> bool {
+pub(crate) fn address_blocked(ip: IpAddr) -> bool {
     if is_blocked_ip(ip) {
         return true;
     }

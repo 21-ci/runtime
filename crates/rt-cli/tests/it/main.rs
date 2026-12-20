@@ -10,6 +10,7 @@ mod app;
 mod backup;
 mod branch;
 mod config_cmd;
+mod deploy_domains;
 mod env_secret;
 mod exit_codes;
 mod hosts;

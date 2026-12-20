@@ -162,12 +162,18 @@ async fn key_035_a_child_minted_during_the_parents_revocation_dies_with_it() {
         // Refused either as unauthenticated (401) or, once the rounds' failed attempts trip the failed-auth
         // limiter, as rate limited (429 `rate_limited`): both mean the key did not authenticate.
         let refused = |s: u16, code: String| s == 401 || (s == 429 && code == "rate_limited");
-        if mk.s() == 201 {
+        let tripped = if mk.s() == 201 {
             let secret = mk.json["secret"].as_str().unwrap();
             let r = get(&node, secret, "/v1/services").await;
             assert!(refused(r.s(), r.code()), "round {round}: a child of a revoked parent authenticated: {}", r.text);
+            r.s() == 429
         } else {
             assert!(refused(mk.s(), mk.code()), "round {round}: {}", mk.text);
+            mk.s() == 429
+        };
+        // The limiter blocks the whole client (the next round's setup included) for the rest of the minute.
+        if tripped {
+            break;
         }
     }
     node.shutdown().await;

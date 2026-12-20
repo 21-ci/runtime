@@ -4,12 +4,14 @@
 //! 4 busy (`429`/`503` with `Retry-After`).
 
 mod artifact;
+mod assets;
 mod cli;
 mod client;
 mod cmd;
 mod config;
 mod error;
 mod fmt;
+mod project;
 mod sse;
 mod template;
 
@@ -95,6 +97,10 @@ fn run(cli: &Cli, json: bool) -> Result<()> {
         Command::Sdk { cmd } => cmd::sdk::run(&app, cmd),
         Command::Env { cmd } => cmd::env::run(&app, cmd),
         Command::Secret { cmd } => cmd::secret::run(&app, cmd),
+        Command::Deploy(a) => cmd::deploy::run(&app, a),
+        Command::Dev(a) => cmd::dev::run(&app, a),
+        Command::Domains { cmd } => cmd::domains::domains(&app, cmd),
+        Command::Dns { cmd } => cmd::domains::dns(&app, cmd),
         Command::Host { cmd } => cmd::host::run(&app, cmd),
         Command::Data { cmd } => cmd::data::run(&app, cmd),
         Command::Schedule { cmd } => cmd::schedule::run(&app, cmd),

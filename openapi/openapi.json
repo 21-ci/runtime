@@ -3260,6 +3260,336 @@
         }
       }
     },
+    "/v1/services/{s}/apply": {
+      "post": {
+        "tags": [
+          "services"
+        ],
+        "operationId": "apply",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id or name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "dry_run",
+            "in": "query",
+            "description": "`1` / `true`: validate and diff only.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApplyBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApplyResult"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/asset-uploads": {
+      "post": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "Announce the files of a deploy; the answer lists the blobs the server still needs.",
+        "operationId": "asset_uploads_create",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssetUploadBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetUploadCreated"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found: unknown, or not visible to this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/asset-uploads/{id}/blobs/{sha}": {
+      "put": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "One blob of an upload session; idempotent.",
+        "operationId": "asset_blob_put",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "id",
+            "in": "path",
+            "description": "upload id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "sha",
+            "in": "path",
+            "description": "sha256 hex",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "array",
+                "items": {
+                  "type": "integer",
+                  "format": "int32",
+                  "minimum": 0
+                }
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found: unknown, or not visible to this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/services/{s}/branches": {
       "get": {
         "tags": [
@@ -5595,6 +5925,22 @@
             }
           }
         ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/HostBody"
+                  }
+                ]
+              }
+            }
+          }
+        },
         "responses": {
           "200": {
             "description": "",
@@ -5719,6 +6065,87 @@
           },
           "429": {
             "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/hosts/{host}/verify": {
+      "post": {
+        "tags": [
+          "hosts"
+        ],
+        "summary": "Check the verify TXT record now instead of waiting for the sweep (at most once per 10 s per\nhost).",
+        "operationId": "hosts_verify",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "host",
+            "in": "path",
+            "description": "custom host",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HostView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -6836,6 +7263,151 @@
             "in": "query",
             "description": "`DELETE …/sockets` only: close the sockets with this tag (default every socket of the object).",
             "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": ""
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/public-block": {
+      "put": {
+        "tags": [
+          "services"
+        ],
+        "summary": "Refuse public ingress of the service (503 `service_blocked`) until the block is removed.",
+        "operationId": "public_block_put",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PublicBlockDto"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServiceView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "services"
+        ],
+        "summary": "Resume public ingress (idempotent).",
+        "operationId": "public_block_delete",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -8726,6 +9298,15 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "name": "assets",
+            "in": "query",
+            "description": "`aup_…` asset upload session to attach to the new version.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "requestBody": {
@@ -9001,6 +9582,107 @@
         }
       }
     },
+    "/v1/services/{s}/versions/{v}/assets": {
+      "get": {
+        "tags": [
+          "assets"
+        ],
+        "summary": "The files of a version, by path.",
+        "operationId": "version_assets",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "path",
+            "description": "version number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssetPage"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/services/{s}/versions/{v}/build/logs": {
       "get": {
         "tags": [
@@ -9059,6 +9741,89 @@
           },
           "404": {
             "description": "not_found: unknown, or not visible to this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/services/{s}/versions/{v}/dependencies": {
+      "get": {
+        "tags": [
+          "versions"
+        ],
+        "summary": "Packages the build of a version fetched, with who imports whom. Empty for a WASM version or one\nwhose build has not produced a bundle.",
+        "operationId": "version_dependencies",
+        "parameters": [
+          {
+            "name": "s",
+            "in": "path",
+            "description": "service id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "v",
+            "in": "path",
+            "description": "version number",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DependencyList"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "insufficient_scope, quota_exceeded or another refusal",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "",
             "content": {
               "application/json": {
                 "schema": {
@@ -11213,6 +11978,547 @@
           }
         }
       },
+      "ApplyBody": {
+        "type": "object",
+        "description": "`POST /v1/services/{s}/apply[?dry_run=1]`.",
+        "required": [
+          "manifest"
+        ],
+        "properties": {
+          "activate_version": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "description": "Version to make live after every other step.",
+            "minimum": 0
+          },
+          "manifest": {
+            "$ref": "#/components/schemas/ApplyManifest"
+          },
+          "prune": {
+            "type": "boolean",
+            "description": "Delete `managed_by = \"apply\"` schedules/consumers/domains missing from the manifest."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyChange": {
+        "type": "object",
+        "description": "One change of an apply. Secret values never appear.",
+        "required": [
+          "kind",
+          "op",
+          "key"
+        ],
+        "properties": {
+          "from": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "key": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string",
+            "description": "`vars` | `limits` | `egress` | `compat` | `access` | `ws` | `triggers` | `durable` | `profile` |\n`secrets` | `topic` | `consumer` | `schedule` | `domain` | `version`."
+          },
+          "op": {
+            "type": "string",
+            "description": "`create` | `update` | `delete`."
+          },
+          "to": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        }
+      },
+      "ApplyConsumer": {
+        "type": "object",
+        "required": [
+          "topic",
+          "group"
+        ],
+        "properties": {
+          "dlq": {
+            "type": "boolean"
+          },
+          "group": {
+            "type": "string"
+          },
+          "max_batch": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "max_retries": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "topic": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyDomain": {
+        "type": "object",
+        "required": [
+          "host"
+        ],
+        "properties": {
+          "dns": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`external` | `hosted`."
+          },
+          "host": {
+            "type": "string"
+          },
+          "redirect_from": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tls": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`acme` | `external`; default `acme` when the node has `[acme].enabled`."
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyEgress": {
+        "type": "object",
+        "properties": {
+          "allowed_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "denied_hosts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tcp_ports": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyManifest": {
+        "type": "object",
+        "description": "Absent key = leave as is; JSON `null` = reset to default (hence `Option<Option<_>>` where it matters).",
+        "properties": {
+          "access": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`public` | `key` | `private`."
+          },
+          "compatibility_date": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compatibility_flags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "consumers": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ApplyConsumer"
+            }
+          },
+          "domains": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ApplyDomain"
+            }
+          },
+          "durable": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "egress": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/ApplyEgress"
+              }
+            ]
+          },
+          "limits": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedules": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ApplySchedule"
+            }
+          },
+          "secrets_required": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "topics": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/ApplyTopic"
+            }
+          },
+          "triggers": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "vars": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "type": "string"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "ws": {
+            "type": [
+              "object",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyResult": {
+        "type": "object",
+        "description": "`200` of apply (and of a dry run).",
+        "required": [
+          "dry_run",
+          "changes",
+          "domains",
+          "warnings"
+        ],
+        "properties": {
+          "activated": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32",
+            "minimum": 0
+          },
+          "changes": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ApplyChange"
+            }
+          },
+          "domains": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HostView"
+            },
+            "description": "Host views of the manifest's domains (and their `redirect_from` hosts)."
+          },
+          "dry_run": {
+            "type": "boolean"
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ApplySchedule": {
+        "type": "object",
+        "required": [
+          "id",
+          "kind"
+        ],
+        "properties": {
+          "cron": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "every_seconds": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "id": {
+            "type": "string",
+            "description": "`^[a-z0-9][a-z0-9_-]{0,63}$`, stable diff key."
+          },
+          "kind": {
+            "type": "string",
+            "description": "`cron` | `interval`."
+          },
+          "payload": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "timezone": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "additionalProperties": false
+      },
+      "ApplyTopic": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "AssetConfigBody": {
+        "type": "object",
+        "properties": {
+          "binding": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "html_handling": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`auto-trailing-slash` | `force-trailing-slash` | `drop-trailing-slash` | `none`."
+          },
+          "not_found_handling": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`none` | `404-page` | `single-page-application` (default `none`)."
+          },
+          "run_worker_first": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "`true`, `false` or a list of path globs."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AssetFileEntry": {
+        "type": "object",
+        "required": [
+          "sha256",
+          "size"
+        ],
+        "properties": {
+          "sha256": {
+            "type": "string",
+            "description": "64 lowercase hex."
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        },
+        "additionalProperties": false
+      },
+      "AssetItemView": {
+        "type": "object",
+        "required": [
+          "path",
+          "sha256",
+          "size",
+          "content_type"
+        ],
+        "properties": {
+          "content_type": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "sha256": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "AssetPage": {
+        "type": "object",
+        "description": "`GET /v1/services/{s}/versions/{v}/assets`.",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AssetItemView"
+            }
+          },
+          "next": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "AssetUploadBody": {
+        "type": "object",
+        "description": "`POST /v1/services/{s}/asset-uploads`.",
+        "required": [
+          "files"
+        ],
+        "properties": {
+          "config": {
+            "$ref": "#/components/schemas/AssetConfigBody"
+          },
+          "files": {
+            "type": "object",
+            "description": "Asset path (starts with `/`, no `..`, ≤ 512 bytes) → content hash and size.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/AssetFileEntry"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "headers_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`_headers` text."
+          },
+          "redirects_file": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`_redirects` text."
+          }
+        },
+        "additionalProperties": false
+      },
+      "AssetUploadCreated": {
+        "type": "object",
+        "required": [
+          "upload_id",
+          "missing",
+          "expires_at"
+        ],
+        "properties": {
+          "expires_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms."
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Hashes the server does not hold yet."
+          },
+          "upload_id": {
+            "type": "string",
+            "description": "`aup_<ulid>`."
+          }
+        }
+      },
       "BackupDestination": {
         "type": "object",
         "description": "Where archives go: `local` or `s3`.",
@@ -12444,6 +13750,112 @@
           }
         }
       },
+      "DependencyList": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DependencyView"
+            }
+          }
+        }
+      },
+      "DependencyView": {
+        "type": "object",
+        "required": [
+          "name",
+          "version",
+          "ecosystem",
+          "direct",
+          "parents"
+        ],
+        "properties": {
+          "direct": {
+            "type": "boolean",
+            "description": "Imported by the service's own code (not only by other packages)."
+          },
+          "ecosystem": {
+            "type": "string",
+            "description": "`npm`, `jsr` or `url`."
+          },
+          "integrity": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Digest of the fetched module as locked at build time."
+          },
+          "name": {
+            "type": "string",
+            "description": "Package name (`zod`, `@std/path`), or `host/path` for a plain URL module."
+          },
+          "parents": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "`name@version` of the packages that import it."
+          },
+          "version": {
+            "type": "string",
+            "description": "Resolved version as written in the module URL; empty when unknown."
+          }
+        }
+      },
+      "DnsCheckView": {
+        "type": "object",
+        "description": "Last DNS check of a custom host.",
+        "required": [
+          "verify",
+          "route",
+          "checked_at"
+        ],
+        "properties": {
+          "checked_at": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms."
+          },
+          "route": {
+            "type": "string",
+            "description": "`ok` | `missing` | `mismatch`."
+          },
+          "verify": {
+            "type": "string",
+            "description": "`ok` | `missing` | `mismatch`."
+          }
+        }
+      },
+      "DnsRecordView": {
+        "type": "object",
+        "description": "A DNS record the tenant must create for a custom host.",
+        "required": [
+          "name",
+          "type",
+          "value",
+          "purpose"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "purpose": {
+            "type": "string",
+            "description": "`verify` | `route`."
+          },
+          "type": {
+            "type": "string",
+            "description": "`TXT` | `A` | `AAAA` | `CNAME`."
+          },
+          "value": {
+            "type": "string"
+          }
+        }
+      },
       "EffectiveSdkView": {
         "type": "object",
         "description": "An SDK the caller's grants allow, and the release they select (tenant view).",
@@ -12711,6 +14123,20 @@
         },
         "additionalProperties": false
       },
+      "HostBody": {
+        "type": "object",
+        "description": "Optional body of `PUT /v1/services/{s}/hosts/{host}`.",
+        "properties": {
+          "redirect_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Makes a redirect-only host (308 to this host, path kept)."
+          }
+        },
+        "additionalProperties": false
+      },
       "HostView": {
         "type": "object",
         "required": [
@@ -12724,6 +14150,23 @@
             "format": "int64",
             "description": "Unix ms when the claim was made."
           },
+          "dns_check": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/DnsCheckView"
+              }
+            ]
+          },
+          "dns_records": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DnsRecordView"
+            },
+            "description": "Records the tenant must create (verify TXT, route A/AAAA/CNAME)."
+          },
           "expires_at": {
             "type": [
               "integer",
@@ -12735,9 +14178,33 @@
           "host": {
             "type": "string"
           },
+          "managed_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "`apply` when created by `POST …/apply`; absent for hosts attached by hand."
+          },
+          "redirect_to": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Redirect-only host: 308 to this host."
+          },
           "status": {
             "type": "string",
             "description": "`pending_verification` | `active`."
+          },
+          "tls": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/TlsView"
+              }
+            ]
           },
           "verify_token": {
             "type": [
@@ -14135,6 +15602,29 @@
           }
         }
       },
+      "PublicBlockDto": {
+        "type": "object",
+        "description": "Body and view of a public block.",
+        "required": [
+          "reason",
+          "level"
+        ],
+        "properties": {
+          "level": {
+            "type": "string",
+            "description": "`low`, `medium` or `high`."
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why ingress is refused (at most 1000 bytes)."
+          },
+          "since": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Unix ms the block was set; the server fills it in when the request leaves it out."
+          }
+        }
+      },
       "PublishBody": {
         "type": "object",
         "description": "Body of `POST /v1/pubsub/publish`.",
@@ -15004,6 +16494,17 @@
             "type": "string",
             "description": "Id of the project the service belongs to (`prj_…`)."
           },
+          "public_block": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/PublicBlockDto",
+                "description": "Set while public ingress answers `503 service_blocked`; omitted otherwise."
+              }
+            ]
+          },
           "runtime": {
             "type": "string"
           },
@@ -15612,6 +17113,38 @@
           },
           "plan": {
             "type": "string"
+          }
+        }
+      },
+      "TlsView": {
+        "type": "object",
+        "description": "Certificate state of a custom host (`[tls]`/`[acme]`).",
+        "required": [
+          "mode",
+          "status"
+        ],
+        "properties": {
+          "last_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mode": {
+            "type": "string",
+            "description": "`acme` | `external`."
+          },
+          "not_after": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "Unix ms the certificate expires."
+          },
+          "status": {
+            "type": "string",
+            "description": "`none` | `pending` | `issued` | `renewing` | `failed`."
           }
         }
       },

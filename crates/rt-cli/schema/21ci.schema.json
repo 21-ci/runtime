@@ -1,0 +1,510 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://21-ci.github.io/runtime/reference/21ci.schema.json",
+  "title": "21ci.toml",
+  "description": "Project configuration read by the 21ci CLI (docs/design/project-config.md §2).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$"
+    },
+    "main": {
+      "type": "string"
+    },
+    "runtime": {
+      "enum": [
+        "deno",
+        "wasm"
+      ]
+    },
+    "project": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9-]{0,62}$",
+      "default": "default"
+    },
+    "environment": {
+      "type": "string",
+      "default": "production"
+    },
+    "compatibility_date": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "compatibility_flags": {
+      "$ref": "#/$defs/compatibility_flags"
+    },
+    "profile": {
+      "type": "string"
+    },
+    "access": {
+      "$ref": "#/$defs/access"
+    },
+    "imports": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      }
+    },
+    "vars": {
+      "$ref": "#/$defs/vars"
+    },
+    "secrets": {
+      "$ref": "#/$defs/secrets"
+    },
+    "build": {
+      "$ref": "#/$defs/build"
+    },
+    "assets": {
+      "$ref": "#/$defs/assets"
+    },
+    "limits": {
+      "type": "object",
+      "description": "Existing limits block, passed verbatim"
+    },
+    "egress": {
+      "$ref": "#/$defs/egress"
+    },
+    "ws": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_origins": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "warm": {
+          "type": "boolean"
+        }
+      }
+    },
+    "durable": {
+      "type": "boolean",
+      "default": false
+    },
+    "triggers": {
+      "type": "object",
+      "description": "Existing triggers block"
+    },
+    "routes": {
+      "type": "array",
+      "maxItems": 0,
+      "description": "Reserved; must be empty in v1"
+    },
+    "schedules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/schedule"
+      }
+    },
+    "queues": {
+      "$ref": "#/$defs/queues"
+    },
+    "migrations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/migration"
+      }
+    },
+    "domains": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/domain"
+      }
+    },
+    "dev": {
+      "$ref": "#/$defs/dev"
+    },
+    "env": {
+      "type": "object",
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9-]{0,31}$"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/env"
+      }
+    }
+  },
+  "$defs": {
+    "build": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {
+          "type": "string",
+          "description": "Shell command run before upload"
+        },
+        "cwd": {
+          "type": "string",
+          "default": "."
+        },
+        "watch_dir": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            "src"
+          ]
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        }
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "directory"
+      ],
+      "properties": {
+        "directory": {
+          "type": "string",
+          "minLength": 1
+        },
+        "not_found_handling": {
+          "enum": [
+            "none",
+            "404-page",
+            "single-page-application"
+          ],
+          "default": "none"
+        },
+        "html_handling": {
+          "enum": [
+            "auto-trailing-slash",
+            "force-trailing-slash",
+            "drop-trailing-slash",
+            "none"
+          ],
+          "default": "auto-trailing-slash"
+        },
+        "run_worker_first": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            }
+          ],
+          "default": false
+        },
+        "binding": {
+          "type": "string",
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+        },
+        "ignore": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [
+            ".*",
+            "node_modules"
+          ]
+        }
+      }
+    },
+    "egress": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allowed_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "denied_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "tcp_ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 65535
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "schedule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id"
+      ],
+      "oneOf": [
+        {
+          "required": [
+            "cron"
+          ]
+        },
+        {
+          "required": [
+            "every"
+          ]
+        }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9_-]{0,63}$"
+        },
+        "cron": {
+          "type": "string"
+        },
+        "every": {
+          "type": "string",
+          "pattern": "^[0-9]+(ms|s|m|h|d)$"
+        },
+        "timezone": {
+          "type": "string",
+          "default": "UTC"
+        },
+        "payload": {},
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "queues": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "topics": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "name"
+            ],
+            "properties": {
+              "name": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        },
+        "consumers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "topic",
+              "group"
+            ],
+            "properties": {
+              "topic": {
+                "type": "string"
+              },
+              "group": {
+                "type": "string"
+              },
+              "max_batch": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "max_retries": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "dlq": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          }
+        }
+      }
+    },
+    "migration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "dir"
+      ],
+      "properties": {
+        "dir": {
+          "type": "string"
+        }
+      }
+    },
+    "domain": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "host"
+      ],
+      "properties": {
+        "host": {
+          "type": "string",
+          "pattern": "^(\\*\\.)?[A-Za-z0-9.-]+$"
+        },
+        "tls": {
+          "enum": [
+            "acme",
+            "external"
+          ]
+        },
+        "dns": {
+          "enum": [
+            "external",
+            "hosted"
+          ],
+          "default": "external"
+        },
+        "redirect_from": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "vars": {
+      "type": "object",
+      "additionalProperties": {
+        "type": [
+          "string",
+          "number",
+          "boolean"
+        ]
+      }
+    },
+    "secrets": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "required": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "compatibility_flags": {
+      "type": "array",
+      "items": {
+        "enum": [
+          "nodejs_compat"
+        ]
+      },
+      "uniqueItems": true
+    },
+    "access": {
+      "enum": [
+        "public",
+        "key",
+        "private"
+      ]
+    },
+    "dev": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8787
+        },
+        "control_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 8788
+        },
+        "rt": {
+          "type": "string",
+          "description": "\"rt\", \"docker\" or an absolute path"
+        },
+        "image": {
+          "type": "string"
+        },
+        "vars_file": {
+          "type": "string",
+          "default": ".dev.vars"
+        }
+      }
+    },
+    "env": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{0,62}$"
+        },
+        "environment": {
+          "type": "string"
+        },
+        "vars": {
+          "$ref": "#/$defs/vars"
+        },
+        "secrets": {
+          "$ref": "#/$defs/secrets"
+        },
+        "limits": {
+          "type": "object"
+        },
+        "egress": {
+          "$ref": "#/$defs/egress"
+        },
+        "assets": {
+          "$ref": "#/$defs/assets"
+        },
+        "schedules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/schedule"
+          }
+        },
+        "queues": {
+          "$ref": "#/$defs/queues"
+        },
+        "domains": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/domain"
+          }
+        },
+        "build": {
+          "$ref": "#/$defs/build"
+        },
+        "compatibility_flags": {
+          "$ref": "#/$defs/compatibility_flags"
+        },
+        "access": {
+          "$ref": "#/$defs/access"
+        }
+      }
+    }
+  }
+}
