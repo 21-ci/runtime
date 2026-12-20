@@ -1,0 +1,55 @@
+name: Platform build
+on:
+  push:
+    branches: [build/0.2.1]
+permissions:
+  contents: read
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, os: macos-15, runtime: true}
+          - {target: x86_64-unknown-linux-gnu, os: ubuntu-24.04, runtime: true}
+          - {target: x86_64-unknown-linux-musl, os: ubuntu-24.04, runtime: false}
+    env:
+      TARGET: ${{ matrix.target }}
+      BUILD_RUNTIME: ${{ matrix.runtime }}
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+      CC_x86_64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-disk
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: ${{ matrix.target }}
+          cache-key: platform-${{ matrix.target }}
+      - if: contains(matrix.target, 'musl')
+        run: sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Build and check binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(-p rt-cli --bin 21ci)
+          bins=(21ci)
+          if [[ "$BUILD_RUNTIME" == true ]]; then
+            args+=(-p rt-server --bin rt)
+            bins+=(rt)
+          fi
+          cargo build --release --locked --target "$TARGET" "${args[@]}"
+          for bin in "${bins[@]}"; do
+            test "$("target/$TARGET/release/$bin" --version)" = "$bin 0.2.1"
+          done
+          mkdir -p dist
+          tar -C "target/$TARGET/release" -czf "dist/runtime-0.2.1-$TARGET.tar.gz" "${bins[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: runtime-0.2.1-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
