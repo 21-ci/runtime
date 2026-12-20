@@ -165,6 +165,23 @@ jobs:
         if: matrix.crate == 'rt-server'
         run: cargo test -p rt-server --locked --test api -- --ignored disk_
 
+  openapi-regen:
+    name: openapi-regen
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-disk
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache-key: regen
+      - run: RT_UPDATE_OPENAPI=1 cargo test -p rt-api --locked the_committed_openapi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v7
+        with:
+          name: openapi
+          path: openapi/openapi.json
+
   tools:
     name: config tooling (python)
     runs-on: ubuntu-24.04
