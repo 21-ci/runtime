@@ -624,6 +624,9 @@ pub fn to_prepared(art: &BuiltArtifact, engine_fp: u64) -> DenoPrepared {
         code_cache,
         accounted_bytes: art.files.iter().map(|f| f.bytes.len() as u64).sum(),
         reads_env: Default::default(),
+        mux_safe: Default::default(),
+        snapshot: None,
+        snapshot_has_default: false,
     }
 }
 
@@ -636,6 +639,9 @@ pub fn with_code_cache(p: &DenoPrepared, code_cache: Option<CodeCache>) -> Arc<D
         handler_form: p.handler_form,
         accounted_bytes: p.accounted_bytes,
         reads_env: Default::default(),
+        mux_safe: Default::default(),
+        snapshot: p.snapshot,
+        snapshot_has_default: p.snapshot_has_default,
     })
 }
 

@@ -17,6 +17,15 @@ struct Slot {
     /// Why the task was killed; read by the task's own future to build `Outcome::Killed`.
     reason: Arc<Mutex<Option<KillReason>>>,
     waker: WakerCell,
+    mux: Option<Arc<MuxInterrupt>>,
+}
+
+/// A lane only terminates V8 when a kill arrives during a synchronous poll. Parked requests
+/// are cancelled individually; their siblings retain their event loop.
+#[derive(Default)]
+pub(crate) struct MuxInterrupt {
+    pub polling: std::sync::atomic::AtomicBool,
+    pub terminated: std::sync::atomic::AtomicBool,
 }
 
 /// One per Machine. `Send + Sync`: sysmon holds it and calls `interrupt` from its own thread.
@@ -45,6 +54,7 @@ impl DenoInterrupter {
                 handle,
                 reason: reason.clone(),
                 waker: waker.clone(),
+                mux: None,
             },
         );
         (reason, waker)

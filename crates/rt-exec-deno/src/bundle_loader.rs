@@ -19,6 +19,7 @@ use rt_obs::Metrics;
 
 use crate::js::{node_module_source, rt_module_source};
 use crate::prepared::DenoPrepared;
+use crate::snapshot::SERVICE_SPEC;
 
 type ModuleLoaderError = JsErrorBox;
 
@@ -89,6 +90,13 @@ impl BundleLoader {
         Rc::new(Self::default())
     }
 
+    /// The entry specifier when the attached bundle runs from a service snapshot.
+    fn snapshot_entry(&self) -> Option<String> {
+        let p = self.prepared.borrow();
+        let p = p.as_ref()?;
+        p.snapshot.is_some().then(|| p.bundle.entry.clone())
+    }
+
     /// Bind the loader to a task's prepared bundle.
     pub fn attach(&self, prepared: Arc<DenoPrepared>) {
         let index = prepared
@@ -132,6 +140,11 @@ impl ModuleLoader for BundleLoader {
         referrer: &str,
         _kind: ResolutionKind,
     ) -> Result<ModuleSpecifier, ModuleLoaderError> {
+        // Only the entry shim of a service-snapshot bundle may name the snapshot's own module;
+        // no other module may name an `ext:` specifier.
+        if specifier == SERVICE_SPEC && self.snapshot_entry().as_deref() == Some(referrer) {
+            return ModuleSpecifier::parse(specifier).map_err(|_| not_in_bundle(specifier));
+        }
         resolve_specifier(specifier, referrer)
     }
 
@@ -382,7 +395,23 @@ mod tests {
             handler_form: HandlerForm::A,
             accounted_bytes: 0,
             reads_env: Default::default(),
+            mux_safe: Default::default(),
+            snapshot: None,
+            snapshot_has_default: false,
         })
+    }
+
+    #[test]
+    fn serial_capability_in_a_dependency_disables_multiplexing() {
+        assert!(prepared(None).mux_safe());
+        let mut p = prepared(None);
+        let p = Arc::get_mut(&mut p).expect("only this fixture owns the prepared bundle");
+        p.bundle.modules.push(module(
+            "file:///dependency.js",
+            ModuleKind::Js,
+            "import { storage } from 'std:durable'; export const get = storage.get;",
+        ));
+        assert!(!p.mux_safe());
     }
 
     fn load(loader: &impl ModuleLoader, spec: &str) -> Result<ModuleSource, ModuleLoaderError> {

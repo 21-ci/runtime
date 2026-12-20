@@ -229,6 +229,16 @@ impl MemAccount {
         s.buffers = s.buffers.saturating_sub(len);
     }
 
+    /// Charge `len` for a backing store V8 did not allocate (host bytes moved into a guest
+    /// buffer). The charge lives as long as the returned guard; drop it exactly when the memory
+    /// is freed. `None` = over the task's budget (nothing is charged).
+    pub fn try_charge_buffer(self: &Arc<Self>, len: u64) -> Option<BufferCharge> {
+        self.charge_buffer(len).then(|| BufferCharge {
+            account: self.clone(),
+            len,
+        })
+    }
+
     /// A `Blob` part was stored: it counts from now on (nothing can refuse it; the next
     /// [`MemAccount::check`] kills the task when it is over).
     fn charge_blob(&self, len: u64) {
@@ -420,6 +430,19 @@ impl BlobStoreTrait for CountedBlobStore {
     }
 }
 
+/// A live charge for a transferred backing store; releases on drop (any thread).
+#[derive(Debug)]
+pub struct BufferCharge {
+    account: Arc<MemAccount>,
+    len: u64,
+}
+
+impl Drop for BufferCharge {
+    fn drop(&mut self) {
+        self.account.release_buffer(self.len);
+    }
+}
+
 /// A counting `ArrayBuffer::Allocator` charging `account` (B5.1). V8 owns it through a shared
 /// pointer that every backing store it allocated also holds, so it (and the `Arc` it keeps)
 /// outlives the isolate until the last such backing store is freed.
@@ -512,6 +535,20 @@ mod tests {
         assert!(!a.oom(), "a refused buffer is the guest's RangeError, not a kill");
         a.release_buffer(8 * MIB);
         assert!(a.charge_buffer(MIB));
+    }
+
+    #[test]
+    fn buffer_charge_is_released_on_drop_and_refused_over_budget() {
+        let a = attached(64);
+        let big = a.try_charge_buffer(BUFFER_ALLOWANCE + 48 * MIB).expect("fits");
+        assert_eq!(a.buffer_bytes(), BUFFER_ALLOWANCE + 48 * MIB);
+        assert!(a.try_charge_buffer(MIB).is_none(), "over the limit");
+        assert!(a.buffers_refused());
+        drop(big);
+        assert_eq!(a.buffer_bytes(), 0, "released with the backing store");
+        let again = a.try_charge_buffer(MIB).expect("budget is reusable after release");
+        drop(again);
+        assert_eq!(a.buffer_bytes(), 0);
     }
 
     #[test]

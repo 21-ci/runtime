@@ -18,6 +18,7 @@ use crate::bundle_loader::ProducerLoader;
 use crate::config::DenoExecutorConfig;
 use crate::exts::guest_extensions;
 use crate::prepared::{init_v8_once, DenoPrepared};
+use crate::service_snapshot::ServiceSnapshots;
 use crate::snapshot::{base_runtime_options, seal};
 
 /// T2 file names of a Deno entry.
@@ -30,13 +31,37 @@ pub struct DenoLoader {
     _t2: Arc<T2Store>,
     /// Builds the `Build` task spec for a key (needs the service ref the cache does not know).
     _build_spec: Arc<dyn Fn(&PreparedKey) -> TaskSpec + Send + Sync>,
+    snapshots: Option<Arc<ServiceSnapshots>>,
+}
+
+/// The source a service snapshot may be built from: the service opted in with the
+/// `service_snapshot` compat flag (declaring its top level deterministic), and the bundle is one
+/// self-contained JS entry module (no imports, so nothing but its own top level runs at build).
+/// Anything else keeps the base snapshot.
+fn snapshot_source(bundle: &Bundle) -> Option<&str> {
+    if !bundle.has_compat_flag("service_snapshot") {
+        return None;
+    }
+    let [m] = bundle.modules.as_slice() else { return None };
+    let self_contained = m.kind == ModuleKind::Js
+        && m.specifier == bundle.entry
+        && !m.source.contains("import")
+        && !m.source.contains("require(")
+        && !m.source.contains("Deno");
+    self_contained.then_some(m.source.as_str())
 }
 
 impl DenoLoader {
+    /// Build and restore per-service snapshots for eligible bundles (blocking, in `load_t2`).
+    pub fn with_snapshots(mut self, snapshots: Arc<ServiceSnapshots>) -> Self {
+        self.snapshots = Some(snapshots);
+        self
+    }
     pub fn new(t2: Arc<T2Store>, build_spec: Arc<dyn Fn(&PreparedKey) -> TaskSpec + Send + Sync>) -> Self {
         Self {
             _t2: t2,
             _build_spec: build_spec,
+            snapshots: None,
         }
     }
 }
@@ -63,6 +88,17 @@ impl Loader for DenoLoader {
             None => None,
         };
         let handler_form = bundle.handler_form;
+        let snapshot = self
+            .snapshots
+            .as_ref()
+            .zip(snapshot_source(&bundle))
+            .and_then(|(s, src)| s.get_or_build(&hex::encode(key.digest.0), src));
+        let snapshot_has_default = if snapshot.is_some() {
+            rt_build::has_default_export(&bundle.modules[0].source)
+                .map_err(|e| LoadError::Corrupt(format!("snapshot entry export analysis: {e:?}")))?
+        } else {
+            false
+        };
         Ok(Some((
             DenoPrepared {
                 key: *key,
@@ -71,6 +107,9 @@ impl Loader for DenoLoader {
                 handler_form,
                 accounted_bytes: accounted,
                 reads_env: Default::default(),
+                mux_safe: Default::default(),
+                snapshot,
+                snapshot_has_default,
             },
             accounted,
         )))
@@ -201,6 +240,9 @@ impl CodeCacheProducer for V8CodeCacheProducer {
 #[cfg(test)]
 mod tests {
     use std::pin::Pin;
+
+    use rt_build::BundleModule;
+    use rt_types::HandlerForm;
 
     use super::*;
 

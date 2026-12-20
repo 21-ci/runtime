@@ -20,6 +20,7 @@ pub mod sniff;
 mod validate;
 pub mod wasm_policy;
 
+pub use analyze::has_default_export;
 pub use builder::{
     BuildCx, BuildRequest, Builder, BuiltArtifact, BuiltFile, DefaultBuilder, SourceFile, Upload, UploadLimits,
     Validated, WasmInfo,

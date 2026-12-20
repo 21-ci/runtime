@@ -9,6 +9,7 @@
 //! - [`V8CodeCacheProducer`] implements `rt_build::CodeCacheProducer`;
 //! - `/js` (repo root) holds the bootstrap and the `std:*` module sources, embedded via `include_str!`.
 
+pub mod buffers;
 pub mod bundle_loader;
 pub mod clock;
 pub mod config;
@@ -28,6 +29,7 @@ pub mod ops_sqlite;
 pub mod ops_ws;
 pub mod platform;
 pub mod prepared;
+pub mod service_snapshot;
 mod snapshot;
 mod v8sql;
 pub mod warm;

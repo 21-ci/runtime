@@ -22,7 +22,8 @@ use crate::exts::guest_extensions_with;
 use crate::memory::{array_buffer_allocator, CountedBlobStore, MemAccount};
 use crate::platform::{self, IsolateTasks};
 use crate::prepared::init_v8_once;
-use crate::snapshot::{base_runtime_options, seal};
+use crate::service_snapshot::ServiceLayer;
+use crate::snapshot::{runtime_options, seal};
 use crate::warm::ReuseState;
 
 pub const MIB: u64 = 1024 * 1024;
@@ -120,6 +121,15 @@ pub struct Isolate {
 
 /// Create an isolate holding `reservation` (pool: the idle isolate's own; task: attached later).
 pub fn create_isolate(cfg: &DenoExecutorConfig, reservation: Option<Reservation>) -> Result<Isolate, String> {
+    create_isolate_with(cfg, reservation, None)
+}
+
+/// [`create_isolate`] restoring a service snapshot (`layer`) instead of the base one.
+pub fn create_isolate_with(
+    cfg: &DenoExecutorConfig,
+    reservation: Option<Reservation>,
+    layer: Option<ServiceLayer>,
+) -> Result<Isolate, String> {
     init_v8_once(cfg);
     let floor = u64::from(cfg.isolate_base_mb).max(V8_HEAP_FLOOR_MB) * MIB;
     let loader = BundleLoader::new();
@@ -133,7 +143,7 @@ pub fn create_isolate(cfg: &DenoExecutorConfig, reservation: Option<Reservation>
     let options = RuntimeOptions {
         module_loader: Some(Rc::new(SharedLoader(loader.clone()))),
         create_params: Some(params),
-        ..base_runtime_options(guest_extensions_with(CountedBlobStore::shared(mem.clone())))?
+        ..runtime_options(guest_extensions_with(CountedBlobStore::shared(mem.clone())), layer)?
     };
     let mut runtime = JsRuntime::try_new(options).map_err(|e| format!("cannot create isolate: {e}"))?;
     // SAFETY: only used as an opaque identity for enter/exit of the isolate `runtime` owns.

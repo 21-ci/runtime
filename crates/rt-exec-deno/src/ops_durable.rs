@@ -13,11 +13,13 @@ use rt_host::{HostError, HostHandle};
 use rt_store::{DurableListOptions, DurableValue};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::TaskOps;
 
+/// Object storage and alarms belong to the one task of an isolate: never shared between requests.
 fn host(state: &OpState) -> Result<HostHandle, JsErrorBox> {
-    state
-        .try_borrow::<TaskOps>()
+    if state.has::<crate::ops::MuxState>() {
+        return Err(JsErrorBox::new("Error", "serial_only"));
+    }
+    crate::ops::task_ops(state)
         .map(|t| t.host.clone())
         .ok_or_else(|| JsErrorBox::new("Error", "unavailable"))
 }

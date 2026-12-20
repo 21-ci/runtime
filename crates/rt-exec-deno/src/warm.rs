@@ -141,6 +141,77 @@ pub struct ReuseState {
     /// Bytes charged after the first task (the evaluated module); later growth is measured
     /// against it.
     pub baseline: Option<u64>,
+    /// When the first task ran (for the request rate); set by [`ReuseState::record_use`].
+    pub first_use: Option<Instant>,
+    /// Uses that count as JIT-hot, as last judged by [`ReuseState::max_uses`] (0 = not judged yet).
+    pub hot_at: u32,
+}
+
+/// Inputs of the adaptive request limit of one isolate.
+#[derive(Clone, Copy, Debug)]
+pub struct ReuseSignals {
+    /// Hard ceiling (`deno.reuse_max_uses`, explicit and never exceeded).
+    pub cap: u32,
+    /// Lowest adaptive limit (`deno.reuse_min_uses`), itself clamped to `cap`.
+    pub floor: u32,
+    pub pressure: rt_mem::Pressure,
+    /// Charged bytes as a share of the task limit, in percent.
+    pub mem_pct: u32,
+    pub now: Instant,
+}
+
+/// Uses per second from which a service counts as frequent.
+const HOT_RATE: f64 = 5.0;
+/// Uses after which V8 has tiered the hot functions up (JIT heat): replacing the isolate throws
+/// that work away, so past it the limit stretches to the cap.
+pub const JIT_HOT_USES: u32 = 64;
+
+/// Uses at which an isolate counts as JIT-hot: [`JIT_HOT_USES`], but always reachable before the
+/// floor retires the isolate (3/4 of the floor), so slow-but-hot isolates are not recycled cold.
+pub fn jit_hot_at(floor: u32) -> u32 {
+    JIT_HOT_USES.min(floor.saturating_mul(3) / 4).max(1)
+}
+
+impl ReuseState {
+    /// Frequent (rate over the isolate's life up to `now`) or JIT-hot: worth keeping when kept
+    /// isolates are evicted.
+    pub fn is_hot(&self, now: Instant) -> bool {
+        let hot_at = if self.hot_at == 0 { JIT_HOT_USES } else { self.hot_at };
+        let rate = self.first_use.map_or(0.0, |t| {
+            f64::from(self.uses) / now.saturating_duration_since(t).as_secs_f64().max(1.0)
+        });
+        self.uses >= hot_at || rate >= HOT_RATE
+    }
+
+    pub fn record_use(&mut self, now: Instant) {
+        self.uses += 1;
+        self.first_use.get_or_insert(now);
+    }
+
+    /// Tasks this isolate may serve before replacement, within `floor..=cap`. Rare, cold and
+    /// memory-heavy isolates are recycled early; frequent and JIT-hot ones keep running to the cap;
+    /// memory pressure and an isolate near its memory limit pull it toward the floor.
+    pub fn max_uses(&mut self, s: &ReuseSignals) -> u32 {
+        let cap = s.cap.max(1);
+        let floor = s.floor.clamp(1, cap);
+        if s.pressure >= rt_mem::Pressure::High || s.mem_pct >= 75 {
+            return floor;
+        }
+        let rate = self.first_use.map_or(0.0, |t| {
+            f64::from(self.uses) / s.now.saturating_duration_since(t).as_secs_f64().max(1.0)
+        });
+        self.hot_at = jit_hot_at(floor);
+        let hot = self.uses >= self.hot_at;
+        let frequent = rate >= HOT_RATE;
+        let mem_light = s.mem_pct < 50;
+        if (hot && mem_light) || (frequent && mem_light) {
+            cap
+        } else if hot || frequent {
+            floor + (cap - floor) / 2
+        } else {
+            floor
+        }
+    }
 }
 
 /// Order-sensitive hash of an env bundle (never leaves the process).
@@ -179,9 +250,19 @@ pub struct Kept {
 
 impl Kept {
     /// Past its keep-alive at `now`, or a handoff with nothing left waiting.
+    /// Hot isolates (frequent or JIT-hot when parked) are evicted last.
+    fn hot(&self) -> bool {
+        self.iso.reuse.is_hot(self.parked)
+    }
+
     fn done(&self, now: Instant, waiting: bool) -> bool {
         now >= self.expires || (self.handoff && !waiting)
     }
+}
+
+/// Index of the isolate to evict first: the oldest cold one, else the oldest.
+fn victim(idle: &VecDeque<Kept>) -> usize {
+    idle.iter().position(|k| !k.hot()).unwrap_or(0)
 }
 
 struct Entry {
@@ -279,7 +360,8 @@ impl WarmStore {
             return out;
         }
         while entry.idle.len() >= bound {
-            if let Some(k) = entry.idle.pop_front() {
+            let v = victim(&entry.idle);
+            if let Some(k) = entry.idle.remove(v) {
                 self.total -= 1;
                 out.push(k.iso);
             }
@@ -315,12 +397,13 @@ impl WarmStore {
             self.services
                 .iter()
                 .filter(|(_, e)| !only_unprotected || e.idle.len() > protected(&e.id))
-                .filter_map(|(k, e)| e.idle.front().map(|f| (*k, f.parked)))
-                .min_by_key(|(_, parked)| *parked)
-                .map(|(k, _)| k)
+                .filter_map(|(k, e)| e.idle.get(victim(&e.idle)).map(|f| (*k, f.hot(), f.parked)))
+                .min_by_key(|(_, hot, parked)| (*hot, *parked))
+                .map(|(k, _, _)| k)
         };
         let key = oldest(true).or_else(|| oldest(false))?;
-        let k = self.services.get_mut(&key)?.idle.pop_front()?;
+        let e = self.services.get_mut(&key)?;
+        let k = e.idle.remove(victim(&e.idle))?;
         self.total -= 1;
         Some(k)
     }
@@ -339,7 +422,7 @@ impl WarmStore {
         for entry in self.services.values_mut() {
             let keep = keep_of(&entry.id);
             while entry.idle.len() > keep.bound {
-                if let Some(k) = entry.idle.pop_front() {
+                if let Some(k) = entry.idle.remove(victim(&entry.idle)) {
                     out.push(k.iso);
                 }
             }

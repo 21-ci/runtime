@@ -42,6 +42,11 @@ pub struct DenoExecutorConfig {
     pub reuse_idle_ttl: Duration,
     /// Tasks one isolate may serve before it is replaced by a fresh one.
     pub reuse_max_uses: u32,
+    /// Lowest adaptive per-isolate request limit (cold, rare or memory-heavy isolates); clamped
+    /// to `reuse_max_uses`, which stays the hard ceiling.
+    pub reuse_min_uses: u32,
+    /// Concurrent same-service HTTP requests per kept isolate (`deno.multiplex_max`, 1 = off).
+    pub mux_max_requests: u32,
     /// Warm-capacity targets published by the scheduler (D-A3/D-A4): sizes the kept set per
     /// service. `None` = [`DenoExecutorConfig::reuse_max_idle`] for every service.
     pub warm_targets: Option<Arc<WarmTargets>>,
@@ -65,6 +70,8 @@ impl Default for DenoExecutorConfig {
             reuse_max_idle_total: 128,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
+            reuse_min_uses: 32,
+            mux_max_requests: 1,
             warm_targets: None,
         }
     }
@@ -90,6 +97,8 @@ impl DenoExecutorConfig {
             reuse_max_idle_total: cfg.deno.reuse_max_idle_total,
             reuse_idle_ttl: cfg.deno.reuse_idle_ttl,
             reuse_max_uses: cfg.deno.reuse_max_uses.max(1),
+            reuse_min_uses: 32,
+            mux_max_requests: cfg.deno.multiplex_max.max(1),
             warm_targets: None,
         }
     }

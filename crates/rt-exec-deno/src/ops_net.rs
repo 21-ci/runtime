@@ -13,7 +13,6 @@ use deno_error::JsErrorBox;
 use rt_host::{GuardedTcp, TcpError, TcpMode, MAX_TCP_READ};
 use serde::Serialize;
 
-use crate::ops::TaskOps;
 
 /// A task's guest socket. Named `rt…`: a kept isolate closes it with the task.
 pub struct TcpRes(pub Arc<GuardedTcp>);
@@ -37,10 +36,7 @@ fn err(e: TcpError) -> JsErrorBox {
 }
 
 fn sock(state: &Rc<RefCell<OpState>>, rid: u32) -> Result<Arc<GuardedTcp>, JsErrorBox> {
-    state
-        .borrow()
-        .resource_table
-        .get::<TcpRes>(rid)
+    crate::ops::get_scoped_resource::<TcpRes>(&state.borrow(), rid)
         .map(|r| r.0.clone())
         .map_err(|_| JsErrorBox::new("Error", rt_types::codes::SOCKET_CLOSED))
 }
@@ -61,11 +57,13 @@ pub async fn op_rt_tcp_connect(
     #[smi] port: u32,
     #[string] mode: String,
 ) -> Result<TcpConnectOut, JsErrorBox> {
-    let h = state
-        .borrow()
-        .try_borrow::<TaskOps>()
-        .map(|t| t.host.clone())
-        .ok_or_else(|| JsErrorBox::new("Error", "unavailable"))?;
+    let (h, scope) = {
+        let st = state.borrow();
+        let h = crate::ops::task_ops(&st)
+            .map(|t| t.host.clone())
+            .ok_or_else(|| JsErrorBox::new("Error", "unavailable"))?;
+        (h, crate::ops::resource_scope(&st)?)
+    };
     let mode = TcpMode::parse(Some(&mode)).ok_or_else(|| JsErrorBox::new("TypeError", "invalid_request"))?;
     let port = u16::try_from(port)
         .ok()
@@ -74,7 +72,7 @@ pub async fn op_rt_tcp_connect(
     let s = h.tcp_connect(&host, port, mode).await.map_err(err)?;
     let remote = s.remote_addr().to_string();
     let local = s.local_addr().map(|a| a.to_string()).unwrap_or_default();
-    let rid = state.borrow_mut().resource_table.add(TcpRes(Arc::new(s)));
+    let rid = crate::ops::add_scoped_resource(&mut state.borrow_mut(), scope, TcpRes(Arc::new(s)))?;
     Ok(TcpConnectOut { rid, remote, local })
 }
 
@@ -118,7 +116,7 @@ pub async fn op_rt_tcp_shutdown(state: Rc<RefCell<OpState>>, #[smi] rid: u32) ->
 /// Close both directions and free the resource. Idempotent.
 #[op2]
 pub async fn op_rt_tcp_close(state: Rc<RefCell<OpState>>, #[smi] rid: u32) -> Result<(), JsErrorBox> {
-    let taken = state.borrow_mut().resource_table.take::<TcpRes>(rid).ok();
+    let taken = crate::ops::take_scoped_resource::<TcpRes>(&mut state.borrow_mut(), rid).ok();
     if let Some(r) = taken {
         r.0.close().await;
     }

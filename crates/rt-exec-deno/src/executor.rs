@@ -66,11 +66,11 @@ use crate::clock::ClockState;
 use crate::config::DenoExecutorConfig;
 use crate::cpu::CpuGuard;
 use crate::interrupt::DenoInterrupter;
-use crate::isolate::{create_isolate, Isolate, MIB};
+use crate::isolate::{create_isolate, create_isolate_with, Isolate, MIB};
 use crate::memory::BUFFER_ALLOWANCE;
 use crate::ops::{add_request_body, Head, TaskOps, ENV_FETCH_MAX_WAIT};
 use crate::prepared::{init_v8_once, DenoPrepared};
-use crate::warm::{env_hash, Keep, WarmId, WarmStore, REUSE_MAX_GROWTH};
+use crate::warm::{env_hash, Keep, ReuseSignals, WarmId, WarmStore, REUSE_MAX_GROWTH};
 
 #[path = "migration.rs"]
 mod migration;
@@ -82,6 +82,7 @@ pub mod migration_bridge;
 struct Shared {
     /// Idle, tenant-neutral isolates (single-use).
     pool: VecDeque<Isolate>,
+    lanes: HashMap<WarmId, Vec<Rc<mux::Lane>>>,
     /// Finished isolates waiting for idle-time disposal.
     dispose: VecDeque<Isolate>,
     /// Evaluated isolates kept per service version (`deno.reuse_isolates`, D-A4).
@@ -918,13 +919,18 @@ fn fresh_isolate(
     cfg: &DenoExecutorConfig,
     shared: &Rc<RefCell<Shared>>,
     metrics: Option<&Metrics>,
+    prepared: &DenoPrepared,
 ) -> Result<Isolate, String> {
-    let pooled = shared.borrow_mut().pool.pop_front();
-    if let Some(i) = pooled {
-        return Ok(i);
+    // A pooled isolate was restored from the base snapshot before its service was known; a
+    // service with its own snapshot always gets a fresh isolate restored from it.
+    if prepared.snapshot.is_none() {
+        let pooled = shared.borrow_mut().pool.pop_front();
+        if let Some(i) = pooled {
+            return Ok(i);
+        }
     }
     let t = Instant::now();
-    let iso = create_isolate(cfg, None)?;
+    let iso = create_isolate_with(cfg, None, prepared.snapshot)?;
     if let Some(m) = metrics {
         m.deno_isolate_create_seconds.observe(t.elapsed().as_secs_f64());
     }
@@ -1058,7 +1064,7 @@ async fn run_task_as(
     };
     let mut iso = match kept {
         Some(i) => i,
-        None => match fresh_isolate(&cfg, &shared, metrics.as_deref()) {
+        None => match fresh_isolate(&cfg, &shared, metrics.as_deref(), &prepared) {
             Ok(i) => i,
             // LCOV_EXCL_START: V8 refusing to create an isolate cannot be provoked
             Err(e) => {
@@ -1067,6 +1073,13 @@ async fn run_task_as(
             } // LCOV_EXCL_STOP
         },
     };
+    if !multiplex && mux::was_multiplexed(&iso) {
+        dispose_later(&shared, cfg.dispose_backlog, iso);
+        iso = match fresh_isolate(&cfg, &shared, metrics.as_deref(), &prepared) {
+            Ok(iso) => iso,
+            Err(_) => return Outcome::GuestError,
+        };
+    }
     if iso
         .attach(reservation, spec.limits.memory_mb, ClockState::new(cfg.clock))
         .is_err()
@@ -1082,8 +1095,8 @@ async fn run_task_as(
                 .observe(dispatch_entered.elapsed().as_secs_f64());
         }
     }
-    if !warmup {
-        iso.reuse.uses += 1;
+    if !warmup && !multiplex {
+        iso.reuse.record_use(Instant::now());
     }
 
     let (mut payload, req_body, event_data) = build_payload(&mut spec, &prepared, task, &slug, deadline, warmup);
@@ -1110,6 +1123,7 @@ async fn run_task_as(
             body_tx: None,
             streamed: 0,
             max_stream: spec.limits.max_response_stream_bytes,
+            handles: Default::default(),
         });
     }
 
@@ -1528,10 +1542,18 @@ impl Driver {
         if killed {
             return Err("refused_killed");
         }
-        if iso.reuse.uses >= self.cfg.reuse_max_uses {
+        let pressure = self.host.deps().mem.pressure();
+        let max_uses = iso.reuse.max_uses(&ReuseSignals {
+            cap: self.cfg.reuse_max_uses,
+            floor: self.cfg.reuse_min_uses,
+            pressure,
+            mem_pct: (iso.mem.0.charged().saturating_mul(100) / self.limit_bytes.max(1)).min(u32::MAX as u64) as u32,
+            now: Instant::now(),
+        });
+        if iso.reuse.uses >= max_uses {
             return Err("refused_uses");
         }
-        if self.host.deps().mem.pressure() >= Pressure::High {
+        if pressure >= Pressure::High {
             return Err("refused_pressure");
         }
         let limit = self.limit_bytes;
@@ -1695,6 +1717,9 @@ mod tests {
             handler_form: rt_types::HandlerForm::B,
             accounted_bytes: 0,
             reads_env: std::sync::OnceLock::new(),
+            mux_safe: std::sync::OnceLock::new(),
+            snapshot: None,
+            snapshot_has_default: false,
         }
     }
 

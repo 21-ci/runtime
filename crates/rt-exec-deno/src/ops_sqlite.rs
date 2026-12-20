@@ -28,7 +28,6 @@ use rt_store::{LocalDb, LocalError, RunStats, SqlRef, TxMode};
 use rt_types::{ServiceId, TaskId};
 use serde::Serialize;
 
-use crate::ops::TaskOps;
 use crate::v8sql::{binds_of, cell_to_v8, object_of, Bind};
 
 /// Result of a call: `{ changes, lastInsertRowid }` (run), the rows as objects (all / get) or as
@@ -87,8 +86,11 @@ fn db_of(state: &OpState) -> Result<Rc<LocalDb>, JsErrorBox> {
 /// `new Database()`: attach the service's connection (opened now when this Machine has none).
 #[op2(nofast)]
 pub fn op_rt_sqlite_open(state: &mut OpState) -> Result<(), JsErrorBox> {
-    let host = state
-        .try_borrow::<TaskOps>()
+    // A transaction never spans a poll and is settled per isolate: not safe to share (`mux.rs`).
+    if state.has::<crate::ops::MuxState>() {
+        return Err(code_err("serial_only"));
+    }
+    let host = crate::ops::task_ops(state)
         .map(|t| t.host.clone())
         .ok_or_else(|| code_err("no_task_context"))?;
     let source = host
@@ -143,7 +145,7 @@ pub fn op_rt_sqlite_prepare(state: &mut OpState, #[string] sql: String) -> Resul
 /// Before a task's first write: lower the database's size ceiling to what is left of the
 /// tenant's storage quota.
 fn ensure_ceiling(state: &mut OpState) -> Result<(), JsErrorBox> {
-    let (task, left) = match state.try_borrow::<TaskOps>() {
+    let (task, left) = match crate::ops::task_ops(state) {
         Some(t) => (t.task, t.host.storage_left()),
         None => return Err(code_err("no_task_context")), // LCOV_EXCL_LINE: ops run only inside a task
     };

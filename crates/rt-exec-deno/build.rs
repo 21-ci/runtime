@@ -79,6 +79,8 @@ stub_ops! {
     asynchronous op_rt_kv_get_many(_a);
     asynchronous op_rt_kv_set(_a, _b, _c, _d);
     asynchronous op_rt_kv_delete(_a);
+    asynchronous op_rt_kv_set_many(_a, _b, _c, _d, _e);
+    asynchronous op_rt_kv_delete_many(_a);
     asynchronous op_rt_kv_list(_a);
     asynchronous op_rt_kv_incr(_a, _b, _c);
     asynchronous op_rt_kv_cas(_a, _b, _c, _d, _e, _f, _g, _h);
@@ -105,6 +107,8 @@ stub_ops! {
     asynchronous op_rt_schedule_list(_a);
     fast op_rt_wasm_track(_a, _b);
     fast op_rt_mem_admit(_a, _b);
+    fast op_rt_ctx(_a);
+    fast op_rt_mux_check(_a, _b);
     sync op_rt_sqlite_open();
     sync op_rt_sqlite_prepare(_a);
     // (the `scope` parameter counts as an argument: sql, args, mode, flags + scope)
@@ -180,6 +184,8 @@ deno_core::extension!(
         op_rt_kv_get_many,
         op_rt_kv_set,
         op_rt_kv_delete,
+        op_rt_kv_set_many,
+        op_rt_kv_delete_many,
         op_rt_kv_list,
         op_rt_kv_incr,
         op_rt_kv_cas,
@@ -206,6 +212,8 @@ deno_core::extension!(
         op_rt_schedule_list,
         op_rt_wasm_track,
         op_rt_mem_admit,
+        op_rt_ctx,
+        op_rt_mux_check,
         op_rt_sqlite_open,
         op_rt_sqlite_prepare,
         op_rt_sqlite_run,

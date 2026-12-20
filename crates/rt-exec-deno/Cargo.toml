@@ -44,6 +44,9 @@ async-trait.workspace = true
 http.workspace = true
 libc.workspace = true
 zeroize.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+hex.workspace = true
 # `deno_web::BlobStoreTrait` names part ids by `uuid::Uuid` (memory.rs `CountedBlobStore`); the
 # version deno_web already pulls in.
 uuid = "1"
@@ -65,5 +68,4 @@ http.workspace = true
 url.workspace = true
 zeroize.workspace = true
 zip.workspace = true
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

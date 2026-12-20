@@ -15,15 +15,21 @@ use rt_host::{AcceptOpts, HostError, HostHandle, SocketOp};
 use rt_types::{SocketInfo, WsData};
 use serde::{Deserialize, Serialize};
 
-use crate::ops::TaskOps;
 
 /// The binary message of the current event (`webSocketMessage` with an `ArrayBuffer`), put into
 /// `OpState` by the executor before dispatch.
 pub struct WsEventData(pub Bytes);
 
+/// Durable server-side sockets belong to the one object task of an isolate.
 fn host(state: &OpState) -> Result<HostHandle, JsErrorBox> {
-    state
-        .try_borrow::<TaskOps>()
+    if state.has::<crate::ops::MuxState>() {
+        return Err(JsErrorBox::new("Error", "serial_only"));
+    }
+    request_host(state)
+}
+
+fn request_host(state: &OpState) -> Result<HostHandle, JsErrorBox> {
+    crate::ops::task_ops(state)
         .map(|t| t.host.clone())
         .ok_or_else(|| JsErrorBox::new("Error", "unavailable"))
 }
@@ -329,7 +335,7 @@ pub fn op_rt_ws_event_data(state: &mut OpState) -> ToJsBuffer {
 /// The handler returned: commit the task's object storage and open its output gate.
 #[op2]
 pub async fn op_rt_task_commit(state: Rc<RefCell<OpState>>) -> Result<(), JsErrorBox> {
-    let h = host(&state.borrow())?;
+    let h = request_host(&state.borrow())?;
     h.commit().await.map_err(err)
 }
 
@@ -358,10 +364,7 @@ impl deno_core::Resource for WsClientRes {
 }
 
 fn client(state: &Rc<RefCell<OpState>>, rid: deno_core::ResourceId) -> Result<Arc<rt_host::WsClient>, JsErrorBox> {
-    state
-        .borrow()
-        .resource_table
-        .get::<WsClientRes>(rid)
+    crate::ops::get_scoped_resource::<WsClientRes>(&state.borrow(), rid)
         .map(|r| r.0.clone())
         .map_err(|_| JsErrorBox::new("Error", "invalid_state"))
 }
@@ -379,10 +382,13 @@ pub async fn op_rt_ws_connect(
     #[string] url: String,
     #[serde] protocols: Vec<String>,
 ) -> Result<ConnectOut, JsErrorBox> {
-    let h = host(&state.borrow())?;
+    let (h, scope) = {
+        let st = state.borrow();
+        (request_host(&st)?, crate::ops::resource_scope(&st)?)
+    };
     let c = h.ws_connect(&url, &protocols).await.map_err(err)?;
     let protocol = c.protocol().unwrap_or_default().to_string();
-    let rid = state.borrow_mut().resource_table.add(WsClientRes(Arc::new(c)));
+    let rid = crate::ops::add_scoped_resource(&mut state.borrow_mut(), scope, WsClientRes(Arc::new(c)))?;
     Ok(ConnectOut { rid, protocol })
 }
 

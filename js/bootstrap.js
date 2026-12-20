@@ -14,7 +14,6 @@
 import { core, primordials } from "ext:core/mod.js";
 import { snapshotBinds, sqlite } from "ext:rt_ext/sqlite.js";
 
-const ops = core.ops;
 const {
   ObjectDefineProperty,
   ObjectCreate,
@@ -24,6 +23,7 @@ const {
   ReflectConstruct,
   ArrayFrom,
   ArrayIsArray,
+  ArrayPrototypeIncludes,
   ArrayPrototypeJoin,
   ArrayPrototypeMap,
   ArrayPrototypePush,
@@ -56,7 +56,15 @@ const {
   RegExpPrototypeTest,
   FunctionPrototypeBind,
   FunctionPrototypeToString,
+  SafeMap,
   SafeSet,
+  MapPrototypeDelete,
+  MapPrototypeGet,
+  MapPrototypeHas,
+  MapPrototypeSet,
+  SetPrototypeClear,
+  SetPrototypeDelete,
+  SetPrototypeForEach,
   SafeWeakMap,
   SafeWeakSet,
   SetPrototypeAdd,
@@ -79,6 +87,47 @@ const {
   WeakSetPrototypeHas,
 } = primordials;
 
+// Multiplexed isolates (`mux.rs`): several requests of one service share the isolate. The id of the
+// request a continuation belongs to lives in the async context (it follows promises, timers and op
+// completions); every op that reads the task context is bound to it first (`op_rt_ctx`). Only a
+// lane's secret token starts a request (`muxStart`), so guest code can neither forge nor start one.
+let muxOn = false;
+const muxVar = new core.AsyncVariable();
+const muxContexts = new SafeMap();
+const muxTimerOwners = new SafeMap();
+const { op_rt_ctx, op_rt_mux_check } = core.ops;
+const OPS_WITHOUT_CTX = ["op_rt_now", "op_rt_perf_now", "op_rt_wasm_track", "op_rt_mem_admit", "op_rt_ctx", "op_rt_mux_check"];
+function bindCtx(fn) {
+  return function (a, b, c, d, e, f, g, h) {
+    if (muxOn) {
+      const ctx = muxVar.get();
+      op_rt_ctx(ctx !== undefined && ctx.active ? ctx.id : 0);
+    }
+    try {
+      switch (arguments.length) {
+        case 0: return fn();
+        case 1: return fn(a);
+        case 2: return fn(a, b);
+        case 3: return fn(a, b, c);
+        case 4: return fn(a, b, c, d);
+        case 5: return fn(a, b, c, d, e);
+        case 6: return fn(a, b, c, d, e, f);
+        case 7: return fn(a, b, c, d, e, f, g);
+        default: return fn(a, b, c, d, e, f, g, h);
+      }
+    } finally {
+      if (muxOn) op_rt_ctx(0);
+    }
+  };
+}
+const ops = ObjectCreate(null);
+{
+  const names = ObjectKeys(core.ops);
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i];
+    ops[name] = ArrayPrototypeIncludes(OPS_WITHOUT_CTX, name) ? core.ops[name] : bindCtx(core.ops[name]);
+  }
+}
 const {
   op_rt_log,
   op_rt_log_fields,
@@ -99,6 +148,8 @@ const {
   op_rt_kv_get_many,
   op_rt_kv_set,
   op_rt_kv_delete,
+  op_rt_kv_set_many,
+  op_rt_kv_delete_many,
   op_rt_kv_list,
   op_rt_kv_incr,
   op_rt_kv_cas,
@@ -180,12 +231,165 @@ const urlMod = loadExtScript("ext:deno_web/00_url.js");
 const urlPatternMod = loadExtScript("ext:deno_web/01_urlpattern.js");
 const domException = loadExtScript("ext:deno_web/01_dom_exception.js");
 const eventMod = loadExtScript("ext:deno_web/02_event.js");
+const eventPrototype = eventMod.EventTarget.prototype;
+const nativeAddEventListener = eventPrototype.addEventListener;
+const nativeRemoveEventListener = eventPrototype.removeEventListener;
+const muxListeners = new SafeWeakMap();
+
+function removeMuxListener(record) {
+  ReflectApply(nativeRemoveEventListener, record.target, [record.type, record.wrapped, record.capture]);
+  if (record.signal !== undefined) {
+    ReflectApply(nativeRemoveEventListener, record.signal, ["abort", record.onAbort]);
+  }
+  SetPrototypeDelete(record.ctx.listeners, record);
+  const records = WeakMapPrototypeGet(muxListeners, record.target);
+  if (records !== undefined) {
+    for (let i = 0; i < records.length; i++) {
+      if (records[i] === record) {
+        ArrayPrototypeSplice(records, i, 1);
+        break;
+      }
+    }
+  }
+}
+
+ObjectDefineProperty(eventPrototype, "addEventListener", {
+  configurable: true,
+  writable: true,
+  value: function addEventListener(type, listener, options) {
+    if (!muxOn || listener === null || listener === undefined) {
+      return ReflectApply(nativeAddEventListener, this, [type, listener, options]);
+    }
+    const ctx = muxVar.get();
+    if (ctx === undefined || !ctx.active) throw new Error("no_task_context");
+    type = webidl.converters.DOMString(type);
+    const capture = typeof options === "boolean" ? options : !!options?.capture;
+    const normalized = typeof options === "boolean" || options == null ? capture : {
+      capture, once: !!options.once, passive: !!options.passive, signal: options.signal,
+    };
+    let records = WeakMapPrototypeGet(muxListeners, this);
+    if (records !== undefined) {
+      for (let i = 0; i < records.length; i++) {
+        const r = records[i];
+        if (r.type === type && r.listener === listener && r.capture === capture) return;
+      }
+    }
+    const record = {
+      __proto__: null, target: this, type, listener, capture, ctx, wrapped: undefined,
+      signal: undefined, onAbort: undefined,
+    };
+    record.wrapped = function (event) {
+      if (normalized !== capture && normalized.once) removeMuxListener(record);
+      if (!ctx.active) return;
+      const previous = muxVar.enter(ctx);
+      try {
+        return typeof listener === "function"
+          ? ReflectApply(listener, this, [event])
+          : ReflectApply(listener.handleEvent, listener, [event]);
+      } finally {
+        core.setAsyncContext(previous);
+      }
+    };
+    ReflectApply(nativeAddEventListener, this, [type, record.wrapped, normalized]);
+    if (typeof listener !== "function" && (typeof listener !== "object" || listener === null)) {
+      ReflectApply(nativeRemoveEventListener, this, [type, record.wrapped, capture]);
+      throw new TypeError("Invalid event listener");
+    }
+    if (normalized !== capture && normalized.signal?.aborted) return;
+    if (records === undefined) {
+      records = [];
+      WeakMapPrototypeSet(muxListeners, this, records);
+    }
+    ArrayPrototypePush(records, record);
+    SetPrototypeAdd(ctx.listeners, record);
+    if (normalized !== capture && normalized.signal != null) {
+      record.signal = normalized.signal;
+      record.onAbort = () => removeMuxListener(record);
+      ReflectApply(nativeAddEventListener, record.signal, ["abort", record.onAbort, { once: true }]);
+    }
+  },
+});
+ObjectDefineProperty(eventPrototype, "removeEventListener", {
+  configurable: true,
+  writable: true,
+  value: function removeEventListener(type, listener, options) {
+    if (!muxOn) return ReflectApply(nativeRemoveEventListener, this, [type, listener, options]);
+    type = webidl.converters.DOMString(type);
+    const capture = typeof options === "boolean" ? options : !!options?.capture;
+    const records = WeakMapPrototypeGet(muxListeners, this);
+    if (records === undefined) return;
+    const ctx = muxVar.get();
+    for (let i = 0; i < records.length; i++) {
+      const record = records[i];
+      if (record.ctx === ctx && record.type === type &&
+          record.listener === listener && record.capture === capture) {
+        removeMuxListener(record);
+        return;
+      }
+    }
+  },
+});
 const structuredCloneMod = loadExtScript("ext:deno_web/02_structured_clone.js");
 const timers = loadExtScript("ext:deno_web/02_timers.js");
 // Unbound copies: deno_web's timers reject any `this` other than undefined / globalThis, so
 // `timers.setTimeout(...)` (this = the module object) throws "Illegal invocation".
-const setTimer = timers.setTimeout;
-const clearTimer = timers.clearTimeout;
+const nativeSetTimer = timers.setTimeout;
+const nativeSetInterval = timers.setInterval;
+const nativeClearTimer = timers.clearTimeout;
+
+function forgetMuxTimer(ctx, id) {
+  SetPrototypeDelete(ctx.timers, id);
+  MapPrototypeDelete(muxTimerOwners, id);
+}
+
+function scopedTimer(native, repeat, receiver, args) {
+  if (!muxOn) return ReflectApply(native, receiver, args);
+  const ctx = muxVar.get();
+  if (ctx === undefined || !ctx.active) throw new Error("no_task_context");
+  const callback = args[0];
+  let id;
+  if (typeof callback === "function") {
+    args[0] = function (...callbackArgs) {
+      if (!repeat) forgetMuxTimer(ctx, id);
+      if (ctx.active) return ReflectApply(callback, this, callbackArgs);
+    };
+  }
+  id = ReflectApply(native, receiver, args);
+  SetPrototypeAdd(ctx.timers, id);
+  MapPrototypeSet(muxTimerOwners, id, ctx);
+  return id;
+}
+
+function setTimer(...args) {
+  return scopedTimer(nativeSetTimer, false, this, args);
+}
+
+function setIntervalTimer(...args) {
+  return scopedTimer(nativeSetInterval, true, this, args);
+}
+
+function clearTimer(id) {
+  if (muxOn) {
+    const ctx = muxVar.get();
+    const owner = MapPrototypeGet(muxTimerOwners, id);
+    if (ctx === undefined || !ctx.active || owner !== ctx) return;
+    forgetMuxTimer(ctx, id);
+  }
+  return ReflectApply(nativeClearTimer, this, [id]);
+}
+
+function finishMuxContext(ctx) {
+  if (!ctx.active) return;
+  ctx.active = false;
+  SetPrototypeForEach(ctx.timers, (id) => {
+    nativeClearTimer(id);
+    MapPrototypeDelete(muxTimerOwners, id);
+  });
+  SetPrototypeClear(ctx.timers);
+  SetPrototypeForEach(ctx.listeners, removeMuxListener);
+  SetPrototypeClear(ctx.listeners);
+  MapPrototypeDelete(muxContexts, ctx.id);
+}
 const abortMod = loadExtScript("ext:deno_web/03_abort_signal.js");
 const base64Mod = loadExtScript("ext:deno_web/05_base64.js");
 const streams = loadExtScript("ext:deno_web/06_streams.js");
@@ -233,10 +437,10 @@ const globals = {
   PromiseRejectionEvent: eventMod.PromiseRejectionEvent,
   reportError: eventMod.reportError,
   structuredClone: structuredCloneMod.structuredClone,
-  setTimeout: timers.setTimeout,
-  setInterval: timers.setInterval,
-  clearTimeout: timers.clearTimeout,
-  clearInterval: timers.clearInterval,
+  setTimeout: setTimer,
+  setInterval: setIntervalTimer,
+  clearTimeout: clearTimer,
+  clearInterval: clearTimer,
   AbortController: abortMod.AbortController,
   AbortSignal: abortMod.AbortSignal,
   atob: base64Mod.atob,
@@ -538,6 +742,45 @@ const kv = ObjectFreeze({
   },
   async delete(key) {
     return await guard(op_rt_kv_delete(String(key)));
+  },
+  // Atomic batch write of `[key, value]` pairs (at most 128, 8 MiB): all or nothing, one commit.
+  // A later pair for the same key wins. `opts.ttlSeconds` applies to every pair.
+  async setMany(entries, opts) {
+    if (!ArrayIsArray(entries)) {
+      throw coded(new Error("validation_failed"));
+    }
+    const keys = [];
+    const lens = [];
+    const flags = [];
+    const encoded = [];
+    let total = 0;
+    for (let i = 0; i < entries.length; i++) {
+      const pair = entries[i];
+      if (!ArrayIsArray(pair) || pair.length !== 2) {
+        throw coded(new Error("validation_failed"));
+      }
+      const enc = encodeValue(pair[1]);
+      ArrayPrototypePush(keys, String(pair[0]));
+      ArrayPrototypePush(lens, enc.data.length);
+      ArrayPrototypePush(flags, enc.bytes);
+      ArrayPrototypePush(encoded, enc.data);
+      total += enc.data.length;
+    }
+    const data = new Uint8Array(total);
+    let at = 0;
+    for (let i = 0; i < encoded.length; i++) {
+      TypedArrayPrototypeSet(data, encoded[i], at);
+      at += encoded[i].length;
+    }
+    const ttl = ttlOptMs(opts);
+    await guard(op_rt_kv_set_many(keys, lens, flags, data, ttl));
+  },
+  // Atomic batch delete; resolves to whether each key existed, in order.
+  async deleteMany(keys) {
+    if (!ArrayIsArray(keys)) {
+      throw coded(new Error("validation_failed"));
+    }
+    return await guard(op_rt_kv_delete_many(ArrayPrototypeMap(keys, (k) => String(k))));
   },
   // Atomic: adds `delta` to the integer counter at `key`, returns the new value (a bigint for a
   // bigint delta). A missing or expired key starts at 0 and gets `ttlSeconds`; an existing
@@ -2829,7 +3072,7 @@ function checkResponse(res) {
 let startRunning = false;
 
 async function start(p) {
-  if (startRunning) {
+  if (startRunning || muxOn) {
     throw new TypeError("__rt.start belongs to the runtime");
   }
   startRunning = true;
@@ -2838,6 +3081,41 @@ async function start(p) {
   } finally {
     startRunning = false;
   }
+}
+
+// Start one request in a multiplexed isolate: `token` is the lane's secret (`op_rt_mux_check`), `id`
+// names the request in every op it makes from now on.
+function muxStart(token, id, p) {
+  if (startRunning || typeof token !== "string" || !NumberIsSafeInteger(id) ||
+      id <= 0 || id > 0xffffffff || MapPrototypeHas(muxContexts, id) ||
+      !op_rt_mux_check(token, id)) {
+    throw new TypeError("__rt.muxStart belongs to the runtime");
+  }
+  muxOn = true;
+  const ctx = { __proto__: null, id, active: true, timers: new SafeSet(), listeners: new SafeSet() };
+  MapPrototypeSet(muxContexts, id, ctx);
+  const previous = muxVar.enter(ctx);
+  try {
+    return PromisePrototypeThen(runStart(p), (clean) => {
+      finishMuxContext(ctx);
+      return clean;
+    }, (error) => {
+      finishMuxContext(ctx);
+      throw error;
+    });
+  } finally {
+    core.setAsyncContext(previous);
+  }
+}
+
+// The driver calls this before removing TaskOps on cancel; no request can cancel its sibling.
+function muxCancel(token, id) {
+  if (typeof token !== "string" || !NumberIsSafeInteger(id) ||
+      id <= 0 || id > 0xffffffff || !op_rt_mux_check(token, id)) {
+    throw new TypeError("__rt.muxCancel belongs to the runtime");
+  }
+  const ctx = MapPrototypeGet(muxContexts, id);
+  if (ctx !== undefined) finishMuxContext(ctx);
 }
 
 async function runStart(p) {
@@ -3016,6 +3294,8 @@ ObjectDefineProperty(globalThis, "__rt", {
   value: ObjectFreeze({
     __proto__: null,
     start,
+    muxStart,
+    muxCancel,
     kv,
     log: stdLog,
     secrets: secretsApi,

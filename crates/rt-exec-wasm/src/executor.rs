@@ -707,10 +707,10 @@ async fn rpc_call(spec: &mut TaskSpec) -> RpcCall {
     let Ok(bytes) = body.collect(RPC_JSON_MAX_BYTES as u64).await else {
         return refused("the argument is larger than 256 KiB");
     };
-    let Ok(text) = String::from_utf8(bytes.to_vec()) else {
+    let Ok(text) = std::str::from_utf8(&bytes) else {
         return refused("the argument is not JSON");
     };
-    let args = match check_args(&text) {
+    let args = match check_args(text) {
         Ok(args) => args.to_string(),
         Err(e) => return RpcCall::Answer(envelope_err(&e)),
     };
@@ -1755,7 +1755,7 @@ async fn call_socket_handler(
         rt_types::SocketEventKind::Message(d) => {
             let data = match d {
                 rt_types::WsData::Text(t) => ws::Payload::Text(t),
-                rt_types::WsData::Binary(b) => ws::Payload::Binary(b.to_vec()),
+                rt_types::WsData::Binary(b) => ws::Payload::Binary(Vec::from(b)),
             };
             export.call_on_message(store, object, &need(socket)?, &data).await
         }

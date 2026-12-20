@@ -15,6 +15,7 @@
 
 use deno_core::Extension;
 
+use crate::fast_ops::{op_rt_env_get, op_rt_secret_get};
 use crate::ops::{
     op_rt_assets_get, op_rt_blob_delete, op_rt_blob_get, op_rt_blob_head, op_rt_blob_list, op_rt_blob_put_begin,
     op_rt_blob_put_end, op_rt_blob_put_write, op_rt_body_close, op_rt_body_read, op_rt_call, op_rt_call_object,
@@ -75,6 +76,8 @@ deno_core::extension!(
         op_rt_kv_get_many,
         op_rt_kv_set,
         op_rt_kv_delete,
+        op_rt_kv_set_many,
+        op_rt_kv_delete_many,
         op_rt_kv_list,
         op_rt_kv_incr,
         op_rt_kv_cas,
@@ -101,6 +104,8 @@ deno_core::extension!(
         op_rt_schedule_list,
         op_rt_wasm_track,
         op_rt_mem_admit,
+        op_rt_ctx,
+        op_rt_mux_check,
         op_rt_sqlite_open,
         op_rt_sqlite_prepare,
         op_rt_sqlite_run,
@@ -156,6 +161,13 @@ deno_core::extension!(
 /// so no JS source is attached here (`snapshot::base_runtime_options` checks the two lists agree).
 pub fn guest_extensions() -> Vec<Extension> {
     guest_extensions_with(deno_web::BlobStore::default_arc())
+}
+
+/// Runtime options for trusted op-level harnesses, restoring the same base snapshot as guests.
+/// This does not seal the sandbox; production guest execution must use `isolate::create_isolate`.
+#[doc(hidden)]
+pub fn unsealed_base_runtime_options() -> Result<deno_core::RuntimeOptions, String> {
+    crate::snapshot::base_runtime_options(guest_extensions())
 }
 
 /// [`guest_extensions`] with `blob_store` holding the isolate's `Blob` parts (a guest isolate

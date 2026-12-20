@@ -65,18 +65,10 @@ fn check_ops(live: &[(&str, bool, u8)], recorded: &[(&str, bool, u8)]) -> Result
 /// runtime and [`seal`] it. Accepting the set here avoids constructing and discarding a second
 /// complete set when task isolates install their accounted blob store.
 pub(crate) fn base_runtime_options(extensions: Vec<Extension>) -> Result<RuntimeOptions, String> {
-    verify()?;
-    Ok(RuntimeOptions {
-        extensions,
-        startup_snapshot: Some(SNAPSHOT),
-        // The snapshot already holds the op bindings (their native side is resolved through the
-        // external reference table by position, checked in `verify`); binding them again on every
-        // isolate would cost ~1k V8 functions each time.
-        skip_op_registration: true,
-        residual_lazy_js_sources: RESIDUAL_LAZY_JS,
-        residual_lazy_esm_sources: RESIDUAL_LAZY_ESM,
-        ..Default::default()
-    })
+    // The snapshot already holds the op bindings (native side resolved through the external
+    // reference table by position, checked in `verify`); `skip_op_registration` avoids binding
+    // ~1k V8 functions per isolate.
+    runtime_options(extensions, None)
 }
 
 /// Runs `__rt_seal()` (see `js/bootstrap.js`): `Deno` must still hold `core` while deno_core
@@ -88,14 +80,31 @@ pub(crate) fn seal(runtime: &mut JsRuntime) -> Result<(), String> {
         .map_err(|e| format!("cannot seal the isolate: {e}"))
 }
 
-// Per-service snapshots (B4.3 / D-A5) are not implemented. A probe layered a second snapshot on the
-// base one (deno_core 0.412 / v8 150.4, 2026-10-06): creating the layer works, but restoring it
-// crashes the process with SIGSEGV inside `JsRuntime::try_new` even when the layer adds nothing,
-// while the same restore path with the base snapshot works.
+/// Identity of the base snapshot blob for layer keys (`service_snapshot::runtime_id`).
+pub(crate) fn base_fingerprint() -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+    static FP: OnceLock<[u8; 32]> = OnceLock::new();
+    *FP.get_or_init(|| {
+        let mut h = Sha256::new();
+        h.update((SNAPSHOT.len() as u64).to_le_bytes());
+        h.update(SNAPSHOT);
+        h.finalize().into()
+    })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incompatible_or_truncated_read_only_heaps_are_rejected_before_restore() {
+        assert!(verify_read_only_compatibility(SNAPSHOT).is_ok());
+        assert!(verify_read_only_compatibility(&[]).is_err());
+        let mut incompatible = SNAPSHOT.to_vec();
+        let segment = read_only_segment(&incompatible).unwrap();
+        let offset = segment.as_ptr() as usize - incompatible.as_ptr() as usize;
+        incompatible[offset] ^= 1;
+        assert!(verify_read_only_compatibility(&incompatible).is_err());
+    }
 
     #[test]
     fn an_extension_list_that_differs_from_the_snapshots_is_refused_with_both_lists() {

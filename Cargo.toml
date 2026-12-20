@@ -24,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.95"
 license = "Apache-2.0"
@@ -217,3 +217,7 @@ strip = true
 # deno crates are not compiled twice (debug for build.rs + release for the binary).
 [profile.release.build-override]
 opt-level = 3
+
+# Pinned deno_core 0.412.0: preserve inherited external strings when resnapshotting.
+[patch.crates-io]
+deno_core = { path = "vendor/deno_core" }

@@ -771,3 +771,47 @@ fn dno_20_an_isolate_that_grew_far_past_what_its_first_task_held_is_not_reused()
         );
     });
 }
+
+// ---------------------------------------------------------------------------------------------
+// Request-scoped KV/SQL handles: repeated lookups in one request and across reused requests
+// ---------------------------------------------------------------------------------------------
+
+const KV_BATCH: &str = r#"
+import { kv } from "std:kv";
+export default async (req: Request) => {
+  const g = globalThis as any;
+  g.n = (g.n ?? 0) + 1;
+  const tag = new URL(req.url).searchParams.get("t") ?? "";
+  await kv.set("a", "a" + tag);
+  await kv.set("b", new Uint8Array([1, 2, 3]));
+  const many = await kv.getMany(["a", "missing", "b", "a"]);
+  const again = await kv.get("a");
+  return Response.json({
+    n: g.n,
+    first: many[0],
+    missing: many[1],
+    bytes: Array.from(many[2] as Uint8Array),
+    dup: many[3],
+    again,
+  });
+};
+"#;
+
+#[test]
+fn kv_batch_and_repeated_lookups_stay_correct_across_reused_requests() {
+    run_local(async {
+        let mut h = Harness::new(cfg0());
+        let p = h.prepare(&ts_upload(KV_BATCH)).await;
+        for (i, tag) in ["x", "y", "z"].iter().enumerate() {
+            let v = json_of(&mut h, reuse(), &format!("/?t={tag}"), &p).await;
+            assert_eq!(v["n"].as_u64(), Some(i as u64 + 1), "isolate is reused");
+            let want = format!("a{tag}");
+            assert_eq!(v["first"], want);
+            assert_eq!(v["dup"], want);
+            assert_eq!(v["again"], want);
+            assert!(v["missing"].is_null());
+            assert_eq!(v["bytes"], serde_json::json!([1, 2, 3]));
+            finish(&h).await;
+        }
+    });
+}

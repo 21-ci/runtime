@@ -20,6 +20,12 @@ pub struct DenoPrepared {
     pub accounted_bytes: u64,
     /// [`DenoPrepared::may_read_env`], computed on first use.
     pub reads_env: OnceLock<bool>,
+    /// [`DenoPrepared::mux_safe`], computed on first use.
+    pub mux_safe: OnceLock<bool>,
+    /// Authenticated service snapshot of the bundle's top level, when one was built (opt-in).
+    pub snapshot: Option<crate::service_snapshot::ServiceLayer>,
+    /// Parsed once during preparation; exact default-export surface of the snapshot entry.
+    pub snapshot_has_default: bool,
 }
 
 impl DenoPrepared {

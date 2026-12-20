@@ -14,12 +14,9 @@ use rt_host::{AppendEntry, HostError, HostHandle, PublishOpts, ReadOpts, ReadSta
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::ops::TaskOps;
 
 fn host(state: &Rc<RefCell<OpState>>) -> Result<HostHandle, JsErrorBox> {
-    state
-        .borrow()
-        .try_borrow::<TaskOps>()
+    crate::ops::task_ops(&state.borrow())
         .map(|t| t.host.clone())
         .ok_or_else(|| JsErrorBox::new("Error", "unavailable"))
 }
@@ -171,6 +168,13 @@ fn split_entries(entries: Vec<EntryIn>, bodies: &[u8]) -> Result<Vec<AppendEntry
     Ok(out)
 }
 
+fn stream_host(state: &Rc<RefCell<OpState>>) -> Result<HostHandle, JsErrorBox> {
+    if state.borrow().has::<crate::ops::MuxState>() {
+        return Err(JsErrorBox::new("Error", "serial_only"));
+    }
+    host(state)
+}
+
 /// `append` / `appendBatch`: one transaction, durable when it resolves.
 #[op2]
 #[serde]
@@ -179,7 +183,7 @@ pub async fn op_rt_stream_append(
     #[serde] a: AppendIn,
     #[buffer] bodies: JsBuffer,
 ) -> Result<Vec<AppendedJs>, JsErrorBox> {
-    let h = host(&state)?;
+    let h = stream_host(&state)?;
     let entries = split_entries(a.entries, &bodies)?;
     let out = h.stream_append(&a.topic, entries).await.map_err(err)?;
     Ok(out
@@ -242,7 +246,7 @@ pub struct PageOut {
 #[op2]
 #[serde]
 pub async fn op_rt_stream_read(state: Rc<RefCell<OpState>>, #[serde] r: ReadIn) -> Result<PageOut, JsErrorBox> {
-    let h = host(&state)?;
+    let h = stream_host(&state)?;
     let o = read_opts(&r)?;
     let page = h.stream_read(&r.topic, o).await.map_err(err)?;
     Ok(PageOut {
@@ -273,7 +277,7 @@ pub struct InfoOut {
 #[op2]
 #[serde]
 pub async fn op_rt_stream_info(state: Rc<RefCell<OpState>>, #[string] topic: String) -> Result<InfoOut, JsErrorBox> {
-    let h = host(&state)?;
+    let h = stream_host(&state)?;
     let i = h.stream_info(&topic).await.map_err(err)?;
     Ok(InfoOut {
         name: i.name,

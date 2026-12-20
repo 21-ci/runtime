@@ -2,7 +2,8 @@
 //! through the egress guard, and the `std:kv|sql|blob|queue|services|platform` capabilities.
 //! Every host call goes through the per-task [`HostHandle`] kept in `OpState` ([`TaskOps`]).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use std::future::Future;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -20,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, Mutex};
 use zeroize::Zeroizing;
 
+use crate::buffers::{js_object, js_string, JsBytes};
 use crate::clock::ClockState;
 use crate::memory::MemAccount;
 use crate::v8sql::{ArgsV8, SqlResultV8, SqlResultsV8, StmtsV8};
@@ -54,14 +56,26 @@ pub struct TaskOps {
     pub body_tx: Option<BodySender>,
     pub streamed: u64,
     pub max_stream: u64,
+    /// Facades cached for this task only (see [`crate::fast_ops::Handles`]).
+    pub handles: crate::fast_ops::Handles,
 }
 
 fn host_of(state: &Rc<RefCell<OpState>>) -> Result<HostHandle, JsErrorBox> {
-    state
-        .borrow()
-        .try_borrow::<TaskOps>()
+    task_ops(&state.borrow())
         .map(|t| t.host.clone())
         .ok_or_else(|| JsErrorBox::generic("no_task_context"))
+}
+
+fn scoped_kv(state: &Rc<RefCell<OpState>>) -> Result<rt_host::KvFacade, JsErrorBox> {
+    let mut s = state.borrow_mut();
+    let t = task_ops_mut(&mut s).ok_or_else(|| JsErrorBox::generic("no_task_context"))?;
+    Ok(t.handles.kv(&t.host))
+}
+
+fn scoped_sql(state: &Rc<RefCell<OpState>>) -> Result<rt_host::SqlFacade, JsErrorBox> {
+    let mut s = state.borrow_mut();
+    let t = task_ops_mut(&mut s).ok_or_else(|| JsErrorBox::generic("no_task_context"))?;
+    Ok(t.handles.sql(&t.host))
 }
 
 fn host_err(e: HostError) -> JsErrorBox {
@@ -113,7 +127,7 @@ fn level_of(l: u32) -> LogLevel {
 /// `console.*` -> task log (the host handle bounds it by `limits.max_log_lines` and counts drops).
 #[op2(fast)]
 pub fn op_rt_log(state: &mut OpState, #[smi] level: u32, #[string] msg: &str) {
-    let Some(t) = state.try_borrow::<TaskOps>() else { return };
+    let Some(t) = task_ops(state) else { return };
     t.host.log(level_of(level), msg.trim_end_matches('\n').to_string());
 }
 
@@ -126,7 +140,7 @@ pub fn op_rt_log_fields(
     #[string] msg: &str,
     #[string] fields: &str,
 ) -> Result<(), JsErrorBox> {
-    let Some(t) = state.try_borrow::<TaskOps>() else {
+    let Some(t) = task_ops(state) else {
         return Ok(());
     };
     let (level, msg) = (level_of(level), msg.trim_end_matches('\n').to_string());
@@ -158,8 +172,8 @@ pub const ENV_FETCH_MAX_WAIT: Duration = Duration::from_secs(2);
 /// thread until the fetch resolves, at most [`ENV_FETCH_MAX_WAIT`] and never past the deadline (a
 /// fetch that needs this thread's own runtime cannot finish meanwhile). A failed or timed-out
 /// fetch throws `env_unavailable`: the guest never mistakes it for an empty env.
-fn env_of(state: &mut OpState) -> Result<Option<Arc<Zeroizing<EnvBundle>>>, JsErrorBox> {
-    let Some(t) = state.try_borrow_mut::<TaskOps>() else {
+pub(crate) fn env_of(state: &mut OpState) -> Result<Option<Arc<Zeroizing<EnvBundle>>>, JsErrorBox> {
+    let Some(t) = task_ops_mut(state) else {
         return Ok(None);
     };
     if t.env.is_none() {
@@ -202,34 +216,6 @@ fn block_until<F: std::future::Future>(fut: F, until: Instant) -> Option<F::Outp
         }
         std::thread::park_timeout(until - now);
     }
-}
-
-#[op2]
-#[serde]
-pub fn op_rt_env_get(state: &mut OpState, #[string] name: String) -> Result<serde_json::Value, JsErrorBox> {
-    let found = env_of(state)?.and_then(|env| {
-        env.env
-            .iter()
-            .chain(env.secrets.iter())
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.clone())
-    });
-    Ok(found.map_or(serde_json::Value::Null, serde_json::Value::String))
-}
-
-/// `std:secrets` `get`: one secret of the service, or null. Only the secrets part of the bundle is
-/// searched, so a plain env var is never a secret; reads go through the same fetch as `Deno.env`.
-#[op2]
-#[serde]
-pub fn op_rt_secret_get(state: &mut OpState, #[string] name: String) -> Result<serde_json::Value, JsErrorBox> {
-    let found = env_of(state)?.and_then(|env| {
-        env.secrets
-            .iter()
-            .rev()
-            .find(|(k, _)| *k == name)
-            .map(|(_, v)| v.clone())
-    });
-    Ok(found.map_or(serde_json::Value::Null, serde_json::Value::String))
 }
 
 #[op2]
@@ -298,7 +284,7 @@ pub fn op_rt_respond<'a>(
 ) {
     let oom = memory_over(scope, &state);
     let mut state = state.borrow_mut();
-    let Some(t) = state.try_borrow_mut::<TaskOps>() else {
+    let Some(t) = task_ops_mut(&mut state) else {
         return;
     };
     let Some(tx) = t.head_tx.take() else { return };
@@ -355,7 +341,7 @@ pub fn op_rt_fail<'a>(scope: &mut v8::PinScope<'a, '_>, state: Rc<RefCell<OpStat
             .try_borrow::<Arc<MemAccount>>()
             .is_some_and(|m| m.buffers_refused());
     let mut state = state.borrow_mut();
-    let Some(t) = state.try_borrow_mut::<TaskOps>() else {
+    let Some(t) = task_ops_mut(&mut state) else {
         return;
     };
     t.host.log(LogLevel::Error, msg.clone());
@@ -403,7 +389,7 @@ pub async fn op_rt_resp_chunk(state: Rc<RefCell<OpState>>, #[buffer] chunk: JsBu
 
 #[op2(fast)]
 pub fn op_rt_resp_end(state: &mut OpState) {
-    if let Some(t) = state.try_borrow_mut::<TaskOps>() {
+    if let Some(t) = task_ops_mut(state) {
         t.body_tx = None;
     }
 }
@@ -412,7 +398,7 @@ pub fn op_rt_resp_end(state: &mut OpState) {
 pub async fn op_rt_resp_abort(state: Rc<RefCell<OpState>>, #[string] msg: String) {
     let sender = {
         let mut s = state.borrow_mut();
-        let Some(t) = s.try_borrow_mut::<TaskOps>() else { return };
+        let Some(t) = task_ops_mut(&mut s) else { return };
         t.host.log(LogLevel::Error, msg);
         t.body_tx.take()
     };
@@ -472,6 +458,7 @@ pub struct HttpRes {
 /// blob, or the task's own request body (B4.4).
 struct BodyRes {
     body: Mutex<Body>,
+    cancel: Rc<CancelHandle>,
     /// Bytes the guest may read in total (the request's `limits.max_body_bytes`).
     limit: Option<u64>,
     read: std::cell::Cell<u64>,
@@ -483,6 +470,7 @@ impl BodyRes {
     fn new(body: Body) -> Self {
         Self {
             body: Mutex::new(body),
+            cancel: CancelHandle::new_rc(),
             limit: None,
             read: std::cell::Cell::new(0),
             too_large: "egress_too_large",
@@ -493,6 +481,10 @@ impl BodyRes {
 impl Resource for BodyRes {
     fn name(&self) -> std::borrow::Cow<'_, str> {
         "rtBody".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
     }
 }
 
@@ -505,7 +497,14 @@ pub fn add_request_body(state: &mut OpState, body: Body, limit: u64) -> Resource
         too_large: "request_too_large",
         ..BodyRes::new(body)
     };
-    state.resource_table.add(res)
+    let rid = state.resource_table.add(res);
+    if let Some(id) = state.try_borrow::<MuxState>().map(|m| m.current) {
+        if !state.has::<MuxResources>() {
+            state.put(MuxResources::default());
+        }
+        state.borrow_mut::<MuxResources>().0.insert(rid, id);
+    }
+    rid
 }
 
 fn build_request(req: &HttpReq, body: &JsBuffer) -> Result<Request, JsErrorBox> {
@@ -524,7 +523,7 @@ fn build_request(req: &HttpReq, body: &JsBuffer) -> Result<Request, JsErrorBox> 
         .map_err(|_| JsErrorBox::type_error("invalid_request"))
 }
 
-fn finish_response(state: &Rc<RefCell<OpState>>, resp: Response) -> HttpRes {
+fn finish_response(state: &Rc<RefCell<OpState>>, scope: Option<u32>, resp: Response) -> Result<HttpRes, JsErrorBox> {
     let status = resp.status().as_u16();
     let headers: Vec<(String, String)> = resp
         .headers()
@@ -540,13 +539,13 @@ fn finish_response(state: &Rc<RefCell<OpState>>, resp: Response) -> HttpRes {
     let rid = if body.exact_len() == Some(0) {
         None
     } else {
-        Some(state.borrow_mut().resource_table.add(BodyRes::new(body)))
+        Some(add_scoped_resource(&mut state.borrow_mut(), scope, BodyRes::new(body))?)
     };
-    HttpRes {
+    Ok(HttpRes {
         status,
         headers,
         body_rid: rid,
-    }
+    })
 }
 
 #[op2]
@@ -556,10 +555,11 @@ pub async fn op_rt_fetch(
     #[serde] req: HttpReq,
     #[buffer] body: JsBuffer,
 ) -> Result<HttpRes, JsErrorBox> {
+    let scope = resource_scope(&state.borrow())?;
     let host = host_of(&state)?;
     let request = build_request(&req, &body)?;
     match host.fetch(request).await {
-        Ok(resp) => Ok(finish_response(&state, resp)),
+        Ok(resp) => finish_response(&state, scope, resp),
         Err(e) => {
             // The guest only ever sees the stable code; the operator gets the target in the log.
             host.log_system(LogLevel::Warn, format!("egress {}: {}", e.code(), req.url));
@@ -575,11 +575,12 @@ pub async fn op_rt_call(
     #[serde] req: HttpReq,
     #[buffer] body: JsBuffer,
 ) -> Result<HttpRes, JsErrorBox> {
+    let scope = resource_scope(&state.borrow())?;
     let host = host_of(&state)?;
     check_call_path(&req, &body)?;
     let request = build_request(&req, &body)?;
     match host.call(&req.slug, request).await {
-        Ok(resp) => Ok(finish_response(&state, resp)),
+        Ok(resp) => finish_response(&state, scope, resp),
         // Past depth 15 the call resolves to `508` + `x-rt-reason: call_depth` (TRG-15).
         Err(e @ CallError::Depth) => Ok(HttpRes {
             status: 508,
@@ -599,6 +600,7 @@ pub async fn op_rt_call_object(
     #[serde] req: HttpReq,
     #[buffer] body: JsBuffer,
 ) -> Result<HttpRes, JsErrorBox> {
+    let scope = resource_scope(&state.borrow())?;
     let host = host_of(&state)?;
     if req.rpc {
         return Err(code_err("validation_failed")); // LCOV_EXCL_LINE: the JS side never marks an object call as RPC
@@ -607,7 +609,7 @@ pub async fn op_rt_call_object(
     let request = build_request(&req, &body)?;
     let slug = (!req.slug.is_empty()).then_some(req.slug.as_str());
     match host.call_object(slug, &req.object, request).await {
-        Ok(resp) => Ok(finish_response(&state, resp)),
+        Ok(resp) => finish_response(&state, scope, resp),
         Err(e @ CallError::Depth) => Ok(HttpRes {
             status: 508,
             headers: vec![("x-rt-reason".to_string(), e.code().to_string())],
@@ -658,31 +660,29 @@ pub async fn op_rt_platform_fetch(
     #[serde] req: HttpReq,
     #[buffer] body: JsBuffer,
 ) -> Result<HttpRes, JsErrorBox> {
+    let scope = resource_scope(&state.borrow())?;
     let host = host_of(&state)?;
     let request = build_request(&req, &body)?;
     match host.platform_fetch(&req.binding, request).await {
-        Ok(resp) => Ok(finish_response(&state, resp)),
+        Ok(resp) => finish_response(&state, scope, resp),
         // Denials and rate limits arrive as responses already (C-8); the rest become one here, as in WASM.
-        Err(e) => Ok(finish_response(&state, e.to_response())),
+        Err(e) => finish_response(&state, scope, e.to_response()),
     }
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AssetOut {
     path: String,
     content_type: String,
-    data: ToJsBuffer,
+    data: JsBytes,
 }
 
 /// `std:assets`: a file of the task's own service version (`null` when absent).
 #[op2]
-#[serde]
 pub async fn op_rt_assets_get(
     state: Rc<RefCell<OpState>>,
     #[string] path: String,
     exact: bool,
-) -> Result<Option<AssetOut>, JsErrorBox> {
+) -> Result<OptionNull<AssetOut>, JsErrorBox> {
     let host = host_of(&state)?;
     Ok(host
         .asset_get(&path, exact)
@@ -696,7 +696,6 @@ pub async fn op_rt_assets_get(
 }
 
 #[op2]
-#[serde]
 pub async fn op_rt_body_read(
     state: Rc<RefCell<OpState>>,
     #[smi] rid: ResourceId,
@@ -715,7 +714,7 @@ pub async fn op_rt_body_read(
             if res.limit.is_some_and(|limit| read > limit) {
                 return Err(code_err(res.too_large));
             }
-            Ok(Some(ToJsBuffer::from(chunk.to_vec())))
+            Ok(OptionNull(Some(JsBytes::new(chunk, account))))
         }
         Some(Err(BodyError::TooLarge { .. })) => Err(code_err(res.too_large)),
         Some(Err(_)) => Err(code_err("body_error")),
@@ -724,7 +723,7 @@ pub async fn op_rt_body_read(
 
 #[op2(fast)]
 pub fn op_rt_body_close(state: &mut OpState, #[smi] rid: ResourceId) {
-    if let Ok(r) = state.resource_table.take_any(rid) {
+    if let Ok(r) = take_scoped_resource::<BodyRes>(state, rid) {
         r.close();
     }
 }
@@ -733,23 +732,72 @@ pub fn op_rt_body_close(state: &mut OpState, #[smi] rid: ResourceId) {
 // std:kv
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Serialize)]
 pub struct KvOut {
     tag: &'static str,
-    data: ToJsBuffer,
+    data: JsBytes,
 }
 
-#[derive(Serialize)]
+impl<'a> ToV8<'a> for KvOut {
+    type Error = JsErrorBox;
+    fn to_v8<'i>(self, scope: &mut v8::PinScope<'a, 'i>) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let tag = js_string(scope, self.tag)?;
+        let data = self.data.to_v8(scope)?;
+        js_object(scope, vec![("tag", tag), ("data", data)])
+    }
+}
+
 pub struct KvEntryOut {
     key: String,
     tag: &'static str,
-    data: ToJsBuffer,
+    data: JsBytes,
 }
 
-#[derive(Serialize)]
+impl<'a> ToV8<'a> for KvEntryOut {
+    type Error = JsErrorBox;
+    fn to_v8<'i>(self, scope: &mut v8::PinScope<'a, 'i>) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let key = js_string(scope, &self.key)?;
+        let tag = js_string(scope, self.tag)?;
+        let data = self.data.to_v8(scope)?;
+        js_object(scope, vec![("key", key), ("tag", tag), ("data", data)])
+    }
+}
+
 pub struct KvListOut {
     entries: Vec<KvEntryOut>,
     cursor: Option<String>,
+}
+
+impl<'a> ToV8<'a> for KvListOut {
+    type Error = JsErrorBox;
+    fn to_v8<'i>(self, scope: &mut v8::PinScope<'a, 'i>) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for e in self.entries {
+            entries.push(e.to_v8(scope)?);
+        }
+        let entries = v8::Array::new_with_elements(scope, &entries).into();
+        let cursor = match &self.cursor {
+            Some(c) => js_string(scope, c)?,
+            None => v8::null(scope).into(),
+        };
+        js_object(scope, vec![("entries", entries), ("cursor", cursor)])
+    }
+}
+
+/// `kv.getMany`: one slot per key, `null` for a miss.
+pub struct KvManyOut(Vec<Option<KvOut>>);
+
+impl<'a> ToV8<'a> for KvManyOut {
+    type Error = JsErrorBox;
+    fn to_v8<'i>(self, scope: &mut v8::PinScope<'a, 'i>) -> Result<v8::Local<'a, v8::Value>, Self::Error> {
+        let mut out = Vec::with_capacity(self.0.len());
+        for v in self.0 {
+            out.push(match v {
+                Some(v) => v.to_v8(scope)?,
+                None => v8::null(scope).into(),
+            });
+        }
+        Ok(v8::Array::new_with_elements(scope, &out).into())
+    }
 }
 
 #[derive(Deserialize)]
@@ -761,10 +809,10 @@ pub struct ListIn {
     reverse: bool,
 }
 
-fn kv_out(v: KvValue) -> KvOut {
+fn kv_out(v: KvValue, account: &Option<Arc<MemAccount>>) -> KvOut {
     KvOut {
         tag: tag_name(v.tag),
-        data: ToJsBuffer::from(v.data.to_vec()),
+        data: JsBytes::new(v.data, account.clone()),
     }
 }
 
@@ -783,20 +831,21 @@ pub async fn op_rt_kv_get(state: Rc<RefCell<OpState>>, #[string] key: String) ->
 }
 
 #[op2]
-#[serde]
 pub async fn op_rt_kv_get_many(
     state: Rc<RefCell<OpState>>,
     #[serde] keys: Vec<String>,
-) -> Result<Vec<Option<KvOut>>, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+) -> Result<KvManyOut, JsErrorBox> {
+    let kv = scoped_kv(&state)?;
+    let account = account_of(&state);
     let keys: Vec<Bytes> = keys.into_iter().map(Bytes::from).collect();
-    Ok(kv
-        .get_many(&keys)
-        .await
-        .map_err(host_err)?
-        .into_iter()
-        .map(|v| v.map(kv_out))
-        .collect())
+    Ok(KvManyOut(
+        kv.get_many(&keys)
+            .await
+            .map_err(host_err)?
+            .into_iter()
+            .map(|v| v.map(|v| kv_out(v, &account)))
+            .collect(),
+    ))
 }
 
 #[op2]
@@ -807,7 +856,7 @@ pub async fn op_rt_kv_set(
     is_bytes: bool,
     ttl_ms: f64,
 ) -> Result<(), JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     let value = KvValue {
         tag: if is_bytes { ValueTag::Bytes } else { ValueTag::Json },
         data: Bytes::copy_from_slice(&data),
@@ -827,7 +876,7 @@ pub async fn op_rt_kv_incr(
     #[string] delta: String,
     ttl_ms: f64,
 ) -> Result<String, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     let delta: i64 = delta.parse().map_err(|_| code_err("validation_failed"))?;
     let ttl = (ttl_ms >= 0.0).then(|| Duration::from_millis(ttl_ms as u64));
     kv.incr(key.as_bytes(), delta, ttl)
@@ -850,7 +899,7 @@ pub async fn op_rt_kv_cas(
     #[buffer] next: JsBuffer,
     ttl_ms: f64,
 ) -> Result<bool, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     let value = |is_bytes: bool, data: &[u8]| KvValue {
         tag: if is_bytes { ValueTag::Bytes } else { ValueTag::Json },
         data: Bytes::copy_from_slice(data),
@@ -868,7 +917,7 @@ pub async fn op_rt_kv_expire(
     #[string] key: String,
     ttl_ms: f64,
 ) -> Result<bool, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     let ttl = (ttl_ms >= 0.0).then(|| Duration::from_millis(ttl_ms as u64));
     kv.expire(key.as_bytes(), ttl).await.map_err(host_err)
 }
@@ -876,21 +925,69 @@ pub async fn op_rt_kv_expire(
 /// `kv.ttl(key)`: seconds left, rounded up; `-1` when the key is absent or has no expiry.
 #[op2]
 pub async fn op_rt_kv_ttl(state: Rc<RefCell<OpState>>, #[string] key: String) -> Result<f64, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     let left = kv.ttl(key.as_bytes()).await.map_err(host_err)?;
     Ok(left.map_or(-1.0, |d| (d.as_millis().saturating_add(999) / 1000) as f64))
 }
 
+/// `kv.setMany(entries, {ttlSeconds})`: the entries' values are packed back to back in `data`;
+/// entry `i` is `lens[i]` bytes long and bytes (not JSON) when `is_bytes[i]`. One atomic write.
+#[op2]
+pub async fn op_rt_kv_set_many(
+    state: Rc<RefCell<OpState>>,
+    #[serde] keys: Vec<String>,
+    #[serde] lens: Vec<u32>,
+    #[serde] is_bytes: Vec<bool>,
+    #[buffer] data: JsBuffer,
+    ttl_ms: f64,
+) -> Result<(), JsErrorBox> {
+    if keys.len() != lens.len() || keys.len() != is_bytes.len() {
+        return Err(code_err("validation_failed"));
+    }
+    let packed = Bytes::copy_from_slice(&data);
+    let mut at = 0usize;
+    let mut entries = Vec::with_capacity(keys.len());
+    for ((key, len), is_bytes) in keys.into_iter().zip(lens).zip(is_bytes) {
+        let end = at.checked_add(len as usize).filter(|e| *e <= packed.len());
+        let end = end.ok_or_else(|| code_err("validation_failed"))?;
+        let value = KvValue {
+            tag: if is_bytes { ValueTag::Bytes } else { ValueTag::Json },
+            data: packed.slice(at..end),
+        };
+        entries.push((Bytes::from(key), value));
+        at = end;
+    }
+    if at != packed.len() {
+        return Err(code_err("validation_failed"));
+    }
+    let kv = scoped_kv(&state)?;
+    let ttl = (ttl_ms >= 0.0).then(|| Duration::from_millis(ttl_ms as u64));
+    kv.set_many(entries, ttl).await.map_err(host_err)
+}
+
+/// `kv.deleteMany(keys)`: one atomic delete; whether each key existed, in order.
+#[op2]
+#[serde]
+pub async fn op_rt_kv_delete_many(
+    state: Rc<RefCell<OpState>>,
+    #[serde] keys: Vec<String>,
+) -> Result<Vec<bool>, JsErrorBox> {
+    let kv = scoped_kv(&state)?;
+    kv.delete_many(keys.into_iter().map(Bytes::from).collect())
+        .await
+        .map_err(host_err)
+}
+
 #[op2]
 pub async fn op_rt_kv_delete(state: Rc<RefCell<OpState>>, #[string] key: String) -> Result<bool, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
     kv.delete(key.as_bytes()).await.map_err(host_err)
 }
 
 #[op2]
-#[serde]
 pub async fn op_rt_kv_list(state: Rc<RefCell<OpState>>, #[serde] opts: ListIn) -> Result<KvListOut, JsErrorBox> {
-    let kv = host_of(&state)?.kv();
+    let kv = scoped_kv(&state)?;
+    let account = account_of(&state);
     let page = kv
         .list(KvListOptions {
             prefix: Bytes::from(opts.prefix),
@@ -907,7 +1004,7 @@ pub async fn op_rt_kv_list(state: Rc<RefCell<OpState>>, #[serde] opts: ListIn) -
             .map(|(k, v)| KvEntryOut {
                 key: String::from_utf8_lossy(&k).to_string(),
                 tag: tag_name(v.tag),
-                data: ToJsBuffer::from(v.data.to_vec()),
+                data: JsBytes::new(v.data, account.clone()),
             })
             .collect(),
         cursor: page.next_cursor.map(|c| cursor_encode(&c)),
@@ -920,9 +1017,19 @@ pub async fn op_rt_kv_list(state: Rc<RefCell<OpState>>, #[serde] opts: ListIn) -
 
 struct SqlTxRes {
     tx: Mutex<Option<Box<dyn SqlTx>>>,
+    cancel: Rc<CancelHandle>,
+    finalizing: Cell<bool>,
 }
 
-impl Resource for SqlTxRes {}
+impl Resource for SqlTxRes {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "rtSqlTx".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
+    }
+}
 
 /// `sql.execute(sql, args)`: arguments are read from the JS values and the result is built as JS
 /// values (`v8sql.rs`), with no serde round trip.
@@ -932,7 +1039,7 @@ pub async fn op_rt_sql_execute(
     #[string] sql: String,
     #[scoped] args: ArgsV8,
 ) -> Result<SqlResultV8, JsErrorBox> {
-    let backend = host_of(&state)?.sql();
+    let backend = scoped_sql(&state)?;
     backend
         .execute(SqlStatement { sql, args: args.0 })
         .await
@@ -946,7 +1053,7 @@ pub async fn op_rt_sql_batch(
     #[scoped] stmts: StmtsV8,
     #[string] mode: String,
 ) -> Result<SqlResultsV8, JsErrorBox> {
-    let backend = host_of(&state)?.sql();
+    let backend = scoped_sql(&state)?;
     let mode = if mode == "read" {
         BatchMode::Read
     } else {
@@ -958,7 +1065,8 @@ pub async fn op_rt_sql_batch(
 #[op2]
 #[smi]
 pub async fn op_rt_sql_begin(state: Rc<RefCell<OpState>>) -> Result<ResourceId, JsErrorBox> {
-    let sql = host_of(&state)?.sql();
+    let scope = resource_scope(&state.borrow())?;
+    let sql = scoped_sql(&state)?;
     let tx = sql.begin().await.map_err(host_err)?;
     Ok(state.borrow_mut().resource_table.add(SqlTxRes {
         tx: Mutex::new(Some(tx)),
@@ -991,19 +1099,7 @@ pub async fn op_rt_sql_tx_end(
     #[smi] rid: ResourceId,
     commit: bool,
 ) -> Result<(), JsErrorBox> {
-    let res = state
-        .borrow_mut()
-        .resource_table
-        .take::<SqlTxRes>(rid)
-        .map_err(|_| code_err("bad_resource"))?;
-    let tx = res
-        .tx
-        .lock()
-        .await
-        .take()
-        .ok_or_else(|| code_err("transaction_finished"))?;
-    let r = if commit { tx.commit().await } else { tx.rollback().await };
-    r.map_err(|e| host_err(HostError::from(e)))
+    finalize_scoped_resource::<SqlTxRes, _, _>(state, rid, |res| begin_sql_finalization(res, commit)).await
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1042,9 +1138,28 @@ pub struct BlobListOut {
 struct BlobPutRes {
     tx: RefCell<Option<BodySender>>,
     task: RefCell<Option<tokio::task::JoinHandle<Result<BlobMeta, HostError>>>>,
+    abort: tokio::task::AbortHandle,
+    cancel: Rc<CancelHandle>,
+    finalizing: Cell<bool>,
 }
 
-impl Resource for BlobPutRes {}
+impl Resource for BlobPutRes {
+    fn name(&self) -> std::borrow::Cow<'_, str> {
+        "rtBlobPut".into()
+    }
+
+    fn close(self: Rc<Self>) {
+        self.cancel.cancel();
+        self.abort.abort();
+        self.tx.borrow_mut().take();
+    }
+}
+
+impl Drop for BlobPutRes {
+    fn drop(&mut self) {
+        self.abort.abort();
+    }
+}
 
 #[op2]
 #[serde]
@@ -1065,11 +1180,12 @@ pub async fn op_rt_blob_get(
     state: Rc<RefCell<OpState>>,
     #[string] key: String,
 ) -> Result<Option<BlobGetOut>, JsErrorBox> {
+    let scope = resource_scope(&state.borrow())?;
     let blob = host_of(&state)?.blob();
     let Some(obj) = blob.get(&key).await.map_err(host_err)? else {
         return Ok(None);
     };
-    let rid = state.borrow_mut().resource_table.add(BodyRes::new(obj.body));
+    let rid = add_scoped_resource(&mut state.borrow_mut(), scope, BodyRes::new(obj.body))?;
     Ok(Some(BlobGetOut {
         rid,
         size: obj.meta.size,
@@ -1084,8 +1200,8 @@ pub fn op_rt_blob_put_begin(
     #[string] key: String,
     #[string] content_type: Option<String>,
 ) -> Result<ResourceId, JsErrorBox> {
-    let host = state
-        .try_borrow::<TaskOps>()
+    let scope = resource_scope(state)?;
+    let host = task_ops(state)
         .map(|t| t.host.clone())
         .ok_or_else(|| code_err("no_task_context"))?;
     let blob = host.blob();
@@ -1103,11 +1219,7 @@ pub async fn op_rt_blob_put_write(
     #[smi] rid: ResourceId,
     #[buffer] chunk: JsBuffer,
 ) -> Result<(), JsErrorBox> {
-    let res = state
-        .borrow()
-        .resource_table
-        .get::<BlobPutRes>(rid)
-        .map_err(|_| code_err("bad_resource"))?;
+    let res = get_scoped_resource::<BlobPutRes>(&state.borrow(), rid)?;
     let sender = res.tx.borrow().clone().ok_or_else(|| code_err("blob_put_finished"))?;
     sender
         .send(Bytes::copy_from_slice(&chunk))
@@ -1121,22 +1233,7 @@ pub async fn op_rt_blob_put_end(
     #[smi] rid: ResourceId,
     commit: bool,
 ) -> Result<(), JsErrorBox> {
-    let res = state
-        .borrow_mut()
-        .resource_table
-        .take::<BlobPutRes>(rid)
-        .map_err(|_| code_err("bad_resource"))?;
-    let sender = res.tx.borrow_mut().take();
-    if let Some(s) = sender.filter(|_| !commit) {
-        s.abort(BodyError::Aborted("cancelled".into())).await;
-    }
-    let task = res.task.borrow_mut().take();
-    let Some(task) = task else { return Ok(()) };
-    match task.await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(e)) => Err(host_err(e)),
-        Err(_) => Err(code_err("storage_error")), // LCOV_EXCL_LINE: the upload task is local and is only cancelled with its isolate
-    }
+    finalize_scoped_resource::<BlobPutRes, _, _>(state, rid, |res| begin_blob_finalization(res, commit)).await
 }
 
 #[op2]
@@ -1226,7 +1323,7 @@ pub async fn op_rt_lock_acquire(
 /// `lock.release(id)`: releases one of the task's holds (a no-op for any other ID).
 #[op2(fast)]
 pub fn op_rt_lock_release(state: &mut OpState, id: f64) {
-    if let Some(task) = state.try_borrow::<TaskOps>() {
+    if let Some(task) = task_ops(state) {
         task.host.lock_release(id as u64);
     }
 }
@@ -1347,6 +1444,7 @@ pub async fn op_rt_schedule_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn req(url: &str, rpc: bool) -> HttpReq {
         serde_json::from_value(serde_json::json!({

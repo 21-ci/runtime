@@ -192,7 +192,7 @@ impl DenoExecutor {
                 Owner::NONE,
             )
             .map_err(|_| "migration isolate memory unavailable".to_string())?;
-        let mut iso = fresh_isolate(&self.cfg, &self.shared, self.metrics.as_deref())?;
+        let mut iso = fresh_isolate(&self.cfg, &self.shared, self.metrics.as_deref(), &template.prepared)?;
         iso.attach(reservation, template.limits.memory_mb, ClockState::new(self.cfg.clock))
             .map_err(|_| "migration isolate memory unavailable".to_string())?;
         iso.loader.attach(template.prepared.clone());
@@ -247,6 +247,7 @@ impl DenoExecutor {
             body_tx: None,
             streamed: 0,
             max_stream: template.limits.max_response_stream_bytes,
+            handles: Default::default(),
         });
         if let Some(state) = state {
             let _entered = iso.enter();
