@@ -5209,7 +5209,7 @@ dependencies = [
 
 [[package]]
 name = "rt-api"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5259,7 +5259,7 @@ dependencies = [
 
 [[package]]
 name = "rt-backup"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "age",
  "axum",
@@ -5292,7 +5292,7 @@ dependencies = [
 
 [[package]]
 name = "rt-build"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5322,7 +5322,7 @@ dependencies = [
 
 [[package]]
 name = "rt-cache"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "dashmap",
@@ -5343,7 +5343,7 @@ dependencies = [
 
 [[package]]
 name = "rt-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "assert_cmd",
  "base64 0.22.1",
@@ -5362,7 +5362,7 @@ dependencies = [
 
 [[package]]
 name = "rt-config"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "humantime",
  "proptest",
@@ -5378,7 +5378,7 @@ dependencies = [
 
 [[package]]
 name = "rt-exec-deno"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5418,7 +5418,7 @@ dependencies = [
 
 [[package]]
 name = "rt-exec-wasm"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -5456,7 +5456,7 @@ dependencies = [
 
 [[package]]
 name = "rt-host"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -5496,7 +5496,7 @@ dependencies = [
 
 [[package]]
 name = "rt-mem"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "libc",
  "parking_lot",
@@ -5511,7 +5511,7 @@ dependencies = [
 
 [[package]]
 name = "rt-obs"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bytes",
  "dashmap",
@@ -5533,7 +5533,7 @@ dependencies = [
 
 [[package]]
 name = "rt-sched"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "crossbeam-deque",
@@ -5560,7 +5560,7 @@ dependencies = [
 
 [[package]]
 name = "rt-sec"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "aes-gcm",
  "async-trait",
@@ -5588,7 +5588,7 @@ dependencies = [
 
 [[package]]
 name = "rt-server"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -5644,7 +5644,7 @@ dependencies = [
 
 [[package]]
 name = "rt-store"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5669,7 +5669,7 @@ dependencies = [
 
 [[package]]
 name = "rt-testkit"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -5697,7 +5697,7 @@ dependencies = [
 
 [[package]]
 name = "rt-triggers"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -5731,7 +5731,7 @@ dependencies = [
 
 [[package]]
 name = "rt-types"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "async-trait",
  "bytes",
