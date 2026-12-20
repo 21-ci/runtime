@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="420" viewBox="0 0 480 800" role="img" aria-labelledby="title desc">
+  <title id="title">Ingress control and public traffic are separate</title>
+  <desc id="desc">An authenticated operator selects a string node ID from a private configured allowlist. A generation-checked write stores durable desired state adjacent to the private ingress configuration. Configured authenticated management targets apply that state and report applied generation, phase and error. Public TLS traffic passes through rt_nodes on port 443; HTTP uses rt_http on port 80. Neither path changes placement or transfers data. Animation is decorative and ends after four seconds.</desc>
+  <style>
+    .box { fill: #f8fafc; stroke: #475569; stroke-width: 2; }
+    text { fill: #172033; font-family: Inter, system-ui, sans-serif; font-size: 18px; text-anchor: middle; }
+    .heading { font-weight: 600; }
+    .arrow { fill: none; stroke: #475569; stroke-width: 2; marker-end: url(#arrow); }
+    .focus { animation: emphasis 4s ease-out 1; }
+    @keyframes emphasis { 0%, 100% { stroke-width: 2; } 50% { stroke-width: 5; } }
+    @media (prefers-reduced-motion: reduce) { .focus { animation: none; } }
+  </style>
+  <defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 0 0 L 10 5 L 0 10 z" fill="#475569"/></marker></defs>
+  <rect width="480" height="800" rx="12" fill="#fff"/>
+  <text x="240" y="35" class="heading">Private control path</text>
+  <rect x="35" y="55" width="410" height="68" rx="8" class="box"/>
+  <text x="240" y="83">Authenticated operator</text><text x="240" y="108">Select an allowlisted string node ID</text>
+  <path d="M240 123 V157" class="arrow"/>
+  <rect x="35" y="160" width="410" height="90" rx="8" class="box focus"/>
+  <text x="240" y="186">Generation-checked PUT</text><text x="240" y="211">Private config + adjacent durable state</text><text x="240" y="236">No arbitrary client URL</text>
+  <path d="M240 250 V284" class="arrow"/>
+  <rect x="35" y="287" width="410" height="90" rx="8" class="box"/>
+  <text x="240" y="314">Configured management targets</text><text x="240" y="339">Apply desired membership</text><text x="240" y="364">Report generation, phase and error</text>
+  <path d="M35 405 H445" stroke="#475569" stroke-dasharray="6 5"/>
+  <text x="240" y="440" class="heading">Public traffic path</text>
+  <rect x="35" y="460" width="410" height="55" rx="8" class="box"/>
+  <text x="240" y="494">Client → HAProxy</text>
+  <path d="M140 515 V552 M340 515 V552" class="arrow"/>
+  <rect x="25" y="555" width="205" height="83" rx="8" class="box focus"/>
+  <text x="127" y="582">443: rt_nodes</text><text x="127" y="608">TLS passthrough</text>
+  <rect x="250" y="555" width="205" height="83" rx="8" class="box"/>
+  <text x="352" y="582">80: rt_http</text><text x="352" y="608">HTTP</text>
+  <path d="M140 638 V672 M340 638 V672" class="arrow"/>
+  <rect x="35" y="675" width="410" height="55" rx="8" class="box"/>
+  <text x="240" y="709">Enabled runtime node IPs</text>
+  <text x="240" y="762">Ingress ≠ placement or data migration</text>
+</svg>

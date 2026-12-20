@@ -54,6 +54,72 @@ const PREWARM_FUEL: u64 = 1_000_000_000;
 /// Idle-slot budget of an executor built without a shared one (tests, embedders).
 pub(crate) const DEFAULT_IDLE_SLOTS: usize = 16;
 
+pub(crate) struct ReadyPool {
+    targets: Arc<rt_sched::WarmTargets>,
+    counts: Mutex<HashMap<(rt_sched::WarmKey, u32), u32>>,
+    association: Option<(u32, u64)>,
+}
+
+impl ReadyPool {
+    pub(crate) fn new(targets: Arc<rt_sched::WarmTargets>) -> Arc<Self> {
+        let association = rt_sched::warm::current_machine_rank().map(|rank| (rank, targets.ready_epoch(rank)));
+        Arc::new(Self {
+            targets,
+            counts: Mutex::new(HashMap::new()),
+            association,
+        })
+    }
+
+    fn claim(self: &Arc<Self>, key: rt_sched::WarmKey) -> Option<PublishedReady> {
+        let (rank, epoch) = self.association?;
+        let mut counts = self.counts.lock();
+        let count = counts.entry((key, rank)).or_default();
+        *count += 1;
+        self.targets.observe_ready_epoch(key, *count, rank, epoch);
+        Some(PublishedReady {
+            pool: self.clone(),
+            key,
+            rank,
+        })
+    }
+
+    pub(crate) fn current(&self) -> bool {
+        self.association
+            .is_some_and(|(rank, epoch)| self.targets.ready_epoch(rank) == epoch)
+    }
+
+    pub(crate) fn refresh(&self) {
+        for (&(key, rank), &count) in self.counts.lock().iter() {
+            if let Some((_, epoch)) = self.association {
+                self.targets.observe_ready_epoch(key, count, rank, epoch);
+            }
+        }
+    }
+}
+
+struct PublishedReady {
+    pool: Arc<ReadyPool>,
+    key: rt_sched::WarmKey,
+    rank: u32,
+}
+
+impl Drop for PublishedReady {
+    fn drop(&mut self) {
+        let mut counts = self.pool.counts.lock();
+        if let Some(count) = counts.get_mut(&(self.key, self.rank)) {
+            *count -= 1;
+            if let Some((_, epoch)) = self.pool.association {
+                self.pool
+                    .targets
+                    .observe_ready_epoch(self.key, *count, self.rank, epoch);
+            }
+            if *count == 0 {
+                counts.remove(&(self.key, self.rank));
+            }
+        }
+    }
+}
+
 pub(crate) type Env = Arc<Zeroizing<EnvBundle>>;
 
 /// Same environment: the very same shared bundle, or equal contents.
@@ -127,7 +193,10 @@ impl IdleSlots {
         self.held
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |h| (h < self.cap).then_some(h + 1))
             .ok()
-            .map(|_| SlotToken { slots: self.clone() })
+            .map(|_| SlotToken {
+                slots: self.clone(),
+                ready: None,
+            })
     }
 
     /// A slot, evicting the least recently used idle instance of any Machine when the budget is
@@ -167,6 +236,13 @@ impl IdleSlots {
 /// One slot of the [`IdleSlots`] budget, released on drop.
 pub(crate) struct SlotToken {
     slots: Arc<IdleSlots>,
+    ready: Option<PublishedReady>,
+}
+
+impl SlotToken {
+    pub(crate) fn mark_ready(&mut self, pool: &Arc<ReadyPool>, key: rt_sched::WarmKey) {
+        self.ready = pool.claim(key);
+    }
 }
 
 impl Drop for SlotToken {
@@ -189,6 +265,16 @@ pub(crate) struct IdleInstance {
     /// Idle since (LRU order of [`IdleSlots::evict_lru`]).
     pub since: Instant,
     pub slot: SlotToken,
+    /// Its own keep-alive end (`min_run_time`): `None` follows the list's `idle_ttl` rule.
+    pub expires: Option<Instant>,
+    /// Kept only for queued work (`min_run_time = 0`): dropped once none waits.
+    pub handoff: bool,
+}
+
+/// A used instance's own keep-alive is over: its expiry passed, or it was kept for queued work
+/// and none waits any more (`waiting`: tasks of its service wait in admission).
+pub(crate) fn used_expired(inst: &IdleInstance, now: Instant, waiting: bool) -> bool {
+    inst.expires.is_some_and(|e| now >= e) || (inst.handoff && !waiting)
 }
 
 pub(crate) struct IdleList {
@@ -230,6 +316,7 @@ impl IdleList {
 #[derive(Default)]
 pub(crate) struct IdlePool {
     pub map: HashMap<IdleKey, IdleList>,
+    pub publisher: Option<Arc<ReadyPool>>,
 }
 
 /// What [`IdlePool::take`] hands out: the instance, plus instances to drop outside the lock.
@@ -317,16 +404,36 @@ impl IdlePool {
 
     /// Scale down: a key without a target (`want == 0`) keeps its instances until the idle TTL
     /// passed; a key with a target drops fresh instances above it. Used instances above a target
-    /// stay (bounded by `wasm.reuse_max_idle`) until the TTL. Returns what to drop.
-    pub fn scale_down(&mut self, now: Instant, want: impl Fn(&IdleKey) -> usize) -> Vec<IdleInstance> {
+    /// stay (bounded by `wasm.reuse_max_idle`) until the TTL. A used instance with its own
+    /// keep-alive (`min_run_time`) ignores the TTL: it goes once [`used_expired`], as long as the
+    /// key stays at or above its target (the floor beats `min_run_time`). `has_waiting(service)`:
+    /// tasks of that service wait in admission. Returns what to drop.
+    pub fn scale_down(
+        &mut self,
+        now: Instant,
+        want: impl Fn(&IdleKey) -> usize,
+        has_waiting: impl Fn(ServiceId) -> bool,
+    ) -> Vec<IdleInstance> {
         let mut out = Vec::new();
         self.map.retain(|k, l| {
             let w = want(k);
+            let waiting = l.used.iter().any(|i| i.handoff) && has_waiting(k.service);
+            let mut i = 0;
+            while i < l.used.len() && l.ready() > w {
+                if used_expired(&l.used[i], now, waiting) {
+                    out.push(l.used.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
             if w == 0 {
                 if l.pending == 0 && now.saturating_duration_since(l.last_used) >= l.idle_ttl {
                     out.append(&mut l.fresh);
-                    out.append(&mut l.used);
-                    return false;
+                    let (inherit, own): (Vec<_>, Vec<_>) = std::mem::take(&mut l.used)
+                        .into_iter()
+                        .partition(|i| i.expires.is_none());
+                    out.extend(inherit);
+                    l.used = own;
                 }
             } else {
                 while l.ready() > w && !l.fresh.is_empty() {
@@ -442,6 +549,12 @@ pub(crate) fn prewarm_job(
             .env_shared(svc.service, SecretsVersion::default())
             .await
             .ok()?;
+        // Warming must not steal capacity from queued requests or wait for a busy pool.
+        // Keep the permit until instantiation completes (also across epoch yields).
+        let _permit = match crate::engine::admission(&engine) {
+            Some(admission) => Some(admission.try_acquire_owned().ok()?),
+            None => None,
+        };
         let handle = host.detached_handle(svc);
         let clock = FrozenClock::new();
         let logs = GuestLogs::new();
@@ -470,6 +583,8 @@ pub(crate) fn prewarm_job(
             env,
             since: Instant::now(),
             slot,
+            expires: None,
+            handoff: false,
         })
     }))
 }
@@ -487,6 +602,37 @@ fn prewarm_epoch(deadline: Instant, now: Instant) -> UpdateDeadline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_ready_tokens_publish_and_cross_machine_eviction_clears_origin() {
+        let targets = rt_sched::WarmTargets::new();
+        rt_sched::set_machine_rank(Some(4));
+        let pool = ReadyPool::new(targets.clone());
+        let key = rt_sched::WarmKey {
+            service: ServiceId::from_u128(7),
+            key: PreparedKey {
+                kind: rt_types::RuntimeKind::Wasm,
+                digest: rt_types::Digest::of(b"ready"),
+                engine_fp: 0,
+            },
+        };
+        let slots = IdleSlots::new(2);
+        let mut token = slots.try_acquire().unwrap();
+        assert_eq!(targets.ready_count(key), 0, "pending slots are not ready");
+        rt_sched::set_machine_rank(Some(4));
+        token.mark_ready(&pool, key);
+        rt_sched::set_machine_rank(None);
+        assert_eq!(targets.ready_count(key), 1);
+        targets.clear_ready_rank(4);
+        pool.refresh();
+        assert_eq!(
+            targets.ready_count(key),
+            0,
+            "rebound pool cannot republish old instances"
+        );
+        std::thread::spawn(move || drop(token)).join().unwrap();
+        assert_eq!(targets.ready_count(key), 0);
+    }
 
     #[test]
     fn backoff_doubles_from_one_second_up_to_thirty() {

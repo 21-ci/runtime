@@ -58,6 +58,11 @@ impl PlanPolicy {
     }
 
     /// Storage the tenant used at the last scan.
+    /// Bytes on disk over all tenants, from the last scan.
+    pub fn storage_total(&self) -> u64 {
+        self.storage.iter().map(|e| *e.value()).sum()
+    }
+
     pub fn storage_used(&self, tenant: TenantId) -> u64 {
         self.storage.get(&tenant).map_or(0, |v| *v)
     }
@@ -99,6 +104,10 @@ impl TenantPolicy for PlanPolicy {
     fn storage_bytes_left(&self, tenant: TenantId) -> Option<u64> {
         let limit = self.plans.plan_arc(tenant).storage_mb.saturating_mul(MIB);
         Some(limit.saturating_sub(self.storage_used(tenant)))
+    }
+
+    fn egress_tcp_ports(&self, tenant: TenantId) -> Vec<u16> {
+        self.plans.plan_arc(tenant).egress_tcp_ports.clone()
     }
 
     fn record_egress(&self, tenant: TenantId, service: ServiceId, bytes: u64) {
@@ -189,6 +198,7 @@ mod tests {
             project: rt_types::default_project(),
             config: rt_types::ServiceConfig::default(),
             live_version: None,
+            public_block: None,
             etag: rt_types::Etag(1),
             created_at_ms: 0,
             updated_at_ms: 0,
@@ -243,6 +253,7 @@ mod tests {
             project: rt_types::default_project(),
             config: rt_types::ServiceConfig::default(),
             live_version: None,
+            public_block: None,
             etag: rt_types::Etag(1),
             created_at_ms: 0,
             updated_at_ms: 0,

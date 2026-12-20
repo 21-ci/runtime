@@ -20,6 +20,9 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Workspace feature unification enables both rustls providers, so none can be auto-detected: pick ring.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     rt_obs::init_tracing(&rt_obs::TracingOptions::default())?;
 
     let opts = LoadOptions {
@@ -61,6 +64,14 @@ async fn main() -> anyhow::Result<()> {
             server.shutdown().await;
         }
         Command::Openapi => unreachable!("handled above"),
+        Command::Telemetry {
+            action: rt_server::cli::TelemetryCommand::Show,
+        } => {
+            println!("{}", rt_server::telemetry::show(&loaded.config).await?);
+        }
+        Command::Backup { action } => {
+            std::process::exit(rt_server::backup::run_offline(&action, &loaded.config, &loaded.secrets));
+        }
         Command::Secrets {
             action: rt_server::SecretsCommand::Reseal,
         } => {

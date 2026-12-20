@@ -31,15 +31,19 @@ rt-obs.workspace = true
 rt-sec.workspace = true
 rt-sched.workspace = true
 rt-store.workspace = true
+rt-cluster.workspace = true
 rt-cache.workspace = true
 rt-host.workspace = true
 rt-build.workspace = true
+rt-backup.workspace = true
 rt-exec-deno.workspace = true
 rt-exec-wasm.workspace = true
 rt-triggers.workspace = true
 rt-api.workspace = true
+rt-tls.workspace = true
 clap.workspace = true
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal", "fs", "io-util"] }
+tempfile.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -60,14 +64,26 @@ http.workspace = true
 rand.workspace = true
 hex.workspace = true
 url.workspace = true
+reqwest.workspace = true
 axum.workspace = true
+tower.workspace = true
+hyper.workspace = true
+hyper-util = { workspace = true, features = ["server-graceful"] }
+tokio-rustls.workspace = true
+rustls.workspace = true
 libc.workspace = true
+base64.workspace = true
 
 [dev-dependencies]
 rt-testkit.workspace = true
 tokio-tungstenite = { workspace = true, features = ["connect"] }
 base64.workspace = true
-reqwest.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 zip.workspace = true
+tar.workspace = true
+zstd.workspace = true
+rusqlite.workspace = true
+sha2.workspace = true
+flate2.workspace = true
+rcgen.workspace = true

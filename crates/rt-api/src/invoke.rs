@@ -34,6 +34,8 @@ use crate::state::ApiState;
 /// `/s/{slug}` and `/s/{slug}/{*rest}` plus a host-based fallback. `listener` is `Public` or
 /// `Internal` (the internal listener trusts the peer and honors `x-rt-invoker`).
 pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
+    // One `Arc` clone per request instead of a ~45-field `ApiState` clone per extractor (shared-line atomics).
+    let state = Arc::new(state);
     let metrics = state.metrics.clone();
     let label = if listener == Listener::Internal {
         "internal"
@@ -44,6 +46,11 @@ pub fn invoke_router(state: ApiState, listener: Listener) -> Router {
         .route("/s/{slug}", any(invoke))
         .route("/s/{slug}/{*rest}", any(invoke))
         .fallback(invoke)
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::cluster::invoke_gate,
+        ))
+        // Placement resolution in the gate needs the listener before entering the handler.
         .layer(Extension(listener))
         .with_state(state);
     with_http_metrics(router, metrics, label)
@@ -63,10 +70,15 @@ async fn count_response(
     next: Next,
 ) -> Response {
     let resp = next.run(req).await;
-    let class = format!("{}xx", resp.status().as_u16() / 100);
-    m.http_requests_total
-        .with_label_values(&[listener, class.as_str()])
-        .inc();
+    let class = match resp.status().as_u16() / 100 {
+        1 => "1xx",
+        2 => "2xx",
+        3 => "3xx",
+        4 => "4xx",
+        5 => "5xx",
+        _ => "other",
+    };
+    m.http_requests_total.with_label_values(&[listener, class]).inc();
     resp
 }
 
@@ -289,6 +301,7 @@ fn quota_response(e: &QuotaError) -> Response {
     match e {
         QuotaError::RateLimited { retry_after } => limited(429, "rate_limited", *retry_after),
         QuotaError::InvocationsPerDay { retry_after } => limited(429, "quota_exceeded", *retry_after),
+        QuotaError::CpuPerDay { retry_after } => limited(429, "cpu_quota", *retry_after),
         QuotaError::Exceeded { .. } => plain_error(429, "quota_exceeded"),
         _ => plain_error(429, "rate_limited"),
     }
@@ -315,6 +328,166 @@ fn limited_body(body: AxBody, limit: u64) -> Body {
         Err(e) => Err(BodyError::Io(e.to_string())),
     });
     Body::from_stream(stream)
+}
+
+/// `Idempotency-Key` of an async request.
+const IDEMPOTENCY_KEY: &str = "idempotency-key";
+/// Largest body an async request may carry (also bounded by the service's max body).
+const ASYNC_BODY_MAX: u64 = 1024 * 1024;
+
+/// How a request asks to run (docs/api.md "Async invocation").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AsyncMode {
+    /// Run now and answer (no header, or `X-Rt-Invocation-Type: RequestResponse`).
+    Sync,
+    /// `Prefer: respond-async`: async when the service allows it, else sync.
+    Preferred,
+    /// `X-Rt-Invocation-Type: Event`: async or refused.
+    Required,
+}
+
+/// The mode the raw request headers ask for; `Err` = an unknown `X-Rt-Invocation-Type`.
+fn async_mode(h: &HeaderMap) -> Result<AsyncMode, ()> {
+    if let Some(v) = h.get("x-rt-invocation-type") {
+        let v = v.to_str().map_err(|_| ())?.trim();
+        if v.eq_ignore_ascii_case("event") {
+            return Ok(AsyncMode::Required);
+        }
+        if v.eq_ignore_ascii_case("requestresponse") {
+            return Ok(AsyncMode::Sync);
+        }
+        return Err(());
+    }
+    let preferred = h
+        .get_all(header::HeaderName::from_static("prefer"))
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|p| {
+            let token = p.split(';').next().unwrap_or("");
+            let name = token.split('=').next().unwrap_or("").trim();
+            name.eq_ignore_ascii_case("respond-async")
+        });
+    Ok(if preferred {
+        AsyncMode::Preferred
+    } else {
+        AsyncMode::Sync
+    })
+}
+
+/// 1..=255 visible ASCII characters.
+fn valid_idempotency_key(k: &str) -> bool {
+    (1..=255).contains(&k.len()) && k.bytes().all(|b| (0x21..=0x7e).contains(&b))
+}
+
+/// Lowercase hex sha256 of `method \n uri \n body`: what an idempotency key is bound to.
+fn request_hash(method: &str, uri: &str, body: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    let mut h = Sha256::new();
+    h.update(method.as_bytes());
+    h.update(b"\n");
+    h.update(uri.as_bytes());
+    h.update(b"\n");
+    h.update(body);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What the accept branch needs besides the request.
+struct AsyncAccept {
+    tenant: rt_types::TenantId,
+    service: rt_types::ServiceId,
+    max_attempts: u16,
+    max_age: std::time::Duration,
+    idempotency_key: Option<String>,
+    preferred: bool,
+    cap: u64,
+}
+
+/// Persist the request (headers and body sealed) for the async engine and answer `202`.
+/// Method, URI and the JSON `[[name, value]]` headers of an HTTP payload.
+fn stored_request(payload: &rt_types::Payload) -> Option<(String, String, Vec<u8>)> {
+    let rt_types::Payload::Http(r) = payload else {
+        return None;
+    };
+    // The headers are already hygiene-processed; runtime invocation headers are the engine's.
+    let headers: Vec<(&str, String)> = r
+        .headers
+        .iter()
+        .filter(|(n, _)| !n.as_str().starts_with("x-rt-invocation-"))
+        .map(|(n, v)| (n.as_str(), String::from_utf8_lossy(v.as_bytes()).into_owned()))
+        .collect();
+    let json = serde_json::to_vec(&headers).ok()?;
+    Some((r.method.as_str().to_string(), r.uri.to_string(), json))
+}
+
+async fn accept_async(s: &ApiState, a: AsyncAccept, request: (String, String, Vec<u8>), body: AxBody) -> Response {
+    let (method, uri, headers_json) = request;
+    let Ok(bytes) = axum::body::to_bytes(body, usize::try_from(a.cap).unwrap_or(usize::MAX)).await else {
+        return plain_error(413, "too_large");
+    };
+    let id = rt_types::InvocationId::new();
+    let aad = |part| rt_types::events::invocation_aad(a.service, id, part);
+    let new = rt_store::queue::NewInvocation {
+        id,
+        service: a.service,
+        request_hash: request_hash(&method, &uri, &bytes),
+        method,
+        uri,
+        sealed_headers: s.secrets.seal(&aad(b'h'), &headers_json).to_bytes(),
+        sealed_body: s.secrets.seal(&aad(b'b'), &bytes).to_bytes(),
+        body_bytes: bytes.len() as u64,
+        max_age: a.max_age,
+        max_attempts: a.max_attempts,
+        idempotency_key: a.idempotency_key,
+    };
+    let plan = s.plans.plan_arc(a.tenant);
+    let limits = rt_store::queue::AcceptLimits {
+        tenant: Some(a.tenant),
+        max_pending: plan.max_async_pending,
+        // The tenant's async backlog (pending + failed, sealed bytes) gets its own `storage_mb`.
+        max_tenant_bytes: plan.storage_mb.saturating_mul(1024 * 1024),
+    };
+    let (id, state, replay) = match s.invocations.accept_with(new, limits).await {
+        Ok(rt_store::queue::Accepted::New(id)) => {
+            s.node.notify(crate::state::ControlEvent::AsyncAccepted(a.service));
+            (id, rt_store::queue::InvocationState::Pending, false)
+        }
+        Ok(rt_store::queue::Accepted::Replay { id, state }) => (id, state, true),
+        Err(rt_store::StoreError::Conflict("async_backlog_full")) => {
+            return limited(429, "async_backlog_full", std::time::Duration::from_secs(1))
+        }
+        Err(rt_store::StoreError::Conflict("idempotency_mismatch")) => return plain_error(409, "idempotency_mismatch"),
+        Err(e) => {
+            tracing::warn!(error = %e, "async: accept failed");
+            return plain_error(503, "unavailable");
+        }
+    };
+    accepted_response(id, state.as_str(), a.preferred, replay)
+}
+
+/// `202 {"id","state"}` with `x-rt-invocation-id` (+ `preference-applied`, replay marker).
+fn accepted_response(id: rt_types::InvocationId, state: &str, preferred: bool, replay: bool) -> Response {
+    let body = serde_json::json!({"id": id.to_string(), "state": state}).to_string();
+    let mut resp = Response::new(AxBody::from(body));
+    *resp.status_mut() = StatusCode::ACCEPTED;
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    if let Ok(v) = HeaderValue::from_str(&id.to_string()) {
+        h.insert(HeaderName::from_static("x-rt-invocation-id"), v);
+    }
+    if preferred {
+        h.insert(
+            HeaderName::from_static("preference-applied"),
+            HeaderValue::from_static("respond-async"),
+        );
+    }
+    if replay {
+        h.insert(
+            HeaderName::from_static("x-rt-idempotent-replay"),
+            HeaderValue::from_static("true"),
+        );
+    }
+    resp
 }
 
 /// `Sec-WebSocket-Protocol` values of a request, in order.
@@ -367,11 +540,18 @@ fn switching(key: &HeaderValue, protocol: Option<&str>) -> Response {
     resp
 }
 
-async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listener>, req: Request<AxBody>) -> Response {
+async fn invoke(
+    State(s): State<Arc<ApiState>>,
+    Extension(listener): Extension<Listener>,
+    req: Request<AxBody>,
+) -> Response {
     let (mut parts, body) = req.into_parts();
     crate::auth::seed_peer(&mut parts, &s);
     let internal = listener == Listener::Internal;
     let upgrade = rt_triggers::is_upgrade_request(&parts.method, &parts.headers);
+    // Read before header hygiene: `x-rt-invocation-type` is a client `x-rt-*` header and goes.
+    let mode = async_mode(&parts.headers);
+    let idempotency_key = parts.headers.get(IDEMPOTENCY_KEY).cloned();
 
     // 1. route
     let host = parts
@@ -381,15 +561,43 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         .map(str::to_string)
         .or_else(|| parts.uri.authority().map(|a| a.to_string()))
         .unwrap_or_default();
-    let Some(route) = s.routes.resolve(listener, &host, parts.uri.path()) else {
+    // A host with `redirect_to` (a redirect-only or `redirect_from` host) answers 308 before routing.
+    let host_name = host
+        .rsplit_once(':')
+        .filter(|(_, p)| p.bytes().all(|b| b.is_ascii_digit()))
+        .map_or(host.as_str(), |(h, _)| h);
+    let route = s.routes.resolve(listener, &host, parts.uri.path());
+    if route.as_ref().is_none_or(|r| r.base_path.is_empty()) && !host_name.is_empty() {
+        if let Some(to) = s.assets.host_redirect(&host_name.to_ascii_lowercase()).await {
+            let scheme = match parts.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+                Some("https") => "https",
+                _ => "http",
+            };
+            return crate::assets_serve::host_redirect_response(&to, scheme, parts.uri.path(), parts.uri.query());
+        }
+    }
+    let Some(route) = route else {
         return plain_error(404, "not_found");
     };
     let entry = route.entry.clone();
-    if !entry.triggers.http {
-        return plain_error(404, "not_found");
+    // A blocked service refuses all public ingress (vulnerability auto-lock), key-protected
+    // services included: a vulnerable dependency is reachable by any caller. The internal
+    // listener (cron, queue, stream, control plane) is never blocked.
+    if !internal
+        && s.service_table
+            .load()
+            .get(&entry.service)
+            .is_some_and(|svc| svc.public_block.is_some())
+    {
+        return limited(503, "service_blocked", std::time::Duration::from_secs(300));
     }
-    // The tenant's plan may not allow HTTP at all (B5.3, SEC-37); the plan cache is in memory.
-    if !s.plans.plan_arc(entry.tenant).allows_trigger(TriggerKind::Http) {
+    if !entry.triggers.http {
+        // No handler: only static assets can answer (after access and ingress checks below).
+        if upgrade {
+            return plain_error(404, "not_found");
+        }
+    } else if !s.plans.plan_arc(entry.tenant).allows_trigger(TriggerKind::Http) {
+        // The tenant's plan may not allow HTTP at all (B5.3, SEC-37); the plan cache is in memory.
         return plain_error(403, "trigger_not_allowed");
     }
     // A WebSocket upgrade (docs/handlers.md "WebSockets"): the service and the plan must allow
@@ -482,6 +690,30 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
                 return plain_error(403, "forbidden");
             }
         }
+        // Per-path rules first, so a flood of one path does not spend the whole service's budget.
+        // A service without rules pays this one branch.
+        if !rules.rate_rules.is_empty() {
+            let verdict = s.ingress.rate_rules.check(
+                &s.clock,
+                entry.service,
+                &rules.rate_rules,
+                parts.method.as_str(),
+                &route.path,
+                client,
+                || rt_triggers::rate_rules::RateCaps::resolve(cfg.ingress.rate_keys_max, s.mem.budget_bytes()),
+            );
+            match verdict {
+                rt_triggers::rate_rules::RateVerdict::Allow => {}
+                rt_triggers::rate_rules::RateVerdict::Malformed => return plain_error(400, "bad_request"),
+                rt_triggers::rate_rules::RateVerdict::Limited { rule, retry_after } => {
+                    s.metrics
+                        .ingress_rate_limited_total
+                        .with_label_values(&[rule.to_string().as_str()])
+                        .inc();
+                    return limited(429, "rate_limited", retry_after);
+                }
+            }
+        }
         if rules.rate_limit.rps > 0 {
             let bucket = s.buckets.bucket(
                 &s.clock,
@@ -495,6 +727,45 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         }
     }
 
+    // Static assets (spec §4.3): redirects, files, 404 pages. A request they do not take falls
+    // through to the handler, or to 404 when the service has no HTTP trigger.
+    if !upgrade {
+        match crate::assets_serve::serve(
+            &s.assets,
+            &entry,
+            &route.path,
+            &route.base_path,
+            parts.uri.query(),
+            &parts.method,
+            &parts.headers,
+        )
+        .await
+        {
+            crate::assets_serve::Served::Response(r) => return r,
+            crate::assets_serve::Served::Handler => {}
+        }
+    }
+    if !entry.triggers.http {
+        return plain_error(404, "not_found");
+    }
+
+    // An unknown `X-Rt-Invocation-Type` is refused (before the quota token) only where async is
+    // on; a service without async ignores the header as it always did.
+    let mode = match mode {
+        Ok(m) => m,
+        Err(()) => {
+            let async_on = s
+                .service_table
+                .load()
+                .get(&entry.service)
+                .is_some_and(|v| v.config.async_invoke.enabled());
+            if async_on {
+                return plain_error(400, "bad_request");
+            }
+            AsyncMode::Sync
+        }
+    };
+
     // 4. quotas (tenant RPS bucket, invocations per day)
     if let Err(e) = s.quotas.check(entry.tenant, QuotaOp::Invoke) {
         return quota_response(&e);
@@ -503,6 +774,10 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
     // 5. header hygiene
     let mut headers = guest_headers(&parts.headers, internal, strip_authorization, &route.base_path, client);
     keep_guest_authorization(&mut headers, |v| is_key_bearer(v) || is_root_bearer(v, &*s.auth));
+    // The guest sees the public host (its `req.url` and `Host`), not a placeholder.
+    if let Ok(v) = HeaderValue::from_str(&host) {
+        headers.insert(header::HOST, v);
+    }
     if upgrade {
         // The guest decides on the upgrade: it must see that one was offered.
         headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -544,14 +819,53 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         return route_stale();
     };
     let limit = spec.limits.max_request_body_bytes;
-    if let Some(len) = parts
+    let content_length = parts
         .headers
         .get(header::CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-    {
-        if len > limit {
-            return plain_error(413, "too_large");
+        .and_then(|v| v.parse::<u64>().ok());
+    if content_length.is_some_and(|len| len > limit) {
+        return plain_error(413, "too_large");
+    }
+    if mode != AsyncMode::Sync {
+        let svc = s.service_table.load().get(&entry.service).cloned();
+        let allowed = !upgrade
+            && spec.object.is_none()
+            && svc
+                .as_ref()
+                .is_some_and(|v| v.config.async_invoke.enabled() && !v.config.durable);
+        let cap = limit.min(ASYNC_BODY_MAX);
+        let known_over = content_length.is_some_and(|len| len > cap);
+        match (mode, allowed, known_over) {
+            (AsyncMode::Required, false, _) => return plain_error(403, "async_not_allowed"),
+            (AsyncMode::Required, true, true) => return plain_error(413, "too_large"),
+            (_, true, false) => {
+                let Some(svc) = svc else { return route_stale() };
+                let key = match idempotency_key
+                    .as_ref()
+                    .map(|v| v.to_str().ok().filter(|k| valid_idempotency_key(k)))
+                {
+                    None => None,
+                    Some(Some(k)) => Some(k.to_string()),
+                    Some(None) => return plain_error(400, "bad_request"),
+                };
+                let accept = AsyncAccept {
+                    tenant: entry.tenant,
+                    service: entry.service,
+                    max_attempts: svc.config.async_invoke.max_attempts(),
+                    max_age: svc.config.async_invoke.max_event_age(),
+                    idempotency_key: key,
+                    preferred: mode == AsyncMode::Preferred,
+                    cap,
+                };
+                let Some(request) = stored_request(&spec.payload) else {
+                    return route_stale();
+                };
+                drop(spec);
+                return accept_async(&s, accept, request, body).await;
+            }
+            // `Prefer` is only a preference: not possible here, so the request runs now.
+            _ => {}
         }
     }
     if let rt_types::Payload::Http(r) = &mut spec.payload {
@@ -579,6 +893,8 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
         None => None,
     };
 
+    // Capture before admission can finish: upgrade ownership must not leave a false drain gap.
+    let upgrade_lifetime = upgrade.then(|| rt_obs::ActiveStreamGuard::new(entry.service));
     // 7. submit and wait
     let mut handle = match s.scheduler.submit(spec) {
         Ok(h) => h,
@@ -610,6 +926,9 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
     }
     let capacity = matches!(&outcome, Outcome::Rejected(r) if r.retry_after().is_some());
     let mut outcome = outcome;
+    if let Outcome::Ok(reply) = &mut outcome {
+        reply.timings.merge_scheduler(&timings);
+    }
     // An accept ticket travels in the response head; it never reaches the client.
     let ticket = match &mut outcome {
         Outcome::Ok(reply) => reply
@@ -630,9 +949,20 @@ async fn invoke(State(s): State<ApiState>, Extension(listener): Extension<Listen
             hold,
             client,
             task,
+            upgrade_lifetime,
         );
     }
     let mut resp = outcome_response(outcome, task, entry.version);
+    if s.service_table
+        .load()
+        .get(&entry.service)
+        .is_some_and(|svc| svc.config.scratch.is_some())
+    {
+        resp.headers_mut().insert(
+            HeaderName::from_static("x-robots-tag"),
+            HeaderValue::from_static("noindex"),
+        );
+    }
     if capacity {
         if let Ok(v) = HeaderValue::from_str(&retry_after_secs(s.scheduler.retry_after_hint()).max(1).to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, v);
@@ -653,6 +983,7 @@ fn finish_upgrade(
     hold: Option<crate::serve::ConnHold>,
     client: Option<IpAddr>,
     task: TaskId,
+    upgrade_lifetime: Option<rt_obs::ActiveStreamGuard>,
 ) -> Response {
     let is_101 = matches!(&outcome, Outcome::Ok(reply) if reply.status == StatusCode::SWITCHING_PROTOCOLS);
     let (Some(ticket), true) = (ticket.clone(), is_101) else {
@@ -680,7 +1011,12 @@ fn finish_upgrade(
     let remote = client.map(|ip| ip.to_string());
     tokio::spawn(async move {
         match on_upgrade.await {
-            Ok(upgraded) => hub.bind_io(claim, hyper_util::rt::TokioIo::new(upgraded), remote, Box::new(hold)),
+            Ok(upgraded) => hub.bind_io(
+                claim,
+                hyper_util::rt::TokioIo::new(upgraded),
+                remote,
+                Box::new((hold, upgrade_lifetime)),
+            ),
             Err(e) => tracing::debug!(error = %e, "websocket upgrade failed before the socket connected"),
         }
     });
@@ -1061,4 +1397,77 @@ mod tests {
             "still never reaches the guest"
         );
     }
+
+    /// `Prefer: respond-async` is found in any `Prefer` value and list, any case, with
+    /// parameters; `X-Rt-Invocation-Type` wins and takes only `Event` / `RequestResponse`.
+    #[test]
+    fn ac_async_api_01_async_mode_reads_prefer_and_invocation_type() {
+        let m = |pairs: &[(&str, &str)]| async_mode(&client_headers(pairs));
+        assert_eq!(m(&[]), Ok(AsyncMode::Sync));
+        assert_eq!(m(&[("prefer", "respond-async")]), Ok(AsyncMode::Preferred));
+        assert_eq!(
+            m(&[("prefer", "return=minimal, Respond-Async; wait=5")]),
+            Ok(AsyncMode::Preferred)
+        );
+        assert_eq!(
+            m(&[("prefer", "wait=5"), ("prefer", "RESPOND-ASYNC")]),
+            Ok(AsyncMode::Preferred)
+        );
+        assert_eq!(m(&[("prefer", "respond-asynchronously")]), Ok(AsyncMode::Sync));
+        assert_eq!(m(&[("x-rt-invocation-type", "Event")]), Ok(AsyncMode::Required));
+        assert_eq!(m(&[("x-rt-invocation-type", "event")]), Ok(AsyncMode::Required));
+        assert_eq!(
+            m(&[("x-rt-invocation-type", "RequestResponse"), ("prefer", "respond-async")]),
+            Ok(AsyncMode::Sync)
+        );
+        assert_eq!(m(&[("x-rt-invocation-type", "DryRun")]), Err(()));
+    }
+
+    /// Idempotency keys are 1..=255 visible ASCII characters.
+    #[test]
+    fn ac_async_api_02_idempotency_key_validation() {
+        assert!(valid_idempotency_key("order-42"));
+        assert!(valid_idempotency_key(&"k".repeat(255)));
+        assert!(!valid_idempotency_key(""));
+        assert!(!valid_idempotency_key(&"k".repeat(256)));
+        assert!(!valid_idempotency_key("has space"));
+        assert!(!valid_idempotency_key("tab\there"));
+        assert!(!valid_idempotency_key("caf\u{e9}"));
+    }
+
+    /// The request hash is a stable lowercase sha256 over method, URI and body.
+    #[test]
+    fn ac_async_api_03_request_hash_is_stable() {
+        let a = request_hash("POST", "/hook?x=1", b"{}");
+        assert_eq!(a, request_hash("POST", "/hook?x=1", b"{}"));
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+        assert_ne!(a, request_hash("PUT", "/hook?x=1", b"{}"));
+        assert_ne!(a, request_hash("POST", "/hook", b"{}"));
+        assert_ne!(a, request_hash("POST", "/hook?x=1", b"{ }"));
+        // sha256("GET\n/\n")
+        assert_eq!(
+            request_hash("GET", "/", b""),
+            "139fb16fdd19069e75f6f3dd0e619a89fb157dab65e8722c66e6b3fd43f7900c"
+        );
+    }
+
+    /// The `202` names the record and says which preference was applied.
+    #[test]
+    fn ac_async_api_04_accepted_response_headers() {
+        let id = rt_types::InvocationId::new();
+        let r = accepted_response(id, "pending", true, true);
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let h = r.headers();
+        assert_eq!(get(h, "x-rt-invocation-id"), Some(id.to_string().as_str()));
+        assert_eq!(get(h, "preference-applied"), Some("respond-async"));
+        assert_eq!(get(h, "x-rt-idempotent-replay"), Some("true"));
+        let r = accepted_response(id, "pending", false, false);
+        assert!(r.headers().get("preference-applied").is_none());
+        assert!(r.headers().get("x-rt-idempotent-replay").is_none());
+    }
 }
+
+#[cfg(test)]
+#[path = "invoke_rate_tests.rs"]
+mod rate_tests;

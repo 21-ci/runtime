@@ -54,6 +54,7 @@ const {
   Proxy,
   ReflectApply,
   RegExpPrototypeTest,
+  FunctionPrototypeBind,
   FunctionPrototypeToString,
   SafeSet,
   SafeWeakMap,
@@ -62,6 +63,8 @@ const {
   SetPrototypeHas,
   StringFromCharCode,
   StringPrototypeCharCodeAt,
+  StringPrototypeSlice,
+  StringPrototypeSplit,
   StringPrototypeStartsWith,
   StringPrototypeToLowerCase,
   StringPrototypeTrim,
@@ -114,6 +117,11 @@ const {
   op_rt_blob_delete,
   op_rt_blob_list,
   op_rt_enqueue,
+  op_rt_pubsub_publish,
+  op_rt_pubsub_request,
+  op_rt_stream_append,
+  op_rt_stream_read,
+  op_rt_stream_info,
   op_rt_lock_acquire,
   op_rt_lock_release,
   op_rt_schedule_after,
@@ -123,6 +131,7 @@ const {
   op_rt_call,
   op_rt_sdk_invoke,
   op_rt_platform_fetch,
+  op_rt_assets_get,
   op_rt_wasm_track,
   op_rt_mem_admit,
   op_rt_ws_accept,
@@ -152,6 +161,12 @@ const {
   op_rt_ws_client_send,
   op_rt_ws_client_recv,
   op_rt_ws_client_close,
+  op_rt_tcp_connect,
+  op_rt_tcp_read,
+  op_rt_tcp_write,
+  op_rt_tcp_start_tls,
+  op_rt_tcp_shutdown,
+  op_rt_tcp_close,
 } = ops;
 
 const loadExtScript = core.loadExtScript;
@@ -190,7 +205,7 @@ const cryptoMod = loadExtScript("ext:deno_crypto/00_crypto.js");
 const { Request } = requestMod;
 const { Response } = responseMod;
 const { Headers } = headersMod;
-const { ReadableStream } = streams;
+const { ReadableStream, WritableStream } = streams;
 
 function defineGlobal(name, value) {
   ObjectDefineProperty(globalThis, name, {
@@ -437,8 +452,14 @@ defineGlobal("fetch", rtFetch);
 // std:kv
 // ---------------------------------------------------------------------------------------------
 
-const textEncoder = new encoding.TextEncoder();
-const textDecoder = new encoding.TextDecoder();
+// Bound to the original prototype methods: guests can replace `TextEncoder.prototype.encode` /
+// `TextDecoder.prototype.decode`, and the runtime's own wire encoding must not follow them.
+const textEncoder = ObjectFreeze({
+  encode: FunctionPrototypeBind(encoding.TextEncoder.prototype.encode, new encoding.TextEncoder()),
+});
+const textDecoder = ObjectFreeze({
+  decode: FunctionPrototypeBind(encoding.TextDecoder.prototype.decode, new encoding.TextDecoder()),
+});
 
 function encodeValue(value) {
   if (value instanceof Uint8Array) {
@@ -876,6 +897,300 @@ async function enqueue(service, body, opts) {
   return { id };
 }
 
+// ---------------------------------------------------------------------------------------------
+// std:pubsub / std:stream. The bounds mirror rt_types::events (the host checks them again).
+// ---------------------------------------------------------------------------------------------
+
+const EVENT_BODY_MAX_BYTES = 1024 * 1024;
+const EVENT_HEADERS_MAX = 32;
+const EVENT_HEADERS_MAX_BYTES = 16 * 1024;
+const EVENT_HEADER_VALUE_MAX = 4096;
+const SUBJECT_MAX_BYTES = 256;
+const SUBJECT_MAX_TOKENS = 16;
+const TOPIC_NAME_MAX = 63;
+const STREAM_KEY_MAX_BYTES = 256;
+const DEDUP_ID_MAX_BYTES = 128;
+const APPEND_BATCH_MAX = 100;
+const APPEND_BATCH_MAX_BYTES = 4 * 1024 * 1024;
+const READ_LIMIT_MAX = 100;
+const PARTITIONS_HARD_MAX = 16;
+const SUBJECT_TOKEN_RE = /^[A-Za-z0-9_-]+$/;
+const TOPIC_NAME_RE = /^[a-z0-9][a-z0-9._-]*$/;
+const HEADER_NAME_RE = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const HEADER_VALUE_BAD_RE = /[\r\n\0]/;
+const STREAM_FAIL_AT_HEADER = "x-rt-stream-fail-at";
+
+function invalid() {
+  return coded(new Error("validation_failed"));
+}
+
+function tooLarge() {
+  return coded(new Error("too_large"));
+}
+
+function utf8Len(s) {
+  return textEncoder.encode(s).byteLength;
+}
+
+function eventBody(body) {
+  if (body instanceof Uint8Array) {
+    return body;
+  }
+  const text = JSONStringify(body);
+  return text === undefined ? new Uint8Array(0) : textEncoder.encode(text);
+}
+
+function checkEventBody(bytes) {
+  if (TypedArrayPrototypeGetByteLength(bytes) > EVENT_BODY_MAX_BYTES) {
+    throw tooLarge();
+  }
+  return bytes;
+}
+
+function eventOpts(opts) {
+  if (opts === undefined || opts === null) {
+    return { __proto__: null };
+  }
+  if (typeof opts !== "object") {
+    throw invalid();
+  }
+  return opts;
+}
+
+// `{name: value}` -> `[[name, value]]`, checked like `validate_headers`.
+function eventHeaders(h) {
+  if (h === undefined || h === null) {
+    return [];
+  }
+  if (typeof h !== "object" || ArrayIsArray(h)) {
+    throw invalid();
+  }
+  const out = [];
+  let bytes = 0;
+  for (const k of ObjectKeys(h)) {
+    const v = String(h[k]);
+    bytes += utf8Len(k) + utf8Len(v);
+    ArrayPrototypePush(out, [k, v]);
+  }
+  if (out.length > EVENT_HEADERS_MAX || bytes > EVENT_HEADERS_MAX_BYTES) {
+    throw tooLarge();
+  }
+  for (let i = 0; i < out.length; i++) {
+    const k = out[i][0];
+    const v = out[i][1];
+    if (!RegExpPrototypeTest(HEADER_NAME_RE, k) || StringPrototypeStartsWith(StringPrototypeToLowerCase(k), "x-rt-")) {
+      throw invalid();
+    }
+    if (utf8Len(v) > EVENT_HEADER_VALUE_MAX || RegExpPrototypeTest(HEADER_VALUE_BAD_RE, v)) {
+      throw invalid();
+    }
+  }
+  return out;
+}
+
+function checkSubject(subject) {
+  if (typeof subject !== "string" || subject === "" || utf8Len(subject) > SUBJECT_MAX_BYTES) {
+    throw invalid();
+  }
+  const tokens = StringPrototypeSplit(subject, ".");
+  if (tokens.length > SUBJECT_MAX_TOKENS || tokens[0] === "_rt") {
+    throw invalid();
+  }
+  for (let i = 0; i < tokens.length; i++) {
+    if (!RegExpPrototypeTest(SUBJECT_TOKEN_RE, tokens[i])) {
+      throw invalid();
+    }
+  }
+  return subject;
+}
+
+function checkTopic(topic) {
+  if (
+    typeof topic !== "string" ||
+    topic.length > TOPIC_NAME_MAX ||
+    !RegExpPrototypeTest(TOPIC_NAME_RE, topic) ||
+    StringPrototypeStartsWith(topic, "tpc_")
+  ) {
+    throw invalid();
+  }
+  return topic;
+}
+
+// `publish(subject, body, opts)` -> `{receivers, dropped}`.
+async function pubsubPublish(subject, body, opts) {
+  checkSubject(subject);
+  const o = eventOpts(opts);
+  const headers = eventHeaders(o.headers);
+  const bytes = checkEventBody(eventBody(body));
+  const r = await guard(op_rt_pubsub_publish({ __proto__: null, subject, headers }, bytes));
+  return { receivers: r.receivers, dropped: r.dropped };
+}
+
+// The reply of a request, decoded by its content type.
+function decodeReply(r) {
+  const body = r.body;
+  if (TypedArrayPrototypeGetByteLength(body) === 0) {
+    return undefined;
+  }
+  const ct = r.contentType === null || r.contentType === undefined ? "" : StringPrototypeToLowerCase(r.contentType);
+  if (StringPrototypeStartsWith(ct, "application/json")) {
+    return JSONParse(textDecoder.decode(body));
+  }
+  if (StringPrototypeStartsWith(ct, "text/")) {
+    return textDecoder.decode(body);
+  }
+  return body;
+}
+
+// `request(subject, body, opts)` -> the decoded reply.
+async function pubsubRequest(subject, body, opts) {
+  checkSubject(subject);
+  const o = eventOpts(opts);
+  const headers = eventHeaders(o.headers);
+  if (o.timeoutMs !== undefined && (typeof o.timeoutMs !== "number" || !NumberIsFinite(o.timeoutMs))) {
+    throw invalid();
+  }
+  const bytes = checkEventBody(eventBody(body));
+  const r = await guard(
+    op_rt_pubsub_request(
+      { __proto__: null, subject, headers, timeoutMs: o.timeoutMs === undefined ? null : o.timeoutMs },
+      bytes,
+    ),
+  );
+  return decodeReply(r);
+}
+
+// One record to append: its metadata and its body bytes.
+function appendRecord(body, opts) {
+  const o = eventOpts(opts);
+  let key = null;
+  if (o.key !== undefined && o.key !== null) {
+    key = String(o.key);
+    if (utf8Len(key) > STREAM_KEY_MAX_BYTES) {
+      throw invalid();
+    }
+  }
+  let dedupId = null;
+  if (o.dedupId !== undefined && o.dedupId !== null) {
+    dedupId = String(o.dedupId);
+    const n = utf8Len(dedupId);
+    if (n === 0 || n > DEDUP_ID_MAX_BYTES) {
+      throw invalid();
+    }
+  }
+  const headers = eventHeaders(o.headers);
+  const bytes = checkEventBody(eventBody(body));
+  return { meta: { __proto__: null, key, headers, dedupId, len: TypedArrayPrototypeGetByteLength(bytes) }, bytes };
+}
+
+async function appendRecords(topic, recs) {
+  let total = 0;
+  for (let i = 0; i < recs.length; i++) {
+    total += recs[i].bytes.byteLength;
+  }
+  if (total > APPEND_BATCH_MAX_BYTES) {
+    throw tooLarge();
+  }
+  const all = new Uint8Array(total);
+  let at = 0;
+  for (let i = 0; i < recs.length; i++) {
+    TypedArrayPrototypeSet(all, recs[i].bytes, at);
+    at += recs[i].bytes.byteLength;
+  }
+  const out = await guard(
+    op_rt_stream_append({ __proto__: null, topic, entries: ArrayPrototypeMap(recs, (r) => r.meta) }, all),
+  );
+  return ArrayPrototypeMap(out, (a) => ({ partition: a.partition, offset: a.offset, duplicate: a.duplicate }));
+}
+
+// `append(topic, body, opts)` -> `{partition, offset, duplicate}`.
+async function streamAppend(topic, body, opts) {
+  checkTopic(topic);
+  const out = await appendRecords(topic, [appendRecord(body, opts)]);
+  return out[0];
+}
+
+// `appendBatch(topic, records)`: 1..100 records, one transaction.
+async function streamAppendBatch(topic, records) {
+  checkTopic(topic);
+  if (!ArrayIsArray(records) || records.length === 0) {
+    throw invalid();
+  }
+  if (records.length > APPEND_BATCH_MAX) {
+    throw tooLarge();
+  }
+  const recs = ArrayPrototypeMap(records, (r) => {
+    if (r === null || typeof r !== "object") {
+      throw invalid();
+    }
+    return appendRecord(r.body, r);
+  });
+  return await appendRecords(topic, recs);
+}
+
+function wholeNumber(v) {
+  return typeof v === "number" && NumberIsSafeInteger(v) && v >= 0;
+}
+
+// `read(topic, opts)` -> `{records, next, end}`.
+async function streamRead(topic, opts) {
+  checkTopic(topic);
+  const o = eventOpts(opts);
+  let partition = null;
+  if (o.partition !== undefined && o.partition !== null) {
+    if (!wholeNumber(o.partition) || o.partition >= PARTITIONS_HARD_MAX) {
+      throw invalid();
+    }
+    partition = o.partition;
+  }
+  const hasFrom = o.from !== undefined && o.from !== null;
+  const hasTime = o.fromTime !== undefined && o.fromTime !== null;
+  if (hasFrom && hasTime) {
+    throw invalid();
+  }
+  let kind = "earliest";
+  let value = 0;
+  if (hasTime) {
+    if (!wholeNumber(o.fromTime)) {
+      throw invalid();
+    }
+    kind = "time";
+    value = o.fromTime;
+  } else if (hasFrom) {
+    if (o.from === "earliest" || o.from === "latest") {
+      kind = o.from;
+    } else if (wholeNumber(o.from)) {
+      kind = "offset";
+      value = o.from;
+    } else {
+      throw invalid();
+    }
+  }
+  let limit = READ_LIMIT_MAX;
+  if (o.limit !== undefined && o.limit !== null) {
+    if (!wholeNumber(o.limit) || o.limit < 1 || o.limit > READ_LIMIT_MAX) {
+      throw invalid();
+    }
+    limit = o.limit;
+  }
+  return await guard(op_rt_stream_read({ __proto__: null, topic, partition, kind, value, limit }));
+}
+
+// `info(topic)`.
+async function streamInfo(topic) {
+  checkTopic(topic);
+  return await guard(op_rt_stream_info(topic));
+}
+
+const pubsubApi = ObjectFreeze({ __proto__: null, publish: pubsubPublish, request: pubsubRequest });
+const streamApi = ObjectFreeze({
+  __proto__: null,
+  append: streamAppend,
+  appendBatch: streamAppendBatch,
+  read: streamRead,
+  info: streamInfo,
+});
+
 // `services.fetch(slug, request)` (and the legacy `call`): the callee answers any response. The paths
 // under `/__rt/` are the runtime's own (RPC below) and are not reachable this way.
 async function serviceFetch(slug, request, init) {
@@ -1226,6 +1541,34 @@ const platform = ObjectFreeze({
       ),
     );
     return toResponse(res);
+  },
+});
+
+// std:assets: the service version's own static assets.
+const assetsApi = ObjectFreeze({
+  __proto__: null,
+  async get(path) {
+    const r = await guard(op_rt_assets_get(String(path), true));
+    return r === null ? null : { path: r.path, contentType: r.contentType, size: r.data.length, bytes: r.data };
+  },
+  async fetch(request, init) {
+    const req = request instanceof Request && init === undefined ? request : new Request(request, init);
+    if (req.method !== "GET" && req.method !== "HEAD") {
+      return new Response("Method Not Allowed", { status: 405, headers: { allow: "GET, HEAD" } });
+    }
+    const url = new urlMod.URL(req.url);
+    let path;
+    try {
+      path = decodeURIComponent(url.pathname);
+    } catch (_) {
+      return new Response("Bad Request", { status: 400 });
+    }
+    const r = await guard(op_rt_assets_get(path, false));
+    if (r === null) {
+      return new Response("Not Found", { status: 404 });
+    }
+    const headers = { "content-type": r.contentType, "content-length": String(r.data.length) };
+    return new Response(req.method === "HEAD" ? null : r.data, { status: 200, headers });
   },
 });
 
@@ -1884,6 +2227,273 @@ for (const name of ["open", "message", "error", "close"]) {
 defineGlobal("WebSocket", RtWebSocket);
 
 // ---------------------------------------------------------------------------------------------
+// Outbound TCP: cloudflare:sockets / std:sockets/tcp `connect()` (docs/design/project-config.md 10)
+// ---------------------------------------------------------------------------------------------
+
+const TCP_CHUNK = 65536;
+
+function tcpTarget(address) {
+  let host;
+  let port;
+  if (typeof address === "string") {
+    const m = address.lastIndexOf(":");
+    if (m <= 0) {
+      throw new TypeError("connect: address is host:port");
+    }
+    host = StringPrototypeSlice(address, 0, m);
+    port = Number(StringPrototypeSlice(address, m + 1));
+  } else if (address !== null && typeof address === "object") {
+    host = address.hostname;
+    port = address.port;
+  } else {
+    throw new TypeError("connect: address is host:port or { hostname, port }");
+  }
+  if (typeof host !== "string" || host === "") {
+    throw new TypeError("connect: hostname is a non-empty string");
+  }
+  if (!NumberIsSafeInteger(port) || port < 1 || port > 65535) {
+    throw new TypeError("connect: port is 1-65535");
+  }
+  return { host, port };
+}
+
+function tcpBytes(chunk) {
+  if (chunk instanceof Uint8Array) {
+    return chunk;
+  }
+  if (ArrayBufferIsView(chunk)) {
+    return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+  }
+  if (chunk instanceof ArrayBuffer) {
+    return new Uint8Array(chunk);
+  }
+  throw new TypeError("a socket writes ArrayBuffer or ArrayBufferView chunks");
+}
+
+class RtTcpSocket {
+  #conn; // promise of { rid, remote, local }
+  #rid = -1;
+  #opened;
+  #closed;
+  #closeOk;
+  #closeFail;
+  #done = false;
+  #mode;
+  #host;
+  #allowHalfOpen;
+  #readable;
+  #writable;
+  #upgraded = false;
+  #readDone = false;
+  #writeDone = false;
+
+  constructor(host, mode, allowHalfOpen, conn) {
+    this.#host = host;
+    this.#mode = mode;
+    this.#allowHalfOpen = allowHalfOpen;
+    this.#conn = conn;
+    this.#closed = new Promise((ok, fail) => {
+      this.#closeOk = ok;
+      this.#closeFail = fail;
+    });
+    PromisePrototypeThen(this.#closed, undefined, () => {});
+    this.#opened = PromisePrototypeThen(
+      conn,
+      (r) => {
+        this.#rid = r.rid;
+        return ObjectFreeze({ __proto__: null, remoteAddress: r.remote, localAddress: r.local });
+      },
+      (e) => {
+        const err = coded(e);
+        this.#finish(err);
+        throw err;
+      },
+    );
+    // A failed connect is reported through `opened`/`closed` and the streams; never as an
+    // unhandled rejection of its own.
+    PromisePrototypeThen(this.#opened, undefined, () => {});
+    const self = this;
+    this.#readable = new ReadableStream(
+      {
+        async pull(controller) {
+          if (self.#upgraded) {
+            controller.error(new Error("socket_closed"));
+            return;
+          }
+          try {
+            await self.#opened;
+            const chunk = await op_rt_tcp_read(self.#rid, TCP_CHUNK);
+            if (TypedArrayPrototypeGetByteLength(chunk) === 0) {
+              self.#readDone = true;
+              controller.close();
+              if (!self.#allowHalfOpen) {
+                self.#shutdownAll();
+              } else if (self.#writeDone) {
+                self.#shutdownAll();
+              }
+              return;
+            }
+            controller.enqueue(chunk);
+          } catch (e) {
+            const err = coded(e);
+            controller.error(err);
+            self.#finish(err);
+          }
+        },
+        cancel() {
+          if (self.#upgraded) {
+            return undefined;
+          }
+          self.#readDone = true;
+          if (!self.#allowHalfOpen || self.#writeDone) {
+            return self.#shutdownAll();
+          }
+          return undefined;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    this.#writable = new WritableStream({
+      async write(chunk) {
+        if (self.#upgraded) {
+          throw new Error("socket_closed");
+        }
+        const bytes = tcpBytes(chunk);
+        try {
+          await self.#opened;
+          await op_rt_tcp_write(self.#rid, bytes);
+        } catch (e) {
+          const err = coded(e);
+          self.#finish(err);
+          throw err;
+        }
+      },
+      async close() {
+        if (self.#upgraded) {
+          return;
+        }
+        self.#writeDone = true;
+        try {
+          await self.#opened;
+          await op_rt_tcp_shutdown(self.#rid);
+        } catch (e) {
+          throw coded(e);
+        }
+        if (!self.#allowHalfOpen || self.#readDone) {
+          await self.#shutdownAll();
+        }
+      },
+      abort() {
+        if (self.#upgraded) {
+          return undefined;
+        }
+        return self.#shutdownAll();
+      },
+    });
+  }
+
+  get readable() {
+    return this.#readable;
+  }
+
+  get writable() {
+    return this.#writable;
+  }
+
+  get opened() {
+    return this.#opened;
+  }
+
+  get closed() {
+    return this.#closed;
+  }
+
+  get upgraded() {
+    return this.#upgraded;
+  }
+
+  get secureTransport() {
+    return this.#mode === "starttls" ? (this.#upgraded ? "on" : "starttls") : this.#mode;
+  }
+
+  #finish(err) {
+    if (this.#done) {
+      return;
+    }
+    this.#done = true;
+    if (err === undefined) {
+      this.#closeOk(undefined);
+    } else {
+      this.#closeFail(err);
+    }
+  }
+
+  async #shutdownAll() {
+    if (this.#done) {
+      return;
+    }
+    try {
+      await this.#opened;
+      await op_rt_tcp_close(this.#rid);
+    } catch (_) {
+      // already closed or never opened: `closed` reports it
+    }
+    this.#finish(undefined);
+  }
+
+  async close() {
+    if (this.#upgraded) {
+      return;
+    }
+    await this.#shutdownAll();
+  }
+
+  startTls() {
+    if (this.#mode !== "starttls") {
+      throw new TypeError('startTls() needs secureTransport: "starttls"');
+    }
+    if (this.#upgraded) {
+      throw new TypeError("startTls() was already called");
+    }
+    if (this.#readable.locked || this.#writable.locked) {
+      throw new TypeError("startTls(): release the reader and the writer first");
+    }
+    this.#upgraded = true;
+    const conn = PromisePrototypeThen(this.#conn, async (r) => {
+      await op_rt_tcp_start_tls(r.rid);
+      return r;
+    });
+    const next = new RtTcpSocket(this.#host, "on", this.#allowHalfOpen, conn);
+    // The old object is finished once the new one closes.
+    PromisePrototypeThen(
+      next.closed,
+      () => this.#finish(undefined),
+      (e) => this.#finish(e),
+    );
+    return next;
+  }
+}
+ObjectFreeze(RtTcpSocket.prototype);
+
+function tcpConnect(address, options) {
+  const { host, port } = tcpTarget(address);
+  let mode = "off";
+  let allowHalfOpen = false;
+  if (options !== undefined && options !== null) {
+    if (options.secureTransport !== undefined) {
+      mode = String(options.secureTransport);
+      if (mode !== "off" && mode !== "on" && mode !== "starttls") {
+        throw new TypeError('secureTransport is "off", "on" or "starttls"');
+      }
+    }
+    allowHalfOpen = options.allowHalfOpen === true;
+  }
+  return new RtTcpSocket(host, mode, allowHalfOpen, op_rt_tcp_connect(host, port, mode));
+}
+
+const tcpApi = ObjectFreeze({ __proto__: null, connect: tcpConnect });
+
+// ---------------------------------------------------------------------------------------------
 // Dispatch
 // ---------------------------------------------------------------------------------------------
 
@@ -1923,6 +2533,11 @@ function makeCtx(p, pending) {
                 : ObjectFreeze({ name: p.ctx.caller.sdk.name, version: p.ctx.caller.sdk.version }),
             environment: p.ctx.caller.environment,
           }),
+    // An async HTTP invocation only: its id and this delivery's attempt (1-based).
+    invocation:
+      p.ctx.invocation === null || p.ctx.invocation === undefined
+        ? undefined
+        : ObjectFreeze({ id: p.ctx.invocation.id, attempt: p.ctx.invocation.attempt }),
     deadline: p.ctx.deadline,
     // The object this task acts for (a socket event, an alarm, a request to a durable object).
     object: p.ctx.object === null || p.ctx.object === undefined ? undefined : ObjectFreeze({ name: p.ctx.object.name }),
@@ -1973,28 +2588,29 @@ async function pumpResponse(res) {
     op_rt_resp_end();
     return true;
   }
-  const headers = [];
-  for (const pair of res.headers) {
-    ArrayPrototypePush(headers, [pair[0], pair[1]]);
-  }
-  const cookies = res.headers.getSetCookie ? res.headers.getSetCookie() : [];
-  if (cookies.length > 1) {
-    for (let i = 0; i < headers.length; i++) {
-      if (headers[i][0] === "set-cookie") {
-        ArrayPrototypeSplice(headers, i, 1);
-        i--;
-      }
-    }
-    for (let i = 0; i < cookies.length; i++) {
-      ArrayPrototypePush(headers, ["set-cookie", cookies[i]]);
-    }
-  }
-  op_rt_respond(res.status, headers);
-  if (res.body === null) {
+  // The internal list already preserves separate Set-Cookie values. Iterating Headers
+  // normalizes/sorts it and allocates pairs that we would immediately copy again.
+  // This also materializes a lazy string body without creating a ReadableStream.
+  const inner = responseMod.toInnerResponseForDenoServe(res);
+  op_rt_respond(inner.status, responseMod.wireHeaderList(inner));
+  if (inner.body === null) {
     op_rt_resp_end();
     return true;
   }
-  const reader = res.body.getReader();
+  const body = inner.body;
+  if (body.streamOrStatic.consumed === false) {
+    try {
+      const value = body.consume();
+      const bytes = typeof value === "string" ? textEncoder.encode(value) : value;
+      await op_rt_resp_chunk(bytes);
+      op_rt_resp_end();
+      return true;
+    } catch (e) {
+      await op_rt_resp_abort(toErrorText(e));
+      return false;
+    }
+  }
+  const reader = body.stream.getReader();
   try {
     for (;;) {
       const r = await reader.read();
@@ -2009,7 +2625,7 @@ async function pumpResponse(res) {
     op_rt_resp_end();
     return true;
   } catch (e) {
-    op_rt_resp_abort(toErrorText(e));
+    await op_rt_resp_abort(toErrorText(e));
     try {
       await reader.cancel();
     } catch (_) {
@@ -2100,6 +2716,76 @@ async function handle(p, pending) {
     return await pumpResponse(checkResponse(res));
   }
 
+  if (trigger === "pubsub") {
+    if (isB && typeof def.pubsub === "function") {
+      const m = p.pubsub;
+      const msg = ObjectFreeze({
+        id: m.id,
+        subject: m.subject,
+        body: m.body,
+        headers: ObjectFreeze(m.headers),
+        replyable: m.replyable,
+        publishedAt: m.publishedAt,
+      });
+      const out = await def.pubsub(msg, ctx);
+      if (!m.replyable) {
+        return plainResponse(204);
+      }
+      return await pumpResponse(replyResponse(out));
+    }
+    if (fetchFn === null) {
+      throw new TypeError("handler has neither pubsub() nor fetch()");
+    }
+    const res = await fetchFn(syntheticRequest(p, "/__rt/pubsub", p.pubsub), ctx);
+    return await pumpResponse(checkResponse(res));
+  }
+
+  if (trigger === "stream") {
+    if (isB && typeof def.stream === "function") {
+      const b = p.stream;
+      const offsets = new SafeSet();
+      const messages = ArrayPrototypeMap(b.messages, (r) => {
+        SetPrototypeAdd(offsets, r.offset);
+        return ObjectFreeze({
+          partition: r.partition,
+          offset: r.offset,
+          key: r.key,
+          body: r.body,
+          headers: ObjectFreeze(r.headers),
+          timestamp: r.timestamp,
+        });
+      });
+      let failAt = null;
+      const batch = ObjectFreeze({
+        topic: b.topic,
+        group: b.group,
+        partition: b.partition,
+        attempt: b.attempt,
+        messages: ObjectFreeze(messages),
+        failAt(m) {
+          const off = typeof m === "number" ? m : m !== null && typeof m === "object" ? m.offset : undefined;
+          if (!SetPrototypeHas(offsets, off)) {
+            throw invalid();
+          }
+          if (failAt === null || off < failAt) {
+            failAt = off;
+          }
+        },
+      });
+      await def.stream(batch, ctx);
+      const headers = { __proto__: null };
+      if (failAt !== null) {
+        headers[STREAM_FAIL_AT_HEADER] = String(failAt);
+      }
+      return plainResponse(200, headers);
+    }
+    if (fetchFn === null) {
+      throw new TypeError("handler has neither stream() nor fetch()");
+    }
+    const res = await fetchFn(syntheticRequest(p, "/__rt/stream", p.stream), ctx);
+    return await pumpResponse(checkResponse(res));
+  }
+
   if (fetchFn === null) {
     throw new TypeError("module has no default handler");
   }
@@ -2109,6 +2795,24 @@ async function handle(p, pending) {
     await guard(op_rt_task_commit());
   }
   return await pumpResponse(res);
+}
+
+// The reply of a `pubsub()` handler to a request: undefined -> 204, a Response as is, bytes,
+// text or JSON.
+function replyResponse(out) {
+  if (out === undefined) {
+    return new Response(null, { status: 204 });
+  }
+  if (out instanceof Response) {
+    return out;
+  }
+  if (out instanceof Uint8Array) {
+    return new Response(out, { headers: { "content-type": "application/octet-stream" } });
+  }
+  if (typeof out === "string") {
+    return new Response(out, { headers: { "content-type": "text/plain; charset=utf-8" } });
+  }
+  return new Response(JSONStringify(out), { headers: { "content-type": "application/json" } });
 }
 
 function checkResponse(res) {
@@ -2320,12 +3024,16 @@ ObjectDefineProperty(globalThis, "__rt", {
     sql,
     blob,
     queue: ObjectFreeze({ __proto__: null, enqueue }),
+    pubsub: pubsubApi,
+    stream: streamApi,
     services: ObjectFreeze({ __proto__: null, fetch: serviceFetch, call: rpcCall, bind: rpcBind }),
     serviceError: ServiceError,
     sdk: ObjectFreeze({ __proto__: null, sdk, SdkError, defineSdk }),
     platform,
+    assets: assetsApi,
     sqlite,
     sockets: socketsApi,
+    tcp: tcpApi,
     durable: durableApi,
     storage: storageApi,
   }),

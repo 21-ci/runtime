@@ -372,15 +372,26 @@ pub fn op_rt_fail<'a>(scope: &mut v8::PinScope<'a, '_>, state: Rc<RefCell<OpStat
 
 #[op2]
 pub async fn op_rt_resp_chunk(state: Rc<RefCell<OpState>>, #[buffer] chunk: JsBuffer) -> Result<(), JsErrorBox> {
-    let (sender, over) = {
+    let (sender, over, limit) = {
         let mut s = state.borrow_mut();
         let t = s
             .try_borrow_mut::<TaskOps>()
             .ok_or_else(|| code_err("no_task_context"))?;
-        t.streamed += chunk.len() as u64;
-        (t.body_tx.clone(), t.streamed > t.max_stream)
+        let over = chunk.len() as u64 > t.max_stream.saturating_sub(t.streamed);
+        if over {
+            t.host.log(LogLevel::Error, "response_too_large".into());
+            (t.body_tx.take(), true, t.max_stream)
+        } else {
+            t.streamed += chunk.len() as u64;
+            (t.body_tx.clone(), false, t.max_stream)
+        }
     };
     if over {
+        // Keep the op pending until the error reaches the channel, including when every slot
+        // contains a preceding chunk. A detached abort can be dropped at task teardown.
+        if let Some(sender) = sender {
+            sender.abort(BodyError::TooLarge { limit }).await;
+        }
         return Err(code_err("response_too_large"));
     }
     let sender = sender.ok_or_else(|| code_err("no_response"))?;
@@ -654,6 +665,34 @@ pub async fn op_rt_platform_fetch(
         // Denials and rate limits arrive as responses already (C-8); the rest become one here, as in WASM.
         Err(e) => Ok(finish_response(&state, e.to_response())),
     }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AssetOut {
+    path: String,
+    content_type: String,
+    data: ToJsBuffer,
+}
+
+/// `std:assets`: a file of the task's own service version (`null` when absent).
+#[op2]
+#[serde]
+pub async fn op_rt_assets_get(
+    state: Rc<RefCell<OpState>>,
+    #[string] path: String,
+    exact: bool,
+) -> Result<Option<AssetOut>, JsErrorBox> {
+    let host = host_of(&state)?;
+    Ok(host
+        .asset_get(&path, exact)
+        .await
+        .map_err(host_err)?
+        .map(|(e, data)| AssetOut {
+            path: e.path,
+            content_type: e.content_type,
+            data: ToJsBuffer::from(data.to_vec()),
+        }))
 }
 
 #[op2]

@@ -100,12 +100,16 @@ section! {
     pub struct RoutingConfig {
         /// e.g. `fn.example.com` → `{slug}.fn.example.com`. Empty = disabled.
         pub base_domain: String,
+        /// CNAME target custom hosts should point at (`dns_records` purpose `route`), e.g.
+        /// `edge.example.net`. Empty: route records come from `dns.public_ipv4/ipv6`, or none.
+        pub public_target: String,
     }
 }
 impl Default for RoutingConfig {
     fn default() -> Self {
         Self {
             base_domain: String::new(),
+            public_target: String::new(),
         }
     }
 }
@@ -153,6 +157,11 @@ section! {
         pub max_queued: u32,
         /// Node bound on the bytes held by queued tasks, in MB. 0 = auto (1/16 of the memory budget).
         pub max_queued_mb: u32,
+        /// Largest `scaling.min_run_time_ms` any service may set on this node (the plan may lower it).
+        pub min_run_time_max_ms: u64,
+        /// `k` in the admission deadline key `since + min(k * pred, queue_timeout / 2)`;
+        /// 0 = arrival order within a tenant.
+        pub aging_factor: u32,
         pub kinds: SchedKindsConfig,
         /// Profile knob (node): spin duration in microseconds before parking.
         pub spin_us: Option<u64>,
@@ -179,6 +188,8 @@ impl Default for SchedConfig {
             max_inflight: 10_000,
             max_queued: 0,
             max_queued_mb: 0,
+            min_run_time_max_ms: 600_000,
+            aging_factor: 4,
             kinds: SchedKindsConfig::default(),
             spin_us: None,
             time_slice: None,
@@ -350,7 +361,8 @@ section! {
         /// Kept isolates per service version on one Machine when the scheduler publishes no
         /// warm target for it.
         pub reuse_max_idle: u32,
-        /// Kept isolates per Machine across services (the oldest go first).
+        /// Kept isolates per Machine across services (the oldest go first). 0 = derived from the
+        /// memory budget: a quarter of it over a few MB per kept isolate, split across Machines.
         pub reuse_max_idle_total: u32,
         /// A kept isolate unused this long is disposed.
         #[serde(with = "serde_duration")]
@@ -369,8 +381,8 @@ impl Default for DenoConfig {
             max_bound_per_m: None,
             isolate_pool_per_p: None,
             reuse_isolates: None,
-            reuse_max_idle: 4,
-            reuse_max_idle_total: 16,
+            reuse_max_idle: 32,
+            reuse_max_idle_total: 0,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
         }
@@ -449,6 +461,15 @@ section! {
     pub struct DeployConfig {
         pub retain_versions: u32,
         pub auto_rollback: bool,
+        /// Upper bound on how long a superseded version's tasks may keep a switch in `draining`.
+        /// Bounds the drain deadline (the wall or queue timeout plus margin is capped by this).
+        #[serde(with = "serde_duration")]
+        pub drain_max: Duration,
+        /// The most data a branch's `copy_data` may copy, database and blobs together, in MiB.
+        pub dry_run_max_mb: u32,
+        /// How long one version's SQL migrations may take at a promote; over it they roll back.
+        #[serde(with = "serde_duration")]
+        pub migration_budget: Duration,
     }
 }
 impl Default for DeployConfig {
@@ -456,6 +477,90 @@ impl Default for DeployConfig {
         Self {
             retain_versions: 10,
             auto_rollback: true,
+            drain_max: Duration::from_secs(15 * 60),
+            dry_run_max_mb: 256,
+            migration_budget: Duration::from_secs(60),
+        }
+    }
+}
+
+section! {
+    /// `[import]`
+    pub struct ImportConfig {
+        /// The largest app bundle `POST /v1/services/import` takes, in MiB, counted as it arrives.
+        /// It may unpack to eight times this.
+        pub max_bundle_mb: u32,
+    }
+}
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self { max_bundle_mb: 4096 }
+    }
+}
+
+section! {
+    /// `[backup]` — node backups (docs/deploy.md "Backup and restore").
+    pub struct BackupConfig {
+        pub enabled: bool,
+        /// Cron expression, UTC.
+        pub schedule: String,
+        /// Where archives go; empty means `<data_dir>/backups`.
+        pub dir: String,
+        /// Good archives kept locally. Same disk: this does not protect against losing it.
+        pub keep_last: u32,
+        /// `age` public keys. Any set: no plaintext archive is ever on disk.
+        pub encrypt_to: Vec<String>,
+        /// Allow `[backup.s3]` without `encrypt_to`.
+        pub allow_plaintext_remote: bool,
+        pub s3: BackupS3Config,
+    }
+}
+impl Default for BackupConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            schedule: "0 3 * * *".into(),
+            dir: String::new(),
+            keep_last: 3,
+            encrypt_to: Vec::new(),
+            allow_plaintext_remote: false,
+            s3: BackupS3Config::default(),
+        }
+    }
+}
+
+section! {
+    /// `[backup.s3]` — where archives go off the node. An empty `endpoint` means nowhere.
+    pub struct BackupS3Config {
+        /// `https://host[:port]`; plain `http` to loopback only.
+        pub endpoint: String,
+        pub bucket: String,
+        pub prefix: String,
+        pub region: String,
+        /// Empty: `RT_BACKUP_S3_ACCESS_KEY` from the environment.
+        pub access_key_file: String,
+        /// Empty: `RT_BACKUP_S3_SECRET_KEY` from the environment.
+        pub secret_key_file: String,
+        /// Archives kept on the local disk once uploaded.
+        pub keep_local: u32,
+        pub keep_last: u32,
+        pub keep_daily: u32,
+        pub keep_weekly: u32,
+    }
+}
+impl Default for BackupS3Config {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            bucket: String::new(),
+            prefix: String::new(),
+            region: "auto".into(),
+            access_key_file: String::new(),
+            secret_key_file: String::new(),
+            keep_local: 1,
+            keep_last: 7,
+            keep_daily: 7,
+            keep_weekly: 4,
         }
     }
 }
@@ -584,6 +689,40 @@ section! {
         pub cache_ttl: Duration,
         /// Anomaly threshold for executor secret requests.
         pub max_services_per_min: u32,
+        /// `[secrets.vault]`: an external source synced into the sealed store.
+        pub vault: VaultConfig,
+    }
+}
+
+section! {
+    /// `[secrets.vault]` (HashiCorp Vault KV v2). Off while `address` is empty.
+    pub struct VaultConfig {
+        pub address: String,
+        /// File holding a token, read at each use. Or `role_id_file` plus `secret_id_file`.
+        pub token_file: String,
+        pub role_id_file: String,
+        pub secret_id_file: String,
+        pub mount: String,
+        /// Must name `{tenant}`, `{project}` and `{environment}`.
+        pub path_template: String,
+        #[serde(with = "serde_duration")]
+        pub poll: Duration,
+        /// PEM of a private CA. TLS verification itself cannot be turned off.
+        pub ca_file: String,
+    }
+}
+impl Default for VaultConfig {
+    fn default() -> Self {
+        Self {
+            address: String::new(),
+            token_file: String::new(),
+            role_id_file: String::new(),
+            secret_id_file: String::new(),
+            mount: "secret".into(),
+            path_template: "rt/{tenant}/{project}/{environment}/".into(),
+            poll: Duration::from_secs(60),
+            ca_file: String::new(),
+        }
     }
 }
 impl Default for SecretsConfig {
@@ -591,6 +730,7 @@ impl Default for SecretsConfig {
         Self {
             cache_ttl: Duration::from_secs(60),
             max_services_per_min: 200,
+            vault: VaultConfig::default(),
         }
     }
 }
@@ -613,6 +753,9 @@ section! {
         /// `listen(2)` backlog of the TCP listeners (the kernel caps it at `kern.ipc.somaxconn`
         /// / `net.core.somaxconn`).
         pub backlog: u32,
+        /// Client cells of `ingress.rate_rules` by-IP limits on this node; one service holds at most
+        /// 1/8 of them. 0 = auto (as many as fit in 1/64 of the memory budget).
+        pub rate_keys_max: u64,
     }
 }
 impl Default for IngressConfig {
@@ -625,6 +768,7 @@ impl Default for IngressConfig {
             h2_max_streams: 100,
             sse_streams_per_key: 10,
             backlog: 4096,
+            rate_keys_max: 0,
         }
     }
 }
@@ -639,6 +783,17 @@ section! {
         /// Follow `https` → `http` redirects. Off: such a fetch fails with
         /// `egress_insecure_redirect` (SECURITY.md SEC-50).
         pub allow_https_downgrade: bool,
+        /// Guest `connect()` (`cloudflare:sockets`, `std:sockets/tcp`) is available at all.
+        pub tcp_enabled: bool,
+        /// Ports `connect()` may reach on this node (intersected with the plan's
+        /// `egress_tcp_ports` and the service's `egress.tcp_ports`). `denied_ports` does not
+        /// apply to `connect()`; it stays the `fetch` rule.
+        pub tcp_allowed_ports: Vec<u16>,
+        /// Open sockets one task may hold; one more fails with `tcp_too_many_sockets`.
+        pub tcp_max_sockets_per_task: u32,
+        /// A socket without traffic for this long is closed.
+        #[serde(with = "serde_duration")]
+        pub tcp_idle_timeout: Duration,
     }
 }
 impl Default for EgressConfig {
@@ -648,6 +803,164 @@ impl Default for EgressConfig {
             denied_hosts: Vec::new(),
             denied_cidrs: Vec::new(),
             allow_https_downgrade: false,
+            tcp_enabled: false,
+            tcp_allowed_ports: Vec::new(),
+            tcp_max_sockets_per_task: 4,
+            tcp_idle_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+section! {
+    /// `[assets]` — static assets of service versions (restart-only).
+    pub struct AssetsConfig {
+        /// Largest single asset file, in bytes (`assets_too_large`).
+        pub max_file_bytes: u64,
+        /// Most files in one version's asset manifest (`assets_too_many`).
+        pub max_files: u32,
+        /// How long an asset upload session stays open (`upload_expired` after).
+        #[serde(with = "serde_duration")]
+        pub upload_ttl: Duration,
+    }
+}
+impl Default for AssetsConfig {
+    fn default() -> Self {
+        Self {
+            max_file_bytes: 25 * 1024 * 1024,
+            max_files: 20_000,
+            upload_ttl: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// `tls.min_version`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TlsMinVersion {
+    #[default]
+    #[serde(rename = "1.2")]
+    Tls12,
+    #[serde(rename = "1.3")]
+    Tls13,
+}
+
+section! {
+    /// `[tls]` — HTTPS listener with certificates from `[acme]` (restart-only, off by default).
+    pub struct TlsConfig {
+        pub enabled: bool,
+        /// `host:port` of the HTTPS listener (same router as `listeners.public`).
+        pub listen: String,
+        /// The plain public listener answers `308` to `https://` except
+        /// `/.well-known/acme-challenge/`.
+        pub http_redirect: bool,
+        pub min_version: TlsMinVersion,
+    }
+}
+impl Default for TlsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: "0.0.0.0:443".into(),
+            http_redirect: true,
+            min_version: TlsMinVersion::Tls12,
+        }
+    }
+}
+
+/// One `acme.challenges` entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum AcmeChallenge {
+    #[serde(rename = "tls-alpn-01")]
+    TlsAlpn01,
+    #[serde(rename = "http-01")]
+    Http01,
+    /// Needs `[dns].enabled` and the host's zone hosted on this node.
+    #[serde(rename = "dns-01")]
+    Dns01,
+}
+
+section! {
+    /// `[acme]` — automatic certificates (restart-only, off by default; needs `[tls].enabled`).
+    pub struct AcmeConfig {
+        pub enabled: bool,
+        /// ACME directory (`https`; plain `http` to loopback only, for a local Pebble).
+        pub directory_url: String,
+        /// Account contacts, `mailto:` URLs.
+        pub contact: Vec<String>,
+        /// The CA's terms of service; must be `true` when `enabled`.
+        pub accept_terms: bool,
+        /// Challenge types in order of preference.
+        pub challenges: Vec<AcmeChallenge>,
+        /// Renew a certificate this long before it expires.
+        #[serde(with = "serde_duration")]
+        pub renew_before: Duration,
+        /// How often hosts are checked for missing or expiring certificates.
+        #[serde(with = "serde_duration")]
+        pub check_interval: Duration,
+        /// New orders per hour, node-wide (per tenant: plan `acme_max_certs`).
+        pub max_orders_per_hour: u32,
+        /// Order `*.{routing.base_domain}` via DNS-01 (the zone must be in `dns.operator_zones`).
+        pub base_domain_wildcard: bool,
+    }
+}
+impl Default for AcmeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            directory_url: "https://acme-v02.api.letsencrypt.org/directory".into(),
+            contact: Vec::new(),
+            accept_terms: false,
+            challenges: vec![AcmeChallenge::TlsAlpn01, AcmeChallenge::Http01],
+            renew_before: Duration::from_secs(30 * 86_400),
+            check_interval: Duration::from_secs(3600),
+            max_orders_per_hour: 20,
+            base_domain_wildcard: false,
+        }
+    }
+}
+
+section! {
+    /// `[dns]` — built-in authoritative DNS for tenant zones (restart-only, off by default).
+    pub struct DnsConfig {
+        pub enabled: bool,
+        pub listen_udp: String,
+        pub listen_tcp: String,
+        /// This node's name servers: the NS set of every hosted zone and what delegation checks
+        /// expect at the parent.
+        pub nameservers: Vec<String>,
+        /// A records of hosts attached under a hosted zone (and `route` records in host views).
+        pub public_ipv4: Vec<String>,
+        /// AAAA records, as `public_ipv4`.
+        pub public_ipv6: Vec<String>,
+        /// SOA RNAME as a host name (`hostmaster.example.net`).
+        pub soa_email: String,
+        /// TTL of records that do not set one.
+        #[serde(with = "serde_duration")]
+        pub default_ttl: Duration,
+        pub max_records_per_zone: u32,
+        /// How often pending zones are checked for NS delegation.
+        #[serde(with = "serde_duration")]
+        pub verify_interval: Duration,
+        /// Queries per second per client IP (token bucket); excess is dropped.
+        pub rate_limit_qps_per_ip: u32,
+        /// Zones the operator hosts (e.g. `routing.base_domain`), not owned by any tenant.
+        pub operator_zones: Vec<String>,
+    }
+}
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen_udp: "0.0.0.0:53".into(),
+            listen_tcp: "0.0.0.0:53".into(),
+            nameservers: Vec::new(),
+            public_ipv4: Vec::new(),
+            public_ipv6: Vec::new(),
+            soa_email: String::new(),
+            default_ttl: Duration::from_secs(300),
+            max_records_per_zone: 500,
+            verify_interval: Duration::from_secs(300),
+            rate_limit_qps_per_ip: 100,
+            operator_zones: Vec::new(),
         }
     }
 }
@@ -806,6 +1119,100 @@ section! {
 impl Default for BindingRateLimit {
     fn default() -> Self {
         Self { rps: 0, burst: 0 }
+    }
+}
+
+section! {
+    /// `[telemetry]`: the anonymous daily report (SECURITY.md "Telemetry").
+    pub struct TelemetryConfig {
+        /// `false` turns the whole feature off.
+        pub enabled: bool,
+        /// [`TELEMETRY_URL_AUTO`] (the URL set at build time, if any), `""` (no sending) or an
+        /// `https` URL.
+        pub url: String,
+    }
+}
+impl Default for TelemetryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            url: TELEMETRY_URL_AUTO.to_string(),
+        }
+    }
+}
+
+/// `telemetry.url` value that means "the URL this binary was built with".
+pub const TELEMETRY_URL_AUTO: &str = "auto";
+
+/// An `https` URL with a host and nothing a report must not carry: no credentials, query or fragment.
+pub fn valid_telemetry_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or_default();
+    url.len() <= 2048
+        && !host.is_empty()
+        && !host.starts_with(':')
+        && url.bytes().all(|b| b.is_ascii_graphic())
+        && !url.contains(['@', '?', '#', '\\'])
+}
+
+/// Where reports go, or `None` when nothing is sent. `DO_NOT_TRACK=1` beats everything, then
+/// `telemetry.enabled`, then `RT_TELEMETRY_URL`, then `telemetry.url`, then the build-time URL.
+/// A URL that is not valid means no sending.
+pub fn telemetry_url_with(
+    cfg: &TelemetryConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+    built_in: Option<&str>,
+) -> Option<String> {
+    if env("DO_NOT_TRACK").as_deref() == Some("1") || !cfg.enabled {
+        return None;
+    }
+    let chosen = match env("RT_TELEMETRY_URL") {
+        Some(url) => url,
+        None if cfg.url == TELEMETRY_URL_AUTO => built_in.unwrap_or_default().to_string(),
+        None => cfg.url.clone(),
+    };
+    valid_telemetry_url(&chosen).then_some(chosen)
+}
+
+/// [`telemetry_url_with`] over the process environment and this binary's build-time URL.
+pub fn telemetry_url(cfg: &TelemetryConfig) -> Option<String> {
+    telemetry_url_with(cfg, &|k| std::env::var(k).ok(), option_env!("RT_TELEMETRY_URL"))
+}
+
+section! {
+    /// `[cluster]` (multi-node, see docs/design/multi-node.md). `enabled` is flipped by create/join
+    /// and persisted in `<data_dir>/cluster/state.json`, not by rewriting `rt.toml`.
+    pub struct ClusterConfig {
+        pub enabled: bool,
+        pub peer_listen: String,
+        /// `host:port` peers use to reach this node (IP or DNS name).
+        pub advertise_addr: String,
+        pub region: String,
+        pub zone: String,
+        pub priority: u8,
+        pub role: rt_types::cluster::NodeRole,
+        pub heartbeat_ms: u32,
+        pub election_timeout_ms: u32,
+        /// Dial loopback, link-local and cloud-metadata peer addresses (development and tests only).
+        pub allow_loopback: bool,
+    }
+}
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            peer_listen: "0.0.0.0:7946".into(),
+            advertise_addr: String::new(),
+            region: String::new(),
+            zone: String::new(),
+            priority: rt_types::cluster::PRIORITY_DEFAULT,
+            role: rt_types::cluster::NodeRole::Voter,
+            heartbeat_ms: 500,
+            election_timeout_ms: 4000,
+            allow_loopback: false,
+        }
     }
 }
 

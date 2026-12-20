@@ -16,8 +16,8 @@
 # Base images are pinned by digest; dependabot (docker ecosystem) bumps them.
 
 ARG RUST_IMAGE=rust:1.95-trixie@sha256:f49565f188ee00bc2a18dd418183f2c5f23ef7d6e691890517ed341a598f67c3
-ARG FS_IMAGE=debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
-ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:83b9b50586253821cf63ffcec87d3d94265a093ad30da232039af962dd8f4edf
+ARG FS_IMAGE=debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG RUNTIME_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 # builder (default: compile here) or prebuilt (copy dist/docker/<arch>/{rt,rt-healthcheck}).
 ARG BIN_STAGE=builder
 
@@ -39,10 +39,12 @@ RUN rm -f rust-toolchain.toml
 
 # The target dir lives in a cache mount, so it is NOT part of the layer: copy the binary out in the
 # same RUN. build.rs of rusty_v8 downloads the prebuilt V8 static library, so this stage needs network.
+# No default: an image built without it never sends telemetry unless configured.
+ARG RT_TELEMETRY_URL=
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
     --mount=type=cache,target=/src/target,sharing=locked \
-    cargo build --release --locked -p rt-server --bin rt \
+    RT_TELEMETRY_URL="$RT_TELEMETRY_URL" cargo build --release --locked -p rt-server --bin rt \
  && install -D -m 0755 target/release/rt /out/rt \
  && rustc --edition 2021 -C opt-level=s -C strip=symbols -o /out/rt-healthcheck packaging/docker/healthcheck.rs
 

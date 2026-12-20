@@ -54,6 +54,8 @@ pub(crate) trait ErasedExecutor {
     fn interrupter(&self) -> Arc<dyn Interrupter>;
     fn on_idle(&mut self, budget: Duration);
     fn between_tasks(&mut self, budget: Duration);
+    fn next_deadline(&self) -> Option<std::time::Instant>;
+    fn wake_signal(&self) -> Option<Arc<tokio::sync::Notify>>;
 }
 
 impl<E: Executor> ErasedExecutor for E {
@@ -74,6 +76,14 @@ impl<E: Executor> ErasedExecutor for E {
 
     fn between_tasks(&mut self, budget: Duration) {
         Executor::between_tasks(self, budget)
+    }
+
+    fn next_deadline(&self) -> Option<std::time::Instant> {
+        Executor::next_deadline(self)
+    }
+
+    fn wake_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Executor::wake_signal(self)
     }
 }
 
@@ -342,6 +352,16 @@ impl Scheduler {
         self.inner.admission.service(service)
     }
 
+    /// Guest tasks of one service version admitted and not finished (the drain of a switch).
+    pub fn inflight_of(&self, service: ServiceId, version: u32) -> u32 {
+        self.inner.admission.inflight_of(service, version)
+    }
+
+    /// [`Scheduler::inflight_of`], or `None` when the version's tasks cannot be counted any more.
+    pub fn inflight_known(&self, service: ServiceId, version: u32) -> Option<u32> {
+        self.inner.admission.inflight_known(service, version)
+    }
+
     /// One service's autoscaler view: admission state, learned latency baseline, demand, smoothed
     /// queue wait, queue timeouts (`GET /v1/services/{s}`, `…/stats`).
     pub fn service_scaling(&self, service: ServiceId) -> Option<ServiceScaling> {
@@ -404,6 +424,83 @@ impl Scheduler {
             *n = n.saturating_add(core.warm.instances(key, procs));
         }
         out
+    }
+
+    /// Performance view for the status screens: node pressure, per-service warm/queue/run
+    /// counts with the reason, and bounded lifecycle history. `Some(service)` scopes it to
+    /// that one service (callers authorize the tenant): pressure is `"redacted"`, and no
+    /// host resources or other services' rows and events appear.
+    pub fn performance_snapshot(&self, service: Option<ServiceId>) -> serde_json::Value {
+        use crate::sched_metrics::{lifecycle_name, performance_json, pressure_level, PerfRow};
+        use std::collections::BTreeMap;
+        let core = &self.inner;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+        let mut rows: BTreeMap<ServiceId, PerfRow> = BTreeMap::new();
+        for s in self
+            .services_scaling()
+            .into_iter()
+            .filter(|s| service.is_none_or(|id| s.admission.service == id))
+        {
+            let id = s.admission.service;
+            let r = rows.entry(id).or_default();
+            r.service = Some(id);
+            r.queued = s.admission.queued;
+            r.running = s.admission.running;
+            r.limit = s.admission.limit;
+        }
+        let mut events = Vec::new();
+        for w in core.warm.performance_snapshot() {
+            if service.is_some_and(|id| w.key.service != id) {
+                continue;
+            }
+            let r = rows.entry(w.key.service).or_default();
+            r.service = Some(w.key.service);
+            r.ready = r.ready.saturating_add(w.ready);
+            r.target = r.target.saturating_add(w.target);
+            r.retention_ms = r
+                .retention_ms
+                .max(u64::try_from(w.retention.as_millis()).unwrap_or(u64::MAX));
+            for h in &w.history {
+                let at = now_ms.saturating_sub(u64::try_from(h.ago.as_millis()).unwrap_or(u64::MAX));
+                events.push((at, w.key.service, lifecycle_name(h.event)));
+            }
+            if let Some(h) = w.history.iter().min_by_key(|h| h.ago) {
+                r.last_event = Some(lifecycle_name(h.event));
+            }
+        }
+        let snap = self.snapshot();
+        let limits = self.admission_limits();
+        let (queued, queued_bytes) = self.queued();
+        let pressure = pressure_level(
+            snap.mode,
+            queued,
+            limits.max_queued,
+            snap.inflight,
+            limits.max_inflight,
+            snap.waiting_memory,
+        );
+        let resources = serde_json::json!({
+            "inflight": snap.inflight,
+            "max_inflight": limits.max_inflight,
+            "queued": queued,
+            "max_queued": limits.max_queued,
+            "queued_bytes": queued_bytes,
+            "max_queued_bytes": limits.max_queued_bytes,
+            "waiting_memory": snap.waiting_memory,
+            "waiting_runtime": snap.waiting_runtime,
+            "idle_procs": snap.idle,
+            "spinning": snap.spinning,
+            "procs": snap.procs.len(),
+        });
+        performance_json(
+            service.is_some(),
+            pressure,
+            resources,
+            rows.into_values().collect(),
+            events,
+        )
     }
 
     /// `Retry-After` for a capacity refusal (`503 overloaded` / `queue_timeout`): about the time

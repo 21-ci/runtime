@@ -37,9 +37,10 @@ setup works too: create one tenant for yourself. Start with [Get started](gettin
 ### Is it ready for production?
 
 The core path is implemented and tested: both executors, all triggers, storage, the scheduler, the control API and
-the CLI. The current version is 0.1.0 and there is no tagged release yet. Some hardening from the design is not in
+the CLI. The current version is 0.1.1, the first public release (tag `v0.1.1`). Some hardening from the design is not in
 this release: the V8 sandbox, the supervisor/executor process split and a seccomp filter. The node is also a single
-machine with no clustering or failover.
+process per machine, with optional active-passive clustering. Failover can lose recent writes;
+see [cluster operations](deploy.md#multi-node-cluster).
 
 That makes it a good fit today for trusted or semi-trusted tenants and for platforms where you control who deploys
 code. Read [Status and roadmap](about/status.md) before you put mutually hostile tenants and sensitive data on one
@@ -279,12 +280,11 @@ Deno, the biggest single lever is isolate reuse. See [Performance tuning](guides
 
 ### Can I run several nodes or get high availability?
 
-Not in this release. The runtime is a single node: there is no clustering, replication, shared metadata or failover,
-and schedules and queues live on that node's volume. Two nodes you start are fully independent: they share no tenants,
-services or data. State survives restarts (services, versions, live pointers, schedules, queues, env and secrets are
-all on the volume), so the practical setup is a container restart policy, health checks on `/healthz` and `/readyz`,
-and regular backups. The data layout is meant to keep a later multi-node design possible. See
-[Production deployment](guides/production.md).
+Yes. Create a cluster and join members for active-passive failover. The leader runs services;
+followers forward requests and replicate state. Independent nodes do not share data until joined.
+Use three voters for one-voter fault tolerance; a witness votes but holds no tenant data.
+Replication can lag, so failover is not a zero-data-loss guarantee and does not replace backups.
+See the [cluster quick start and safety limits](deploy.md#multi-node-cluster).
 
 ## Storage and state
 
@@ -493,7 +493,8 @@ and notice requirements, no trademark grant). See [About](about/index.md).
 | KMS or Vault secrets backend | No | Yes |
 | Durable, exportable audit log | Events API and logs only | Yes |
 | SSO, OIDC and RBAC for the control API | No | Yes |
-| Web console and fleet management | No | Yes |
+| Web console ([Runtime Web](https://github.com/21-ci/runtime-web), Apache-2.0) | Yes | Yes |
+| Fleet management | No | Yes |
 
 Paid modules live outside the core and plug into it through extension points, so the open core is complete on its own.
 

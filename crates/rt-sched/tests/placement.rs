@@ -184,6 +184,143 @@ fn placement_external_submit_prefers_the_shorter_of_two_lrqs() {
 }
 
 #[test]
+fn placement_ready_hint_breaks_an_idle_tie_without_waiting() {
+    let mut baseline = sim(2, 1);
+    let mut spec = d(90).finish();
+    spec.knobs.reuse_isolates = true;
+    let mut baseline_spec = d(90).finish();
+    baseline_spec.knobs.reuse_isolates = true;
+    let mut ordinary = admitted(baseline.submit_existing(baseline_spec));
+    let ps = baseline.procs_of(TaskKind::DENO);
+    let ready = ps.iter().copied().find(|p| baseline.snapshot().lrq(*p) == 0).unwrap();
+    baseline.run_until_idle();
+    assert_ok(baseline.outcome(&mut ordinary));
+
+    let mut sim = sim(2, 1);
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ready.0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(
+        sim.snapshot().lrq(ready),
+        1,
+        "ready Machine overrides the ordinary idle winner"
+    );
+    assert_eq!(ps.iter().map(|p| sim.snapshot().lrq(*p)).sum::<u32>(), 1);
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
+fn placement_without_kind_topology_uses_grq_and_keeps_deadline() {
+    let mut sim = sim(0, 1);
+    assert!(sim.procs_of(TaskKind::DENO).is_empty());
+    let mut spec = d(94).finish();
+    spec.knobs.queue_timeout = ms(10);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().grq_len(TaskKind::DENO), 1);
+    sim.advance(ms(20));
+    sim.run_for(ms(100));
+    assert_rejected(sim.outcome(&mut task), rt_types::RejectReason::QueueTimeout);
+}
+
+#[test]
+fn placement_stale_and_wrong_kind_ready_hints_fall_back() {
+    for rank in [u32::MAX, 2] {
+        let mut sim = sim(2, 1);
+        let mut spec = d(91).finish();
+        spec.knobs.reuse_isolates = true;
+        let warm = sim.scheduler().warm_targets();
+        rt_sched::set_machine_rank(Some(rank));
+        warm.observe_ready(
+            rt_sched::WarmKey {
+                service: spec.service.service,
+                key: key_of(&spec),
+            },
+            1,
+        );
+        rt_sched::set_machine_rank(None);
+        let mut task = admitted(sim.submit_existing(spec));
+        let place = sim
+            .trace()
+            .into_iter()
+            .find_map(|e| match e {
+                TraceEvent::Place { task: id, proc, .. } if id == task.id => Some(proc),
+                _ => None,
+            })
+            .expect("task placed");
+        assert!(sim
+            .procs_of(TaskKind::DENO)
+            .contains(&place.expect("eligible local queue")));
+        sim.run_until_idle();
+        assert_ok(sim.outcome(&mut task));
+    }
+}
+
+#[test]
+fn placement_ready_hint_without_cost_history_never_adds_queue_wait() {
+    let mut sim = sim(2, 1);
+    let ps = sim.procs_of(TaskKind::DENO);
+    let mut filler = admitted(sim.submit_existing_to_proc(ps[0], d(95).finish()));
+    let mut spec = d(96).finish();
+    spec.knobs.reuse_isolates = true;
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ps[0].0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().lrq(ps[0]), 1);
+    assert_eq!(
+        sim.snapshot().lrq(ps[1]),
+        1,
+        "unknown setup cost cannot justify extra wait"
+    );
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut filler));
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
+fn placement_full_ready_hint_uses_available_fallback() {
+    let mut sim = SimRuntime::new(fixed(2, 1).sched(|s| s.lrq_capacity = 4));
+    let ps = sim.procs_of(TaskKind::DENO);
+    for _ in 0..4 {
+        admitted(sim.submit_existing_to_proc(ps[0], d(92).finish()));
+    }
+    let mut spec = d(93).finish();
+    spec.knobs.reuse_isolates = true;
+    let warm = sim.scheduler().warm_targets();
+    rt_sched::set_machine_rank(Some(ps[0].0));
+    warm.observe_ready(
+        rt_sched::WarmKey {
+            service: spec.service.service,
+            key: key_of(&spec),
+        },
+        1,
+    );
+    rt_sched::set_machine_rank(None);
+    let mut task = admitted(sim.submit_existing(spec));
+    assert_eq!(sim.snapshot().lrq(ps[0]), 4);
+    assert_eq!(sim.snapshot().lrq(ps[1]), 1);
+    assert_eq!(sim.snapshot().grq_len(TaskKind::DENO), 0);
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut task));
+}
+
+#[test]
 fn placement_both_chosen_lrqs_full_goes_to_the_grq() {
     let mut sim = SimRuntime::new(fixed(2, 1).sched(|s| s.lrq_capacity = 4));
     let ps = sim.procs_of(TaskKind::DENO);
@@ -476,4 +613,53 @@ fn ac_sch_23_schedules_at_least_one_million_noop_tasks_per_second() {
     let rate = TOTAL as f64 / started.elapsed().as_secs_f64();
     real.shutdown();
     assert!(rate >= 1_000_000.0, "scheduled and completed only {rate:.0} tasks/s");
+}
+
+// ---------------------------------------------------------------------------------------------
+// AC-SCH-44: locality of handoffs (min_run_time keep-alive)
+// ---------------------------------------------------------------------------------------------
+
+/// A service limited to one instance: its second task waits for the first one's slot.
+fn one_instance(reuse: bool) -> TaskSpec {
+    let mut spec = d(1).max_concurrency(1, 10).queue_timeout_ms(30_000).finish();
+    spec.knobs.reuse_isolates = reuse;
+    spec
+}
+
+/// Where the second task (granted the slot the first one freed on P0) was placed.
+fn handoff_place(seed: u64, reuse: bool) -> (ProcId, Option<ProcId>) {
+    let mut sim = SimRuntime::new(fixed(2, 1).seed(seed).keep_trace(true));
+    sim.scripts()
+        .set_for_service(rt_testkit::ids::service(1), script![io(5)]);
+    let p0 = sim.procs_of(TaskKind::DENO)[0];
+    let mut first = admitted(sim.submit_existing_to_proc(p0, one_instance(reuse)));
+    let mut second = admitted(sim.submit_existing(one_instance(reuse)));
+    sim.run_until_idle();
+    assert_ok(sim.outcome(&mut first));
+    assert_ok(sim.outcome(&mut second));
+    let placed = sim.trace().into_iter().find_map(|e| match e {
+        TraceEvent::Place { task, proc, grq, .. } if task == second.id && !grq => Some(proc),
+        _ => None,
+    });
+    (p0, placed.flatten())
+}
+
+/// AC-SCH-44: a task of a service that reuses instances, granted the slot its predecessor freed,
+/// is placed on the P that freed it (where the kept instance waits).
+#[test]
+fn ac_sch_44_a_granted_task_of_a_reusing_service_runs_on_the_p_that_freed_its_slot() {
+    for seed in 0..8 {
+        let (p0, placed) = handoff_place(seed, true);
+        assert_eq!(placed, Some(p0), "seed {seed}");
+    }
+}
+
+/// AC-SCH-44: without reuse the granted task is placed as any external submit (two choices).
+#[test]
+fn ac_sch_44_without_reuse_placement_is_unchanged() {
+    let elsewhere = (0..16).filter(|&seed| {
+        let (p0, placed) = handoff_place(seed, false);
+        placed.is_some_and(|p| p != p0)
+    });
+    assert!(elsewhere.count() > 0, "some seeds place the waiter on the other P");
 }

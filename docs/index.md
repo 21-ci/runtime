@@ -186,8 +186,10 @@ Not sure which one to pick? Read [Languages and frameworks](languages/index.md) 
 
 ## What it is not (yet)
 
-The runtime is a single node: there is no clustering or high availability in this release, no built-in TLS (put a
-reverse proxy in front), and no web console. The V8 sandbox is not available yet and there is no seccomp filter, so
+The runtime supports [active-passive clustering](deploy.md#multi-node-cluster), not distributed execution
+or guaranteed zero-loss failover. Put a reverse proxy in front of public traffic;
+the [web console](https://github.com/21-ci/runtime-web) is a separate project.
+The V8 sandbox is not available yet and there is no seccomp filter, so
 the per-task isolate is the main isolation boundary. Guests cannot run native binaries, open raw sockets or use
 `node:` built-ins; WebSockets are held by the node, not by guests. [Status and roadmap](about/status.md) lists everything that is deferred.
 

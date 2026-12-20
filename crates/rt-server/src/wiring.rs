@@ -11,7 +11,11 @@
 //! 7. API routers on the four listeners; `harden_process` (seccomp/Landlock, no-dump);
 //! 8. report `ready` (`/readyz`).
 
+#[path = "migration_hooks.rs"]
+mod migration_hooks;
+
 use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
@@ -30,14 +34,18 @@ use rt_api::{
 use rt_build::{DefaultBuilder, DefaultResolver, FetcherConfig, GuardedFetcher, ResolverConfig, UploadLimits};
 use rt_cache::{CacheSettings, PreparedCache, T2Store, TamperSink, WTinyLfu};
 use rt_config::{Config, LoadOptions, NodeSecrets};
-use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, V8CodeCacheProducer};
+use rt_exec_deno::{DenoExecutor, DenoExecutorConfig, DenoLoader, DenoMigrationBridge, V8CodeCacheProducer};
 use rt_exec_wasm::{
     build_engine, publish_pool_slots, EpochTicker, IdleSlots, PoolSizing, WasmEngineConfig, WasmExecutor, WasmLoader,
     WasmPrecompiler, EPOCH_TICK,
 };
 use rt_host::{
+    AppendEntry, AppendedOut, PublishOpts, PublishOut, PubsubBus, ReadOpts, ReadPage, Reply, RequestOpts, StreamBus,
+    TopicInfo,
+};
+use rt_host::{
     CallError, Calls, ConfigBindings, EgressGuard, EgressGuardConfig, EnqueueOpts, FairBlockingPool, FairPoolConfig,
-    GuardedEgress, HostDeps, HostServices, Request, Response, TaskCtx,
+    GuardedEgress, HostDeps, HostError, HostServices, Request, Response, TaskCtx,
 };
 use rt_mem::{Governor, GovernorConfig, MemoryGovernor};
 use rt_obs::{FileLogStore, HdrStatsStore, LogStore, LogStoreConfig, Metrics, MetricsOptions};
@@ -49,8 +57,12 @@ use rt_sec::{
 };
 use rt_store::{
     ArtifactStore, DataConfig, LocalArtifactStore, LocalServiceData, MetaStore, PageReq, QueueStore, ServiceDataStore,
-    SqliteMetaStore, SqliteQueueStore,
+    SqliteMetaStore, SqliteQueueStore, SqliteStreamStore, StreamStore,
 };
+use rt_triggers::async_engine::{AsyncEngine, AsyncEngineConfig};
+use rt_triggers::events::EventDispatcher;
+use rt_triggers::pubsub::{PubsubError, PubsubQuota, PubsubRouter};
+use rt_triggers::stream_engine::{StreamEngine, StreamEngineConfig};
 use rt_triggers::{
     CallDispatcher, DelayedEngine, DelayedEngineConfig, HubConfig, QueueEngine, QueueEngineConfig, RouteTable,
     ScheduleEngine, SocketHub,
@@ -68,6 +80,8 @@ use crate::build_exec::{BuildDeps, BuildExecutor, BuildSink};
 use crate::control_plane::{InProcControlPlane, MeteredQuotas};
 use crate::policy::PlanPolicy;
 use crate::specs::{KeyCache, Specs, SystemWall, TenantPlans};
+use rt_api::control::ApiRouteRefresh;
+use rt_api::promote::{Promoter, PromoterDeps, RouteRefresh};
 
 const MIB: u64 = 1024 * 1024;
 
@@ -79,11 +93,18 @@ const NO_ROOT_TOKEN_CONTROL: &str = "disabled (503 control_disabled)";
 /// How long a graceful shutdown waits for in-flight tasks (`shutdown.grace`).
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(30);
 /// How often tenant storage is re-measured on disk for the storage quota.
+/// Cadence of the ingress reconciler (`RT_INGRESS_CONFIG`), and the bound on one pass.
+const INGRESS_RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
+const INGRESS_RECONCILE_TIMEOUT: Duration = Duration::from_secs(30);
 const STORAGE_SCAN_INTERVAL: Duration = Duration::from_secs(30);
+/// How often unreferenced asset blobs and expired upload sessions are collected.
+const ASSET_GC_INTERVAL: Duration = Duration::from_secs(600);
 /// Cadence of the expired-KV sweep over open service databases.
 const KV_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// How often warm floors are reconciled with the live services.
 const FLOOR_RECONCILE_INTERVAL: Duration = Duration::from_secs(60);
+/// Cadence of the sweep of expired branches.
+const SCRATCH_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 /// Cadence of the orphaned-artifact sweep.
 const ORPHAN_SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 /// T2 disk garbage collection cadence, in 100 ms maintenance ticks (60 s).
@@ -107,6 +128,13 @@ async fn save_cache_freq(meta: &dyn MetaStore, deno: &PreparedCache<DenoLoader>,
 async fn purge_queue_rows(queue: &SqliteQueueStore, svc: ServiceId) {
     if let Err(e) = queue.purge_service(svc).await {
         tracing::warn!(error = %e, service = %svc, "purging the queue rows of a deleted service failed");
+    }
+}
+
+/// Drop the stream cursors and dead letters of a deleted service (topics belong to the namespace).
+async fn purge_stream_rows(streams: &dyn StreamStore, svc: ServiceId) {
+    if let Err(e) = streams.purge_service(svc).await {
+        tracing::warn!(error = %e, service = %svc, "purging the stream rows of a deleted service failed");
     }
 }
 
@@ -164,6 +192,13 @@ pub struct StartOptions {
     pub meta_layer: Option<MetaLayer>,
     /// Failure plans attached to the opened stores (tests make store operations fail on demand).
     pub faults: StartFaults,
+    /// Fetches `POST …/versions/from-url` archives; the guard-backed fetcher by default (tests use
+    /// one whose guard resolves to a local mock origin).
+    pub archive_fetcher: Option<Arc<dyn rt_api::ArchiveFetcher>>,
+    /// The clock of drain deadlines (tests step it); the node's clock by default.
+    pub promote_clock: Option<Arc<dyn Clock>>,
+    /// Wraps the route refresh of `promote()` (tests make it fail on demand).
+    pub route_refresh_layer: Option<RouteRefreshLayer>,
 }
 
 /// See [`StartOptions::faults`]: a plan per store; production never sets one.
@@ -176,6 +211,9 @@ pub struct StartFaults {
 
 /// See [`StartOptions::meta_layer`].
 pub type MetaLayer = Box<dyn FnOnce(Arc<dyn MetaStore>) -> Arc<dyn MetaStore> + Send>;
+
+/// See [`StartOptions::route_refresh_layer`].
+pub type RouteRefreshLayer = Box<dyn FnOnce(Arc<dyn RouteRefresh>) -> Arc<dyn RouteRefresh> + Send>;
 
 /// Where the node listens (actual addresses after binding `:0`).
 #[derive(Clone, Debug)]
@@ -199,6 +237,10 @@ struct LateCalls {
 
 #[async_trait]
 impl Calls for LateCalls {
+    fn is_isolated(&self, service: ServiceId) -> bool {
+        self.inner.get().is_some_and(|d| d.is_isolated(service))
+    }
+
     async fn call(&self, from: &TaskCtx, slug: &str, req: Request) -> Result<Response, CallError> {
         match self.inner.get() {
             Some(d) => d.call(from, slug, req).await,
@@ -238,6 +280,75 @@ impl Calls for LateCalls {
             None => Err(rt_host::RpcError::from_call(&CallError::Failed)),
         }
     }
+}
+
+/// The host pub/sub and stream buses, bound once the scheduler exists (the dispatcher submits
+/// through it; the host services are built before it).
+struct LateEvents {
+    inner: OnceLock<Arc<EventDispatcher>>,
+}
+
+impl LateEvents {
+    fn get(&self) -> Result<&EventDispatcher, HostError> {
+        self.inner
+            .get()
+            .map(|d| &**d)
+            .ok_or_else(|| HostError::new("unavailable", "events are not available yet"))
+        // LCOV_EXCL_LINE: bound before any task can run
+    }
+}
+
+#[async_trait]
+impl PubsubBus for LateEvents {
+    async fn publish(
+        &self,
+        from: &TaskCtx,
+        subject: &str,
+        body: Bytes,
+        o: PublishOpts,
+    ) -> Result<PublishOut, HostError> {
+        PubsubBus::publish(self.get()?, from, subject, body, o).await
+    }
+
+    async fn request(&self, from: &TaskCtx, subject: &str, body: Bytes, o: RequestOpts) -> Result<Reply, HostError> {
+        self.get()?.request(from, subject, body, o).await
+    }
+}
+
+#[async_trait]
+impl StreamBus for LateEvents {
+    async fn append(
+        &self,
+        from: &TaskCtx,
+        topic: &str,
+        entries: Vec<AppendEntry>,
+    ) -> Result<Vec<AppendedOut>, HostError> {
+        self.get()?.append(from, topic, entries).await
+    }
+
+    async fn read(&self, from: &TaskCtx, topic: &str, o: ReadOpts) -> Result<ReadPage, HostError> {
+        self.get()?.read(from, topic, o).await
+    }
+
+    async fn info(&self, from: &TaskCtx, topic: &str) -> Result<TopicInfo, HostError> {
+        self.get()?.info(from, topic).await
+    }
+}
+
+/// Tenant quota check of a publish and of each delivery (one invocation each).
+fn pubsub_quota(quotas: Arc<dyn QuotaEnforcer>) -> PubsubQuota {
+    Arc::new(
+        move |tenant: TenantId| match quotas.check(tenant, rt_sec::QuotaOp::Invoke) {
+            Ok(()) => Ok(()),
+            Err(rt_sec::QuotaError::RateLimited { .. }) => Err(PubsubError::RateLimited),
+            Err(_) => Err(PubsubError::QuotaExceeded),
+        },
+    )
+}
+
+/// Tenant quota check of each async delivery (one invocation per attempt).
+fn async_quota(quotas: Arc<dyn QuotaEnforcer>) -> rt_triggers::async_engine::AsyncQuota {
+    Arc::new(move |tenant: TenantId| quotas.check(tenant, rt_sec::QuotaOp::Invoke).is_ok())
 }
 
 /// Audit sink: `events` table (through the control plane writer), a log line, and the optional
@@ -312,6 +423,86 @@ impl rt_host::SocketHost for LateSockets {
     }
 }
 
+/// What the data-change pump asks of the node.
+struct PumpHost {
+    specs: Arc<Specs>,
+    events: mpsc::UnboundedSender<NodeEvent>,
+    stream_engine: Arc<StreamEngine>,
+    /// By generation: the pump asks every second, and walking every service for it is not free.
+    subs: parking_lot::Mutex<Option<(u64, Vec<rt_triggers::data_events::DataEventsSub>)>>,
+}
+
+impl rt_triggers::data_events::DataEventsHost for PumpHost {
+    fn subscriptions(&self) -> Vec<rt_triggers::data_events::DataEventsSub> {
+        let generation = self.specs.events_generation();
+        let mut cached = self.subs.lock();
+        match &*cached {
+            Some((g, subs)) if *g == generation => subs.clone(),
+            _ => {
+                let subs = self.specs.data_event_subs();
+                *cached = Some((generation, subs.clone()));
+                subs
+            }
+        }
+    }
+
+    fn service_event(&self, tenant: TenantId, service: ServiceId, action: &str, message: &str) {
+        let mut ev = NodeEvent::new(action.to_string(), chrono::Utc::now().timestamp_millis());
+        ev.tenant = Some(tenant);
+        ev.service = Some(service);
+        ev.data = serde_json::json!({ "message": message });
+        let _ = self.events.send(ev);
+    }
+
+    fn appended(&self, topic: rt_types::TopicId) {
+        self.stream_engine.notify(topic);
+    }
+}
+
+/// The Vault sync, when `[secrets.vault]` is set: its own trusted guard, never a guest's.
+fn vault_sync_of(
+    cfg: &Config,
+    guard: &EgressGuardConfig,
+    denylist: Arc<dyn rt_sec::EgressDenylist>,
+    meta: &Arc<dyn MetaStore>,
+    secrets: &Arc<dyn SecretsBackend>,
+    events: mpsc::UnboundedSender<NodeEvent>,
+) -> Result<Option<Arc<crate::vault_sync::VaultSync>>, String> {
+    use rt_host::vault::{VaultAuth, VaultClient, VaultSettings};
+    let v = &cfg.secrets.vault;
+    if v.address.is_empty() {
+        return Ok(None);
+    }
+    let mut g = guard.clone();
+    if !v.ca_file.is_empty() {
+        g.extra_root_pem = Some(std::fs::read(&v.ca_file).map_err(|_| "cannot read ca_file".to_string())?);
+    }
+    let auth = if v.token_file.is_empty() {
+        VaultAuth::AppRole {
+            role_id_file: v.role_id_file.clone().into(),
+            secret_id_file: v.secret_id_file.clone().into(),
+        }
+    } else {
+        VaultAuth::TokenFile(v.token_file.clone().into())
+    };
+    let client = VaultClient::new(
+        VaultSettings {
+            address: v.address.clone(),
+            mount: v.mount.clone(),
+            auth,
+        },
+        Arc::new(GuardedEgress::for_trusted_endpoints(g, denylist)),
+    );
+    Ok(Some(crate::vault_sync::VaultSync::new(
+        meta.clone(),
+        secrets.clone(),
+        Arc::new(client),
+        v.path_template.clone(),
+        v.poll,
+        events,
+    )))
+}
+
 struct ServerAudit {
     events: mpsc::UnboundedSender<NodeEvent>,
     base: Arc<dyn AuditSink>,
@@ -376,6 +567,9 @@ struct BuildJob {
 // ---------------------------------------------------------------------------------------------
 
 struct NodeImpl {
+    /// `status.host` and the node series.
+    host: Arc<rt_obs::HostSampler>,
+    policy: Arc<PlanPolicy>,
     config: Arc<ArcSwap<Config>>,
     draining: AtomicBool,
     stalled: AtomicBool,
@@ -390,6 +584,8 @@ struct NodeImpl {
     queue_engine: Arc<QueueEngine>,
     /// queue.db: a deleted service's messages, dead letters and one-off schedules go with it.
     queue_db: Arc<SqliteQueueStore>,
+    /// streams.db: a deleted service's cursors and dead letters go with it.
+    streams: Arc<dyn StreamStore>,
     sched_services: Mutex<HashMap<ScheduleId, ServiceId>>,
     build_tx: mpsc::UnboundedSender<BuildJob>,
     deno_cache: Arc<PreparedCache<DenoLoader>>,
@@ -407,6 +603,14 @@ struct NodeImpl {
     floored: Mutex<std::collections::HashSet<ServiceId>>,
     /// The node's WebSockets: drained with the node, closed with a deleted service.
     sockets: Arc<SocketHub>,
+    /// `POST /v1/pubsub/publish` routes through it.
+    pubsub: Arc<PubsubRouter>,
+    /// Woken by appends, invalidated by consumer resets, drained with the node.
+    stream_engine: Arc<StreamEngine>,
+    data_events: Arc<rt_triggers::data_events::DataEventsPump>,
+    vault_sync: Option<Arc<crate::vault_sync::VaultSync>>,
+    /// Woken by accepted async requests, drained with the node.
+    async_engine: Arc<AsyncEngine>,
 }
 
 /// Apply the live-updatable knobs of `cfg` (`Config::LIVE_KEYS`) to the running node: the
@@ -423,6 +627,9 @@ fn apply_live_knobs(cfg: &Config, scheduler: &Scheduler, governor: &Governor) {
     let k = cfg.node_knobs();
     governor.set_watermarks(k.memory_high.value, k.memory_critical.value);
 }
+
+/// One host sample per minute (the maintenance pass ticks every 100 ms).
+const HOST_SAMPLE_EVERY_TICKS: u64 = 600;
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -530,6 +737,18 @@ impl NodeImpl {
 }
 
 impl NodeInfo for NodeImpl {
+    fn host(&self) -> Option<Arc<rt_obs::HostSampler>> {
+        Some(self.host.clone())
+    }
+
+    fn storage_bytes(&self) -> u64 {
+        self.policy.storage_total()
+    }
+
+    fn tenant_storage_bytes(&self, tenant: TenantId) -> u64 {
+        self.policy.storage_used(tenant)
+    }
+
     fn cache(&self) -> serde_json::Value {
         let top = |keys: Vec<PreparedKey>| keys.iter().map(|k| k.digest.to_string()).collect::<Vec<_>>();
         serde_json::json!({
@@ -549,6 +768,10 @@ impl NodeInfo for NodeImpl {
 
     fn ready(&self) -> bool {
         !self.draining.load(Ordering::Relaxed)
+    }
+
+    fn draining(&self) -> bool {
+        self.draining.load(Ordering::Relaxed)
     }
 
     fn apply_live_config(&self, update: &NodeConfigUpdate) -> Result<Vec<String>, String> {
@@ -573,6 +796,47 @@ impl NodeInfo for NodeImpl {
         self.scheduler.set_mode(rt_types::DegradationMode::Drain);
         // Sockets are told the node goes away (1001); new upgrades are refused.
         self.sockets.drain();
+        self.stream_engine.drain();
+        self.async_engine.drain();
+    }
+
+    fn publish(
+        &self,
+        ns: &rt_types::Namespace,
+        subject: &str,
+        body: Bytes,
+        headers: Vec<(String, String)>,
+    ) -> Result<(u32, u32), (&'static str, String)> {
+        // A control API publish is a top-level message: its deliveries run at depth 1.
+        self.pubsub.publish(ns, 1, subject, body, headers).map_err(|e| match e {
+            PubsubError::Validation(m) => ("validation_failed", m),
+            other => (other.code(), other.to_string()),
+        })
+    }
+
+    fn secret_sync(&self) -> Option<Arc<dyn rt_api::secret_refs::SecretSync>> {
+        self.vault_sync
+            .clone()
+            .map(|v| v as Arc<dyn rt_api::secret_refs::SecretSync>)
+    }
+
+    fn data_events_status(&self, service: ServiceId) -> Option<rt_api::state::DataEventsStatus> {
+        self.data_events
+            .status(service)
+            .map(|p| rt_api::state::DataEventsStatus {
+                state: p.state,
+                backlog: p.backlog,
+                lag_ms: p.lag_ms,
+                last_error: p.last_error,
+                warnings: p.warnings,
+            })
+    }
+
+    fn schedule_running(&self, service: ServiceId) -> bool {
+        self.sched_services
+            .lock()
+            .iter()
+            .any(|(id, s)| *s == service && self.schedules.is_running(*id))
     }
 
     fn notify(&self, ev: ControlEvent) {
@@ -607,6 +871,19 @@ impl NodeInfo for NodeImpl {
                 // queue.db is outside meta.db's cascade (META-010).
                 let q = self.queue_db.clone();
                 tokio::spawn(async move { purge_queue_rows(&q, svc).await });
+                let st = self.streams.clone();
+                tokio::spawn(async move { purge_stream_rows(&*st, svc).await });
+            }
+            ControlEvent::PreloadArtifact { digest, runtime } => {
+                let key = |engine_fp| PreparedKey {
+                    digest,
+                    kind: runtime,
+                    engine_fp,
+                };
+                match runtime {
+                    RuntimeKind::Deno => self.deno_cache.preload(&[key(self.deno_fp)]),
+                    RuntimeKind::Wasm => self.wasm_cache.preload(&[key(self.wasm_fp)]),
+                }
             }
             ControlEvent::QueueEnqueued(svc) => self.queue_engine.notify(svc),
             ControlEvent::BuildRequested {
@@ -650,6 +927,10 @@ impl NodeInfo for NodeImpl {
                 }
                 self.sync_floors();
             }
+            ControlEvent::StreamAppended(topic) => self.stream_engine.notify(topic),
+            ControlEvent::AsyncAccepted(svc) => self.async_engine.notify(svc),
+            ControlEvent::ConsumersReset(svc) => self.stream_engine.invalidate(svc),
+            ControlEvent::DataEventsChanged(svc) => self.data_events.rearm(svc),
         }
     }
 
@@ -679,6 +960,11 @@ impl NodeInfo for NodeImpl {
 // Running server
 // ---------------------------------------------------------------------------------------------
 
+/// Free disk a backup leaves, beyond what it is estimated to need.
+const BACKUP_FREE_FLOOR: u64 = 256 * MIB;
+/// How often the backup schedule is looked at.
+const BACKUP_TICK: Duration = Duration::from_secs(30);
+
 /// One pass of a periodic job; the argument is its 1-based tick count.
 type PeriodicPass = Arc<dyn Fn(u64) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync>;
 
@@ -706,6 +992,82 @@ where
     (task, pass)
 }
 
+/// Ingress reconciler loop: every `every`, while `gate` holds (the fenced cluster leader, the one
+/// writer), one bounded `pass`; a failing pass is logged and retried next tick. Ends on shutdown.
+/// Without `RT_INGRESS_CONFIG` the caller never spawns it, so a disabled ingress does no I/O.
+fn spawn_ingress_loop<G, F, Fut>(
+    every: Duration,
+    bound: Duration,
+    shutdown: watch::Receiver<bool>,
+    gate: G,
+    pass: F,
+) -> JoinHandle<()>
+where
+    G: Fn() -> bool + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    spawn_healthy_maintenance(every, bound, shutdown, gate, pass)
+}
+
+/// Bounded, serial background work which is cancelled when leadership or resource health is lost.
+fn spawn_healthy_maintenance<G, F, Fut>(
+    every: Duration,
+    bound: Duration,
+    mut shutdown: watch::Receiver<bool>,
+    gate: G,
+    pass: F,
+) -> JoinHandle<()>
+where
+    G: Fn() -> bool + Send + 'static,
+    F: Fn() -> Fut + Send + 'static,
+    Fut: Future<Output = anyhow::Result<()>> + Send + 'static,
+{
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            if *shutdown.borrow() {
+                return;
+            }
+            tokio::select! {
+                biased;
+                _ = shutdown.changed() => return,
+                _ = tick.tick() => {}
+            }
+            if *shutdown.borrow() {
+                return;
+            }
+            if !gate() {
+                continue;
+            }
+            let work = tokio::time::timeout(bound, pass());
+            tokio::pin!(work);
+            let mut health = tokio::time::interval(Duration::from_millis(100));
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => return,
+                    _ = health.tick() => {
+                        if !gate() {
+                            tracing::warn!("background maintenance cancelled after health or leadership loss; pending work will be retried");
+                            break;
+                        }
+                    }
+                    result = &mut work => {
+                        match result {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => tracing::warn!(%error, "background preparation failed"),
+                            Err(_) => tracing::warn!("background preparation timed out"),
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+    })
+}
+
 struct Inner {
     node: Arc<NodeImpl>,
     scheduler: Scheduler,
@@ -714,6 +1076,7 @@ struct Inner {
     shutdown_tx: watch::Sender<bool>,
     servers: Mutex<Vec<JoinHandle<std::io::Result<()>>>>,
     background: Mutex<Vec<JoinHandle<()>>>,
+    cluster_node: rt_cluster::ClusterNode,
     /// The passes of the periodic jobs in `background`, for [`RunningServer::run_periodic_for_test`].
     periodic: Vec<PeriodicPass>,
     api: ApiState,
@@ -821,6 +1184,7 @@ impl RunningServer {
     pub async fn shutdown(self) {
         let inner = self.inner;
         inner.node.start_drain();
+        inner.api.backups.cancel();
         // WebSockets were told the node goes away (1001): give their close handshakes and the
         // event tasks they started `ws.drain_grace`.
         let grace = Instant::now() + inner.api.config.load().ws.drain_grace;
@@ -845,6 +1209,7 @@ impl RunningServer {
         for b in inner.background.lock().drain(..) {
             b.abort();
         }
+        inner.cluster_node.shutdown().await;
         inner.control.flush_usage().await;
         save_cache_freq(&*inner.api.meta, &inner.node.deno_cache, &inner.node.wasm_cache).await;
         if let Err(e) = inner.logs.flush() {
@@ -975,7 +1340,7 @@ fn bind_private_unix(path: &Path) -> Result<tokio::net::UnixListener, ServerErro
 }
 
 /// Free bytes available to this process on the filesystem holding `path` (`statvfs`).
-fn free_disk_bytes(path: &Path) -> Option<u64> {
+pub(crate) fn free_disk_bytes(path: &Path) -> Option<u64> {
     use std::os::unix::ffi::OsStrExt;
     let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
     // SAFETY: `statvfs` is a plain C struct of integers, for which all-zero bytes are a valid value.
@@ -1055,6 +1420,10 @@ async fn seed_daily_usage(meta: &Arc<dyn MetaStore>, tenants: &DashMap<TenantId,
                 if invocations > 0 || egress > 0 {
                     quotas.seed_daily(tenant, now.timestamp_millis(), invocations, egress);
                 }
+                let cpu = rows.iter().fold(0u64, |a, r| a.saturating_add(r.cpu_ms));
+                if cpu > 0 {
+                    quotas.seed_daily_cpu(tenant, now.timestamp_millis(), cpu);
+                }
             }
             Err(e) => {
                 tracing::warn!(%tenant, error = %e, "usage seed failed: the tenant's daily counters start at zero")
@@ -1086,6 +1455,54 @@ async fn load_tables(
         }
     }
     Ok(())
+}
+
+/// Schedules the engine runs that the freshly restored catalog no longer has.
+fn stale_schedules(
+    known: &HashMap<ScheduleId, ServiceId>,
+    fresh: &std::collections::HashSet<ScheduleId>,
+) -> Vec<ScheduleId> {
+    known.keys().filter(|id| !fresh.contains(id)).copied().collect()
+}
+
+/// A follower applied the leader's catalog (cluster): rebuild the tenant, key, route and service tables
+/// from `meta.db`, dropping tenants the catalog no longer has.
+async fn reload_catalog(
+    meta: &Arc<dyn MetaStore>,
+    tenants: &DashMap<TenantId, Tenant>,
+    keys: &KeyCache,
+    state: &ApiState,
+    node: &NodeImpl,
+) {
+    node.control.invalidate_all_env();
+    match meta.all_schedules().await {
+        Ok(all) => {
+            let stale = stale_schedules(&node.sched_services.lock(), &all.iter().map(|s| s.id).collect());
+            for id in stale {
+                node.sched_services.lock().remove(&id);
+                node.schedules.remove(id);
+            }
+            for s in all {
+                node.sched_services.lock().insert(s.id, s.service_id);
+                if let Err(e) = node.schedules.upsert(s) {
+                    tracing::warn!(error = %e, "schedule rejected by the engine");
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "schedules not reloaded from the replicated catalog"),
+    }
+    let fresh = DashMap::new();
+    if let Err(e) = load_tables(meta, &fresh, keys).await {
+        tracing::warn!(error = %e, "tenant tables not reloaded from the replicated catalog");
+    } else {
+        tenants.retain(|id, _| fresh.contains_key(id));
+        for (id, t) in fresh {
+            tenants.insert(id, t);
+        }
+    }
+    if let Err(e) = rt_api::refresh_routes(state).await {
+        tracing::warn!(error = %e.message, "routes not refreshed from the replicated catalog");
+    }
 }
 
 pub async fn start_with(
@@ -1198,6 +1615,10 @@ pub async fn start_with(
     if let Some(f) = &opts.faults.meta {
         meta_db.inject_faults(f.clone());
     }
+    let backup_meta = meta_db.clone();
+    let tls_meta = backup_meta.clone();
+    let asset_meta = backup_meta.clone();
+    let catalog_meta = backup_meta.clone();
     let meta: Arc<dyn MetaStore> = meta_db;
     // queue.db also holds the one-off schedules of std:schedule (its `delayed` table).
     let queue_db = SqliteQueueStore::open(
@@ -1209,12 +1630,28 @@ pub async fn start_with(
         queue_db.inject_faults(f.clone());
     }
     let queue: Arc<dyn QueueStore> = queue_db.clone();
+    let streams: Arc<dyn StreamStore> =
+        SqliteStreamStore::open(&data_dir.join("streams.db")).map_err(startup("streams.db"))?;
     let artifacts: Arc<dyn ArtifactStore> =
         LocalArtifactStore::open(&data_dir.join("artifacts")).map_err(startup("artifact store"))?;
     let meta = match opts.meta_layer {
         Some(layer) => layer(meta),
         None => meta,
     };
+
+    // Fetches too: their versions end as failed, never stuck in `fetching`.
+    let failed = meta
+        .fail_interrupted_fetches()
+        .await
+        .map_err(startup("recover fetches"))?;
+    if failed > 0 {
+        tracing::info!(failed, "failed the fetches interrupted by the last stop");
+    }
+    // A crash leaves switches open; their tasks died with the process.
+    let closed = meta.recover_switches().await.map_err(startup("recover switches"))?;
+    if closed > 0 {
+        tracing::info!(closed, "closed switches interrupted by the last stop");
+    }
 
     // 4. security services and tables. The system tenant owns the operator SDK services.
     meta.ensure_tenant(
@@ -1298,6 +1735,35 @@ pub async fn start_with(
     }
     let data: Arc<dyn ServiceDataStore> = local_data.clone();
 
+    // Node backups: the manager's own thread, not the blocking pool; see `rt-backup`.
+    let backups = rt_backup::manager::BackupManager::new(
+        rt_backup::manager::BackupConfig {
+            enabled: cfg.backup.enabled,
+            schedule: cfg.backup.schedule.clone(),
+            dir: if cfg.backup.dir.is_empty() {
+                data_dir.join("backups")
+            } else {
+                PathBuf::from(&cfg.backup.dir)
+            },
+            keep_last: cfg.backup.keep_last,
+            free_floor_bytes: BACKUP_FREE_FLOOR,
+            encrypt_to: cfg.backup.encrypt_to.clone(),
+            allow_plaintext_remote: cfg.backup.allow_plaintext_remote,
+            remote: crate::backup::remote_config(&cfg).map_err(startup("backup.s3"))?,
+        },
+        rt_backup::create::Sources {
+            data_dir: data_dir.clone(),
+            data: local_data.clone(),
+            secrets: secrets_backend.clone(),
+            master: master.clone(),
+        },
+        backup_meta,
+        Some(metrics.clone()),
+        tokio::runtime::Handle::current(),
+    )
+    .map_err(startup("backup.schedule"))?;
+    backups.startup_sweep().await.map_err(startup("backup sweep"))?;
+
     let audit: Arc<dyn AuditSink> = Arc::new(ServerAudit {
         events: control.event_sender(),
         base: audit_base,
@@ -1320,8 +1786,30 @@ pub async fn start_with(
         allow_https_downgrade: cfg.egress.allow_https_downgrade,
         ..EgressGuardConfig::default()
     };
-    let egress: Arc<dyn EgressGuard> =
-        Arc::new(GuardedEgress::new(guard_cfg.clone(), denylist.clone()).with_metrics(metrics.clone()));
+    let guest_guard_cfg = guard_cfg.clone();
+    #[cfg(debug_assertions)]
+    let guest_guard_cfg = rt_host::local_test_origin::apply_to_guests(guest_guard_cfg);
+    let tcp = Arc::new(rt_host::TcpEgress::new(
+        rt_host::TcpEgressConfig::from_config(&cfg.egress, &guest_guard_cfg),
+        denylist.clone(),
+    ));
+    let egress: Arc<dyn EgressGuard> = Arc::new(
+        GuardedEgress::new(guest_guard_cfg, denylist.clone())
+            .with_metrics(metrics.clone())
+            .with_tcp(tcp),
+    );
+    let archives: Arc<dyn rt_api::ArchiveFetcher> = opts.archive_fetcher.clone().unwrap_or_else(|| {
+        let guard = GuardedEgress::new(crate::archive_fetch::archive_guard_config(&guard_cfg), denylist.clone())
+            .with_metrics(metrics.clone());
+        Arc::new(crate::archive_fetch::GuardedArchiveFetcher::new(
+            Arc::new(guard),
+            data_dir.clone(),
+        ))
+    });
+    let telemetry_egress: Arc<dyn EgressGuard> = Arc::new(
+        GuardedEgress::new(crate::telemetry::guard_config(&guard_cfg), denylist.clone()).with_metrics(metrics.clone()),
+    );
+    let guard_cfg_for_vault = guard_cfg.clone();
     let trusted_egress: Arc<dyn EgressGuard> =
         Arc::new(GuardedEgress::for_trusted_endpoints(guard_cfg, denylist.clone()).with_metrics(metrics.clone()));
     let plan_of = {
@@ -1336,6 +1824,8 @@ pub async fn start_with(
     let platform = Arc::new(ConfigBindings::new(cfg.binding.clone(), plan_of, trusted_egress));
     let late_calls = Arc::new(LateCalls { inner: OnceLock::new() });
     let late_sockets = Arc::new(LateSockets { inner: OnceLock::new() });
+    let late_events = Arc::new(LateEvents { inner: OnceLock::new() });
+    let asset_store = rt_store::AssetStore::open(&data_dir, asset_meta.clone()).map_err(startup("asset store"))?;
     let host = HostServices::new(HostDeps {
         data: data.clone(),
         queue: queue.clone(),
@@ -1349,10 +1839,14 @@ pub async fn start_with(
         mem: mem.clone(),
         sockets: late_sockets.clone(),
         policy: Some(policy.clone()),
-    });
+    })
+    .with_pubsub(late_events.clone())
+    .with_streams(late_events.clone())
+    .with_assets(asset_store.clone(), asset_meta.clone());
 
     // 6. engines and caches
-    let dcfg = DenoExecutorConfig::from_config(&cfg);
+    let machines = cfg.resolve_processors(std::thread::available_parallelism().map_or(1, |n| n.get() as u32));
+    let dcfg = DenoExecutorConfig::from_config(&cfg).with_budget(budget.bytes, machines);
     rt_exec_deno::init_v8_once(&dcfg);
     let deno_fp = rt_exec_deno::engine_fingerprint(&dcfg.v8_flags);
     let max_memory = u64::from(
@@ -1373,7 +1867,7 @@ pub async fn start_with(
         pool: sizing,
         fuel: cfg.wasm.fuel,
     })
-    .map_err(startup("wasmtime engine"))?;
+    .map_err(|e| ServerError::Startup(format!("wasmtime engine: {e:#}")))?;
     // Idle (reusable / warm) WASM instances of all Machines hold at most half the pool's slots.
     let idle_slots = IdleSlots::for_pool(&sizing);
     let ticker = EpochTicker::spawn(engine.clone(), EPOCH_TICK);
@@ -1489,6 +1983,8 @@ pub async fn start_with(
     // Warm-capacity targets the autoscaler publishes (D-A3/D-A4); both executors read this same
     // `Arc` (`Scheduler::warm_targets` returns it too).
     let warm_targets = WarmTargets::new();
+    let deno_migrations = DenoMigrationBridge::default();
+    let machine_migrations = deno_migrations.clone();
     let (host_d, metrics_d) = (host.clone(), metrics.clone());
     let dcfg_d = dcfg.clone().with_warm_targets(warm_targets.clone());
     let (host_w, engine_w, warm_w) = (host.clone(), engine.clone(), warm_targets.clone());
@@ -1498,7 +1994,11 @@ pub async fn start_with(
     let mut sb = Scheduler::builder(sched_cfg, clock.clone(), mem.clone())
         .warm_targets(warm_targets.clone())
         .executor(
-            move || DenoExecutor::new(dcfg_d.clone(), host_d.clone()).with_metrics(metrics_d.clone()),
+            move || {
+                DenoExecutor::new(dcfg_d.clone(), host_d.clone())
+                    .with_metrics(metrics_d.clone())
+                    .with_migration_bridge(machine_migrations.clone())
+            },
             deno_cache.clone(),
             deno_fp,
         )
@@ -1525,6 +2025,7 @@ pub async fn start_with(
         sb = sb.schedtrace(Duration::from_millis(ms), Arc::new(|line: &str| eprintln!("{line}")));
     }
     let scheduler = sb.build().map_err(startup("scheduler"))?;
+    deno_migrations.expect_machines(scheduler.snapshot().machines.len());
     deno_cache.bind_scheduler(scheduler.clone());
     wasm_cache.bind_scheduler(scheduler.clone());
 
@@ -1535,6 +2036,7 @@ pub async fn start_with(
         routes: routes.clone(),
         services: service_table.clone(),
         unfloored: ArcSwap::default(),
+        quotas: quotas.clone(),
     });
     let persist_next_due: rt_triggers::PersistNextDue = {
         let meta = meta.clone();
@@ -1547,12 +2049,27 @@ pub async fn start_with(
             });
         })
     };
+    let fence = Arc::new(rt_store::EpochFence::new());
+    let cluster_node = rt_cluster::ClusterNode::open(&data_dir, &cfg.cluster)
+        .await
+        .map_err(startup("cluster"))?;
+    let cluster = Arc::new(crate::cluster::ClusterAdapter::new(
+        cluster_node.clone(),
+        &data_dir,
+        &cfg.cluster.peer_listen,
+    ));
     let schedule_engine = Arc::new(
         ScheduleEngine::new(clock.clone(), scheduler.clone(), specs.clone())
             .with_metrics(metrics.clone())
             .with_persist(persist_next_due)
             // `plan.allowed_triggers` at fire time too (in-memory plan cache, never meta.db).
-            .with_plans(plans.clone()),
+            .with_plans(plans.clone())
+            // Disarmed until `cluster::arm_initial` / the leadership task decide (single mode arms at once).
+            .with_fence(fence.clone())
+            .with_service_gate({
+                let cluster = cluster.clone();
+                Arc::new(move |service| cluster.dispatches_service(service))
+            }),
     );
     let queue_engine = Arc::new(
         QueueEngine::new(
@@ -1625,6 +2142,71 @@ pub async fn start_with(
         flood_close_after: ws.flood_close_after,
         ..HubConfig::default()
     };
+    // Events: pub/sub deliveries, stream batches and async invocations go through the same submit.
+    let pubsub = Arc::new(
+        PubsubRouter::new(specs.clone(), submit.clone())
+            .with_metrics(metrics.clone())
+            .with_quota(pubsub_quota(quotas.clone())),
+    );
+    let stream_engine = Arc::new(
+        StreamEngine::new(
+            StreamEngineConfig::default(),
+            streams.clone(),
+            specs.clone(),
+            submit.clone(),
+            clock.clone(),
+        )
+        .with_metrics(metrics.clone()),
+    );
+    let async_engine = Arc::new(
+        AsyncEngine::new(
+            AsyncEngineConfig {
+                max_concurrency: cfg.queue.max_concurrency.max(1) as usize,
+                ..AsyncEngineConfig::default()
+            },
+            queue_db.clone(),
+            Arc::new(crate::specs::AsyncTasks {
+                specs: specs.clone(),
+                secrets: secrets_backend.clone(),
+            }),
+            submit.clone(),
+            clock.clone(),
+        )
+        .with_metrics(metrics.clone())
+        .with_quota(async_quota(quotas.clone())),
+    );
+    let vault_sync = vault_sync_of(
+        &cfg,
+        &guard_cfg_for_vault,
+        denylist.clone(),
+        &meta,
+        &secrets_backend,
+        control.event_sender(),
+    )
+    .map_err(startup("secrets.vault"))?;
+    let data_events_pump = Arc::new(rt_triggers::data_events::DataEventsPump::new(
+        local_data.clone(),
+        streams.clone(),
+        Arc::new(PumpHost {
+            specs: specs.clone(),
+            events: control.event_sender(),
+            stream_engine: stream_engine.clone(),
+            subs: parking_lot::Mutex::new(None),
+        }),
+    ));
+    let notify_stream: rt_triggers::events::StreamNotify = {
+        let se = stream_engine.clone();
+        Arc::new(move |t| se.notify(t))
+    };
+    let events = EventDispatcher::new(
+        routes.clone(),
+        pubsub.clone(),
+        streams.clone(),
+        plans.clone(),
+        notify_stream,
+    )
+    .with_quota(pubsub_quota(quotas.clone()));
+    let _ = late_events.inner.set(Arc::new(events));
     let sockets = SocketHub::new(hub_cfg, submit, socket_tasks, tokio::runtime::Handle::current());
     sockets.set_metrics(metrics.clone());
     let _ = late_sockets.inner.set(sockets.clone());
@@ -1646,6 +2228,8 @@ pub async fn start_with(
 
     let (build_tx, mut build_rx) = mpsc::unbounded_channel::<BuildJob>();
     let node = Arc::new(NodeImpl {
+        host: Arc::new(rt_obs::HostSampler::new(rt_obs::HostSources::system(data_dir.clone()))),
+        policy: policy.clone(),
         config: config.clone(),
         draining: AtomicBool::new(false),
         stalled: AtomicBool::new(false),
@@ -1657,6 +2241,7 @@ pub async fn start_with(
         schedules: schedule_engine.clone(),
         queue_engine: queue_engine.clone(),
         queue_db: queue_db.clone(),
+        streams: streams.clone(),
         sched_services: Mutex::new(HashMap::new()),
         build_tx,
         deno_cache: deno_cache.clone(),
@@ -1668,16 +2253,79 @@ pub async fn start_with(
         config_write: Mutex::new(()),
         floored: Mutex::new(std::collections::HashSet::new()),
         sockets: sockets.clone(),
+        pubsub,
+        stream_engine: stream_engine.clone(),
+        data_events: data_events_pump.clone(),
+        vault_sync: vault_sync.clone(),
+        async_engine: async_engine.clone(),
     });
 
+    // The first sample at startup: the node series and the status deltas have a base right away.
+    node.host.sample(now_ms(), governor.stats().committed_bytes);
+    {
+        // Heartbeats carry the host sample: cpu from the sampler, memory as committed / budget.
+        let (host, gov) = (node.host.clone(), governor.clone());
+        cluster_node.set_host_metrics(Arc::new(move || {
+            let cpu = host.live(now_ms()).cpu_pct;
+            let budget = gov.budget_bytes();
+            let mem =
+                (budget > 0).then(|| (gov.stats().committed_bytes as f64 / budget as f64 * 100.0).clamp(0.0, 100.0));
+            (cpu, mem)
+        }));
+    }
+
     // 10. API state and routers
+    let buckets = Arc::new(IngressBuckets::default());
+    let ingress = Arc::new(IngressCache::default());
+    let refresher: Arc<dyn RouteRefresh> = Arc::new(ApiRouteRefresh {
+        meta: meta.clone(),
+        routes: routes.clone(),
+        buckets: buckets.clone(),
+        ingress: ingress.clone(),
+        service_table: service_table.clone(),
+        node: node.clone(),
+    });
+    let refresher = match opts.route_refresh_layer {
+        Some(layer) => layer(refresher),
+        None => refresher,
+    };
+    let promoter = Promoter::new(PromoterDeps {
+        data: data.clone(),
+        meta: meta.clone(),
+        scheduler: scheduler.clone(),
+        config: config.clone(),
+        plans: plans.clone(),
+        clock: opts.promote_clock.unwrap_or_else(|| clock.clone()),
+        events: control.event_sender(),
+        refresher,
+    });
+    control.set_promoter(&promoter);
+    let tls = crate::tls::init(
+        &cfg,
+        tls_meta,
+        Arc::new(local_secrets(&master, master_previous.as_ref())),
+        plans.clone(),
+        None,
+        routes.clone(),
+    )
+    .await?;
+    let tls_status: Arc<dyn rt_api::state::TlsStatus> = match tls.as_ref().and_then(|t| t.manager.clone()) {
+        Some(m) => Arc::new(crate::tls::TlsStatusView(m)),
+        None => Arc::new(rt_api::state::NoTls),
+    };
     let state = ApiState {
+        backups: Arc::new(crate::backup::BackupCtl(backups.clone())),
+        // On the data directory's filesystem: an import is renamed into place.
+        app_bundles: rt_api::app_bundle::AppBundles::new(data_dir.join("app-bundles")),
+        promoter,
         config: config.clone(),
         meta: meta.clone(),
         artifacts: artifacts.clone(),
         queue: queue.clone(),
         delayed: queue_db.clone(),
         data: data.clone(),
+        streams: streams.clone(),
+        invocations: queue_db.clone(),
         scheduler: scheduler.clone(),
         routes: routes.clone(),
         auth: authenticator,
@@ -1695,16 +2343,93 @@ pub async fn start_with(
         node: node.clone(),
         idem: Arc::new(IdemStore::default()),
         sse: Arc::new(SseLimiter::default()),
-        buckets: Arc::new(IngressBuckets::default()),
+        buckets,
         service_table: service_table.clone(),
         tenant_table: tenant_table.clone(),
-        ingress: Arc::new(IngressCache::default()),
+        ingress,
         sockets: sockets.clone(),
+        data_browse: Arc::default(),
+        fetches: Arc::default(),
         uploads: Arc::new(tokio::sync::Semaphore::new(rt_api::MAX_CONCURRENT_UPLOADS)),
+        archives,
+        tls: tls_status,
+        dns: Arc::new(rt_api::state::NoDns),
+        cluster: cluster.clone(),
+        assets: Arc::new(rt_api::assets::Assets::new(asset_store.clone(), asset_meta.clone())),
     };
+    // Catalog writes on the leader wait (bounded) for one follower to pull them: see `cluster`.
+    let replication = Arc::new(crate::cluster::ReplicationSync::new(
+        cluster.clone(),
+        catalog_meta.clone(),
+    ));
+    let barrier = axum::middleware::from_fn_with_state(replication.clone(), crate::cluster::replication_barrier);
+    {
+        let migrations = crate::cluster::migration::MigrationRuntime::new(
+            &cluster,
+            local_data.clone(),
+            queue_db.clone(),
+            catalog_meta.clone(),
+            artifacts.clone(),
+        );
+        migration_hooks::install(&migrations, node.clone(), deno_migrations.clone(), t2.clone());
+        let _ = cluster.migrations.set(migrations.clone());
+        let _ = cluster.metrics.set(metrics.clone());
+        let _ = cluster.queue.set(queue_db.clone());
+        let _ = cluster.services.set(service_table.clone());
+        let standby_deno = deno_migrations.clone();
+        let _ = cluster
+            .is_warm
+            .set(Arc::new(move |service| standby_deno.is_warm(service)));
+        let migration_metrics = metrics.clone();
+        let _ = migrations.observer.set(Arc::new(move |observation| {
+            use crate::cluster::migration::MigrationObservation;
+            match observation {
+                MigrationObservation::Phase { phase, seconds } => {
+                    let phase = format!("{phase:?}");
+                    migration_metrics
+                        .migration_phase_seconds
+                        .with_label_values(&[&phase])
+                        .observe(seconds);
+                }
+                MigrationObservation::Pause { seconds } => migration_metrics.migration_pause_seconds.observe(seconds),
+                MigrationObservation::Result { result } => {
+                    migration_metrics.migration_total.with_label_values(&[result]).inc()
+                }
+                MigrationObservation::Bytes { kind, bytes } => migration_metrics
+                    .migration_bytes_copied
+                    .with_label_values(&[kind])
+                    .inc_by(bytes),
+                MigrationObservation::Catchup => migration_metrics.migration_catchup_rounds.inc(),
+            }
+        }));
+        let peer_routes = crate::cluster::peer_routes(
+            cluster_node.clone(),
+            local_data.clone(),
+            artifacts.clone(),
+            catalog_meta.clone(),
+            replication,
+            invoke_router(state.clone(), Listener::Public),
+            control_router(state.clone()).layer(barrier.clone()),
+        );
+        cluster.set_peer_routes(
+            peer_routes
+                .merge(migrations.routes())
+                .merge(cluster.data_plane_routes()),
+        );
+        crate::cluster::arm_initial(&cluster, &schedule_engine, &fence);
+        if cluster.is_member() {
+            cluster.serve_peers().await.map_err(startup("cluster peer listener"))?;
+        }
+    }
     rt_api::refresh_routes(&state)
         .await
         .map_err(|e| ServerError::Startup(e.message))?;
+    let swept = rt_api::app_bundle::sweep_interrupted_imports(&state)
+        .await
+        .map_err(|e| ServerError::Startup(e.message))?;
+    if swept > 0 {
+        tracing::info!(swept, "removed the services of imports interrupted by the last stop");
+    }
 
     // Schedules persisted in meta.db come back (missed ticks are not backfilled, TRG-08).
     for sch in meta.all_schedules().await.map_err(startup("schedules"))? {
@@ -1777,9 +2502,21 @@ pub async fn start_with(
         }
     };
     let mut servers: Vec<JoinHandle<std::io::Result<()>>> = Vec::new();
+    let mut public_router = invoke_router(state.clone(), Listener::Public);
+    if let Some(t) = &tls {
+        public_router = crate::tls::public_front(public_router, t);
+        crate::tls::bind_tls(
+            t,
+            invoke_router(state.clone(), Listener::Public),
+            &limits,
+            &shutdown_rx,
+            &mut servers,
+        )
+        .await?;
+    }
     let public = bind_tcp(
         &cfg.listeners.public,
-        invoke_router(state.clone(), Listener::Public),
+        public_router,
         &limits,
         &shutdown_rx,
         &mut servers,
@@ -1787,7 +2524,7 @@ pub async fn start_with(
     .await?;
     let control_addr = bind_tcp(
         &cfg.listeners.control,
-        control_router(state.clone()),
+        control_router(state.clone()).layer(barrier),
         &limits,
         &shutdown_rx,
         &mut servers,
@@ -1839,13 +2576,103 @@ pub async fn start_with(
     // 12. background tasks
     let mut background: Vec<JoinHandle<()>> = Vec::new();
     let mut periodic: Vec<PeriodicPass> = Vec::new();
+    if let Some(m) = tls.as_ref().and_then(|t| t.manager.clone()) {
+        let (task, pass) = spawn_periodic(cfg.acme.check_interval, false, move |_| {
+            let m = m.clone();
+            async move { m.tick().await }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    {
+        // The cluster's shared S3 blob backend: switched on/off on every node as the replicated settings change.
+        let assets = asset_store.clone();
+        let mut rx = cluster_node.blob_store_watch();
+        background.push(tokio::spawn(async move {
+            loop {
+                let cfg = rx.borrow_and_update().clone();
+                let on = cfg.is_some();
+                match assets.set_remote(cfg) {
+                    Ok(()) => tracing::info!(shared = on, "blob store backend updated"),
+                    Err(e) => tracing::warn!(error = %e, "blob store backend rejected"),
+                }
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+    {
+        // Unreferenced asset blobs and expired upload sessions.
+        let assets = asset_store.clone();
+        let (task, pass) = spawn_periodic(ASSET_GC_INTERVAL, true, move |_| {
+            let (assets, meta) = (assets.clone(), asset_meta.clone());
+            async move {
+                match assets.gc(rt_store::ASSET_GRACE).await {
+                    Ok(g) if g.blobs + g.strays > 0 => {
+                        tracing::info!(blobs = g.blobs, strays = g.strays, bytes = g.bytes, "asset gc");
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!(error = %e, "asset gc failed"),
+                }
+                if let Err(e) = meta.asset_uploads_purge_expired(now_ms()).await {
+                    tracing::warn!(error = %e, "purging expired asset uploads failed");
+                }
+            }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    background.extend(crate::telemetry::start(
+        &cfg,
+        meta.clone(),
+        stats.clone(),
+        telemetry_egress,
+        Some(metrics.clone()),
+    ));
     {
         let e = schedule_engine.clone();
         background.push(tokio::spawn(async move { e.run().await }));
+        // Cluster: leader-driven arming of schedules (+ epoch fence) and WAL replication on followers.
+        background.push(tokio::spawn(crate::cluster::run_leadership(
+            cluster.clone(),
+            schedule_engine.clone(),
+            fence.clone(),
+        )));
+        let on_catalog: crate::cluster::CatalogHook = {
+            let (meta, tenants, keys, state, node) = (
+                meta.clone(),
+                tenant_table.clone(),
+                keys.clone(),
+                state.clone(),
+                node.clone(),
+            );
+            Arc::new(move || {
+                let (meta, tenants, keys, state, node) =
+                    (meta.clone(), tenants.clone(), keys.clone(), state.clone(), node.clone());
+                Box::pin(async move { reload_catalog(&meta, &tenants, &keys, &state, &node).await })
+            })
+        };
+        if let Some(migrations) = cluster.migrations.get() {
+            let _ = migrations.catalog_hook.set(on_catalog.clone());
+            background.push(tokio::spawn(migrations.clone().run()));
+        }
+        background.push(tokio::spawn(crate::cluster::run_replication(
+            cluster.clone(),
+            local_data.clone(),
+            service_table.clone(),
+            catalog_meta,
+            artifacts.clone(),
+            on_catalog,
+        )));
         let q = queue_engine.clone();
         background.push(tokio::spawn(async move { q.run().await }));
         let d = delayed_engine.clone();
         background.push(tokio::spawn(async move { d.run().await }));
+        let se = stream_engine.clone();
+        background.push(tokio::spawn(async move { se.run().await }));
+        let ae = async_engine.clone();
+        background.push(tokio::spawn(async move { ae.run().await }));
         // Durable objects' alarms: the pending ones come back from each durable service's data.
         let hub = sockets.clone();
         background.push(tokio::spawn(async move { hub.run_alarms().await }));
@@ -1982,7 +2809,16 @@ pub async fn start_with(
         let mem_check = cfg.memory.check_interval.max(Duration::from_millis(100));
         let mem_every = (mem_check.as_millis() / 100).max(1) as u64;
         node.heartbeat();
+        let vault = vault_sync.clone();
+        let vault_node: Arc<dyn NodeInfo> = node.clone();
+        let (sweep_services, sweep_plans) = (service_table.clone(), plans.clone());
         let (task, pass) = spawn_periodic(Duration::from_millis(100), false, move |n| {
+            // Once a second; the pass itself runs on its own task, so Vault cannot hold this tick.
+            if n % 10 == 0 {
+                if let Some(v) = &vault {
+                    v.tick(vault_node.clone());
+                }
+            }
             let (node, sched, metrics, stats, logs) = (
                 node.clone(),
                 sched.clone(),
@@ -1992,6 +2828,7 @@ pub async fn start_with(
             );
             let (dc, wc, governor, cache_dir) = (dc.clone(), wc.clone(), governor.clone(), cache_dir.clone());
             let (meta_m, queue_m, specs_m) = (meta_m.clone(), queue_m.clone(), specs_m.clone());
+            let (sweep_services, sweep_plans) = (sweep_services.clone(), sweep_plans.clone());
             async move {
                 node.heartbeat();
                 if n.is_multiple_of(mem_every) {
@@ -2004,6 +2841,10 @@ pub async fn start_with(
                 if n.is_multiple_of(10) {
                     stats.merge_shards();
                     metrics.observe_sched(&sched.snapshot());
+                }
+                if n.is_multiple_of(HOST_SAMPLE_EVERY_TICKS) {
+                    let (host, committed) = (node.host.clone(), governor.stats().committed_bytes);
+                    let _ = tokio::task::spawn_blocking(move || host.sample(now_ms(), committed)).await;
                 }
                 if n.is_multiple_of(100) {
                     dc.sweep_idle(Instant::now());
@@ -2025,7 +2866,11 @@ pub async fn start_with(
                     .await;
                 }
                 if n.is_multiple_of(36_000) {
-                    logs.sweep_retention(now_ms());
+                    let services = sweep_services.load();
+                    logs.sweep_retention_for(now_ms(), &|id| {
+                        let svc = services.get(&id)?;
+                        Some(sweep_plans.plan_arc(svc.tenant_id).log_retention_days).filter(|d| *d > 0)
+                    });
                 }
                 if n.is_multiple_of(600) {
                     // Decrypted secrets of services nobody ran for 10 minutes leave memory.
@@ -2066,6 +2911,16 @@ pub async fn start_with(
         periodic.push(pass);
     }
     {
+        // Data-change outboxes into their topics (R14). Idle services cost an atomic load.
+        let pump = data_events_pump.clone();
+        let (task, pass) = spawn_periodic(Duration::from_secs(1), true, move |n| {
+            let pump = pump.clone();
+            async move { pump.pass(n).await }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    {
         // Expired KV rows are hidden on read but only deleted here (B3.7). Each service's sweep
         // runs on the fair blocking pool in its tenant's lane; only open databases are swept.
         let local_data = local_data.clone();
@@ -2077,6 +2932,28 @@ pub async fn start_with(
                     Ok(n) => tracing::debug!(deleted = n, "expired KV rows swept"),
                     Err(e) => tracing::warn!(error = %e, "expired-KV sweep failed"),
                 }
+            }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    {
+        // Branches past their `expires_at`, with their data.
+        let state = state.clone();
+        let (task, pass) = spawn_periodic(SCRATCH_SWEEP_INTERVAL, true, move |_| {
+            let state = state.clone();
+            async move { rt_api::branches::sweep_expired(&state).await }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+    {
+        // Idle client cells of `ingress.rate_rules`: walks every cell, so off the async threads.
+        let state = state.clone();
+        let (task, pass) = spawn_periodic(SCRATCH_SWEEP_INTERVAL, true, move |_| {
+            let state = state.clone();
+            async move {
+                let _ = tokio::task::spawn_blocking(move || state.ingress.rate_rules.prune(&state.clock)).await;
             }
         });
         background.push(task);
@@ -2096,15 +2973,113 @@ pub async fn start_with(
     {
         // Artifacts nothing references and nothing wrote or touched for the grace period: modules
         // and locks of failed builds, uploads whose version was never added.
-        let (meta, artifacts) = (meta.clone(), artifacts.clone());
+        let (meta, artifacts, holds) = (meta.clone(), artifacts.clone(), local_data.holds());
         let (task, pass) = spawn_periodic(ORPHAN_SWEEP_INTERVAL, true, move |_| {
-            let (meta, artifacts) = (meta.clone(), artifacts.clone());
+            let (meta, artifacts, holds) = (meta.clone(), artifacts.clone(), holds.clone());
             async move {
+                if holds.gc_paused() {
+                    return; // a running backup; the next pass catches up
+                }
                 match rt_store::artifact::sweep_orphans(&*meta, &*artifacts, rt_store::ARTIFACT_GRACE).await {
                     Ok(0) => {}
                     Ok(n) => tracing::info!(deleted = n, "orphaned artifacts swept"),
                     Err(e) => tracing::warn!(error = %e, "orphaned-artifact sweep failed"),
                 }
+            }
+        });
+        background.push(task);
+        periodic.push(pass);
+    }
+
+    if std::env::var_os("RT_INGRESS_CONFIG").is_some_and(|p| !p.is_empty()) {
+        // Single writer: only the fenced leader reconciles; stopped by the shutdown signal.
+        let cluster = cluster.clone();
+        let gate_node = node.clone();
+        background.push(spawn_ingress_loop(
+            INGRESS_RECONCILE_INTERVAL,
+            INGRESS_RECONCILE_TIMEOUT,
+            shutdown_rx.clone(),
+            move || {
+                gate_node.healthy()
+                    && !gate_node.draining()
+                    && rt_api::state::ClusterControl::is_fenced_leader(&*cluster)
+            },
+            crate::ingress::reconcile,
+        ));
+    }
+
+    {
+        // Only the healthy fenced leader prepares likely live deployments. No tenant invocation,
+        // download or build is admitted: prefetch only promotes verified T2 artifacts.
+        let gate_node = node.clone();
+        let gate_cluster = cluster.clone();
+        let prefetch_node = node.clone();
+        let cursor = Arc::new(Mutex::new(0usize));
+        // The interval fires at once: the first pass is skipped so a start is not warmed behind the
+        // preload settings; only the node's own lifetime (a full period) justifies a prefetch.
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        background.push(spawn_healthy_maintenance(
+            Duration::from_secs(10),
+            Duration::from_secs(1),
+            shutdown_rx.clone(),
+            move || {
+                gate_node.healthy()
+                    && !gate_node.draining()
+                    && gate_node.governor.pressure() == rt_mem::Pressure::Normal
+                    && rt_api::state::ClusterControl::is_fenced_leader(&*gate_cluster)
+            },
+            move || {
+                let node = prefetch_node.clone();
+                let cursor = cursor.clone();
+                let first = !started.swap(true, std::sync::atomic::Ordering::Relaxed);
+                async move {
+                    let services = node.specs.services.load();
+                    if first || services.is_empty() {
+                        return Ok(());
+                    }
+                    let mut offset = cursor.lock();
+                    *offset %= services.len();
+                    for service in services.values().cycle().skip(*offset).take(services.len().min(2)) {
+                        let Some((entry, _)) = node.specs.lookup(service.id) else {
+                            continue;
+                        };
+                        let key = PreparedKey {
+                            digest: entry.digest,
+                            kind: entry.runtime,
+                            engine_fp: match entry.runtime {
+                                RuntimeKind::Deno => deno_fp,
+                                RuntimeKind::Wasm => wasm_fp,
+                            },
+                        };
+                        match entry.runtime {
+                            RuntimeKind::Deno => {
+                                node.deno_cache.prefetch(std::slice::from_ref(&key), 1, 4 * MIB);
+                            }
+                            RuntimeKind::Wasm => {
+                                node.wasm_cache.prefetch(std::slice::from_ref(&key), 1, 4 * MIB);
+                            }
+                        }
+                    }
+                    *offset = (*offset + 2) % services.len();
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    if cfg.backup.enabled {
+        {
+            let cluster = cluster.clone();
+            backups.set_leader_gate(Arc::new(move || {
+                rt_api::state::ClusterControl::is_fenced_leader(&*cluster)
+            }));
+        }
+        let (backups, mem) = (backups.clone(), mem.clone());
+        let (task, pass) = spawn_periodic(BACKUP_TICK, true, move |_| {
+            let (backups, mem) = (backups.clone(), mem.clone());
+            async move {
+                let pressure = mem.pressure() != rt_mem::Pressure::Normal;
+                backups.tick(chrono::Utc::now().timestamp_millis(), pressure).await;
             }
         });
         background.push(task);
@@ -2119,6 +3094,7 @@ pub async fn start_with(
         logs: log_store,
         shutdown_tx,
         servers: Mutex::new(servers),
+        cluster_node,
         background: Mutex::new(background),
         periodic,
         api: state,
@@ -2138,6 +3114,127 @@ pub async fn start_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_loop_runs_only_as_leader_and_stops_on_shutdown_without_duplicates() {
+        let (tx, rx) = watch::channel(false);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let leader = Arc::new(AtomicBool::new(false));
+        let (r, l) = (runs.clone(), leader.clone());
+        let h = spawn_ingress_loop(
+            Duration::from_secs(1),
+            Duration::from_secs(5),
+            rx,
+            move || l.load(Ordering::SeqCst),
+            move || {
+                let r = r.clone();
+                async move {
+                    r.fetch_add(1, Ordering::SeqCst);
+                    anyhow::bail!("boom")
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(3500)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), 0, "follower must not reconcile");
+        leader.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let n = runs.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&n), "failures are retried each tick, got {n}");
+        tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h).await.unwrap().unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(runs.load(Ordering::SeqCst), n, "no pass after shutdown");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_cancels_inflight_work_when_health_is_lost() {
+        let (tx, rx) = watch::channel(false);
+        let healthy = Arc::new(AtomicBool::new(true));
+        let completed = Arc::new(AtomicBool::new(false));
+        let (gate, done) = (healthy.clone(), completed.clone());
+        let task = spawn_healthy_maintenance(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            move || gate.load(Ordering::SeqCst),
+            move || {
+                let done = done.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    done.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        healthy.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        assert!(
+            !completed.load(Ordering::SeqCst),
+            "lost health must cancel the running pass"
+        );
+        tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn maintenance_does_not_start_after_shutdown() {
+        let (tx, rx) = watch::channel(true);
+        let task = spawn_healthy_maintenance(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            || true,
+            || async { panic!("shutdown must prevent maintenance") },
+        );
+        task.await.unwrap();
+        drop(tx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ingress_cancels_a_running_pass_on_lost_gate_and_retries_when_restored() {
+        let (tx, rx) = watch::channel(false);
+        let allowed = Arc::new(AtomicBool::new(true));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let completed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (gate, starts, finishes) = (allowed.clone(), started.clone(), completed.clone());
+        let task = spawn_ingress_loop(
+            Duration::from_secs(1),
+            Duration::from_secs(30),
+            rx,
+            move || gate.load(Ordering::SeqCst),
+            move || {
+                starts.fetch_add(1, Ordering::SeqCst);
+                let finishes = finishes.clone();
+                async move {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    finishes.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        allowed.store(false, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        assert_eq!(completed.load(Ordering::SeqCst), 0);
+        assert_eq!(started.load(Ordering::SeqCst), 1);
+        allowed.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_secs(7)).await;
+        assert!(
+            completed.load(Ordering::SeqCst) >= 1,
+            "durable pending work must be retried"
+        );
+        tx.send(true).unwrap();
+        task.await.unwrap();
+    }
+
+    #[test]
+    fn schedules_missing_from_the_restored_catalog_are_stale() {
+        let (a, b) = (ScheduleId::from_u128(1), ScheduleId::from_u128(2));
+        let known: HashMap<_, _> = [(a, ServiceId::from_u128(9)), (b, ServiceId::from_u128(9))].into();
+        assert_eq!(stale_schedules(&known, &[a].into()), vec![b]);
+    }
     use rt_host::SocketHost as _;
 
     fn ctx() -> TaskCtx {
@@ -2324,6 +3421,17 @@ mod tests {
         purge_queue_rows(&queue, ServiceId::from_u128(9)).await;
         assert!(
             logs.contains("purging the queue rows of a deleted service failed"),
+            "{}",
+            logs.text()
+        );
+
+        let streams = SqliteStreamStore::open_in_memory().expect("streams");
+        let sf = rt_store::Faults::new();
+        streams.inject_faults(sf.clone());
+        sf.fail_next(1, rt_store::Fault::Io);
+        purge_stream_rows(&*streams, ServiceId::from_u128(9)).await;
+        assert!(
+            logs.contains("purging the stream rows of a deleted service failed"),
             "{}",
             logs.text()
         );

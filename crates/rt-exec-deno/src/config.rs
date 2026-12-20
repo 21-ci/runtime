@@ -47,6 +47,10 @@ pub struct DenoExecutorConfig {
     pub warm_targets: Option<Arc<WarmTargets>>,
 }
 
+/// Typical resident memory of a kept (idle, evaluated) isolate, used only to size
+/// `reuse_max_idle_total` when it is auto.
+pub const KEPT_ISOLATE_ESTIMATE: u64 = 4 * 1024 * 1024;
+
 impl Default for DenoExecutorConfig {
     fn default() -> Self {
         Self {
@@ -57,8 +61,8 @@ impl Default for DenoExecutorConfig {
             isolate_pool_per_p: 1,
             clock: ClockMode::Frozen,
             wasm_max_memory_mb: rt_types::PlanLimitsMax::default().memory_mb,
-            reuse_max_idle: 4,
-            reuse_max_idle_total: 16,
+            reuse_max_idle: 32,
+            reuse_max_idle_total: 128,
             reuse_idle_ttl: Duration::from_secs(60),
             reuse_max_uses: 1000,
             warm_targets: None,
@@ -88,6 +92,18 @@ impl DenoExecutorConfig {
             reuse_max_uses: cfg.deno.reuse_max_uses.max(1),
             warm_targets: None,
         }
+    }
+
+    /// Resolve `deno.reuse_max_idle_total = 0` (auto) from the node's memory budget and Machine
+    /// count: a quarter of the budget over [`KEPT_ISOLATE_ESTIMATE`] per kept isolate, at least
+    /// 16 and at most 1024 per Machine. Kept isolates are charged what they measurably hold and
+    /// are shed under memory pressure, so the estimate sizes the cap, not the protection.
+    pub fn with_budget(mut self, budget_bytes: u64, machines: u32) -> Self {
+        if self.reuse_max_idle_total == 0 {
+            let per_m = budget_bytes / 4 / KEPT_ISOLATE_ESTIMATE / u64::from(machines.max(1));
+            self.reuse_max_idle_total = per_m.clamp(16, 1024) as u32;
+        }
+        self
     }
 
     /// Size the kept warm sets from the scheduler's published targets (D-A3/D-A4).
@@ -146,20 +162,11 @@ mod tests {
         let d = DenoExecutorConfig::from_config(&rt_config::Config::default());
         let e = DenoExecutorConfig::default();
         assert_eq!(
-            (
-                d.reuse_max_idle,
-                d.reuse_max_idle_total,
-                d.reuse_idle_ttl,
-                d.reuse_max_uses
-            ),
-            (
-                e.reuse_max_idle,
-                e.reuse_max_idle_total,
-                e.reuse_idle_ttl,
-                e.reuse_max_uses
-            ),
+            (d.reuse_max_idle, d.reuse_idle_ttl, d.reuse_max_uses),
+            (e.reuse_max_idle, e.reuse_idle_ttl, e.reuse_max_uses),
             "rt.toml defaults and the executor's agree"
         );
+        assert_eq!(d.reuse_max_idle_total, 0, "auto until the budget is known");
         let mut cfg = rt_config::Config::default();
         cfg.deno.reuse_max_idle = 2;
         cfg.deno.reuse_max_idle_total = 5;
@@ -171,5 +178,27 @@ mod tests {
             (2, 5, Duration::from_secs(9))
         );
         assert_eq!(d.reuse_max_uses, 1, "at least the task that evaluated the module");
+        assert_eq!(
+            d.with_budget(1 << 40, 1).reuse_max_idle_total,
+            5,
+            "an explicit cap stays"
+        );
+    }
+
+    #[test]
+    fn an_auto_idle_cap_scales_with_the_budget_per_machine() {
+        const GIB: u64 = 1 << 30;
+        let auto = |budget: u64, machines: u32| {
+            DenoExecutorConfig::from_config(&rt_config::Config::default())
+                .with_budget(budget, machines)
+                .reuse_max_idle_total
+        };
+        // 15 GiB box: ~12.7 GiB budget, 8 Machines
+        assert_eq!(auto(13 * GIB, 8), 104);
+        assert!(auto(26 * GIB, 8) > auto(13 * GIB, 8));
+        // a 1 GB box keeps at least the old fixed 16; a huge one at most 1024
+        assert_eq!(auto(813 << 20, 2), 25);
+        assert_eq!(auto(GIB / 8, 8), 16);
+        assert_eq!(auto(1 << 50, 1), 1024);
     }
 }

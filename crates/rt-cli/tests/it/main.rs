@@ -6,13 +6,19 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod app;
+mod backup;
+mod branch;
+mod cluster;
 mod config_cmd;
+mod deploy_domains;
 mod env_secret;
 mod exit_codes;
 mod hosts;
 mod invoke;
 mod mcp;
 mod meta;
+mod migrations;
 mod node_misc;
 mod observe;
 mod project;
@@ -22,6 +28,9 @@ mod schedule_queue;
 mod sdk;
 mod service;
 mod sockets;
+mod streams;
+mod switch;
+mod telemetry;
 mod tenant_key;
 mod token;
 mod versions;

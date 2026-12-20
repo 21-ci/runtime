@@ -122,6 +122,16 @@ pub struct EgressGuardConfig {
     /// Pinned clients kept for connection reuse (least recently used evicted first). `0` = no
     /// reuse: a fresh client per hop.
     pub max_pooled_clients: usize,
+    /// Refuse any hop that is not `https` (archive fetches).
+    pub require_https: bool,
+    /// On a cross-origin redirect drop every caller header, not only the standard credentials:
+    /// `PRIVATE-TOKEN` and the like must not follow a redirect either (archive fetches).
+    pub drop_headers_cross_origin: bool,
+    /// One more root certificate (PEM) to trust: an operator's private CA (`secrets.vault.ca_file`).
+    pub extra_root_pem: Option<Vec<u8>>,
+    /// Debug builds only: the one `host:port` this guard may reach although its address is private.
+    #[cfg(debug_assertions)]
+    pub local_test_origin: Option<String>,
 }
 
 impl Default for EgressGuardConfig {
@@ -136,9 +146,55 @@ impl Default for EgressGuardConfig {
             allow_https_downgrade: false,
             pool_idle_timeout: Duration::from_secs(30),
             max_pooled_clients: 256,
+            require_https: false,
+            drop_headers_cross_origin: false,
+            extra_root_pem: None,
+            #[cfg(debug_assertions)]
+            local_test_origin: None,
         }
     }
 }
+
+/// The R4 e2e allowance (SECURITY.md): an exact local `host:port` and a CA file, from the
+/// environment. Absent from release: a caller outside `cfg(debug_assertions)` does not compile
+/// there, and `tests/local_test_origin.rs` checks that every use is gated.
+#[cfg(debug_assertions)]
+pub mod local_test_origin {
+    use super::EgressGuardConfig;
+
+    pub const ORIGIN_ENV: &str = "RT_TEST_LOCAL_ORIGIN";
+    pub const CA_ENV: &str = "RT_TEST_LOCAL_CA_FILE";
+    /// Also let guests reach the origin (the console's calls to its Git host).
+    pub const GUESTS_ENV: &str = "RT_TEST_LOCAL_ORIGIN_GUESTS";
+
+    /// `cfg` with the allowance when both variables are set; a CA file that cannot be read panics.
+    pub fn apply(cfg: EgressGuardConfig) -> EgressGuardConfig {
+        apply_from(cfg, |name| std::env::var(name).ok())
+    }
+
+    pub fn apply_from(mut cfg: EgressGuardConfig, env: impl Fn(&str) -> Option<String>) -> EgressGuardConfig {
+        if let (Some(origin), Some(ca)) = (env(ORIGIN_ENV), env(CA_ENV)) {
+            let pem = std::fs::read(&ca).unwrap_or_else(|e| panic!("{CA_ENV}={ca}: {e}"));
+            tracing::warn!(origin, "debug build: egress allowance for a local test origin is on");
+            cfg.local_test_origin = Some(origin);
+            cfg.extra_root_pem = Some(pem);
+        }
+        cfg
+    }
+
+    /// [`apply`] for the guests' guard, which also needs [`GUESTS_ENV`].
+    pub fn apply_to_guests(cfg: EgressGuardConfig) -> EgressGuardConfig {
+        if std::env::var(GUESTS_ENV).as_deref() == Ok("1") {
+            apply(cfg)
+        } else {
+            cfg
+        }
+    }
+}
+
+/// Every release caller fails to compile against this empty module.
+#[cfg(not(debug_assertions))]
+pub mod local_test_origin {}
 
 /// Per-service policy.
 #[derive(Clone, Debug, Default)]
@@ -148,6 +204,9 @@ pub struct EgressPolicy {
     pub denied_hosts: Vec<String>,
     /// Plan `egress_default = "deny"`: with an empty `allowed_hosts`, everything is denied.
     pub default_deny: bool,
+    /// Ports `connect()` may use: plan `egress_tcp_ports` ∩ service `egress.tcp_ports` (the node's
+    /// `tcp_allowed_ports` is applied by `TcpEgress`). Empty = no outbound TCP.
+    pub tcp_ports: Vec<u16>,
 }
 
 impl EgressPolicy {
@@ -156,7 +215,19 @@ impl EgressPolicy {
             allowed_hosts: rules.allowed_hosts.clone(),
             denied_hosts: rules.denied_hosts.clone(),
             default_deny,
+            tcp_ports: Vec::new(),
         }
+    }
+
+    /// Set the TCP ports to `rules.tcp_ports` ∩ `plan_ports`.
+    pub fn with_tcp_ports(mut self, rules: &EgressRules, plan_ports: &[u16]) -> Self {
+        self.tcp_ports = rules
+            .tcp_ports
+            .iter()
+            .copied()
+            .filter(|p| plan_ports.contains(p))
+            .collect();
+        self
     }
 
     /// Policy used by the builder's module fetcher (`build.allowed_hosts`).
@@ -165,6 +236,7 @@ impl EgressPolicy {
             allowed_hosts,
             denied_hosts: Vec::new(),
             default_deny: false,
+            tcp_ports: Vec::new(),
         }
     }
 }
@@ -298,6 +370,11 @@ pub trait EgressGuard: Send + Sync {
     async fn dial(&self, url: &Url, policy: &EgressPolicy) -> Result<Box<dyn EgressIo>, EgressError> {
         let _ = (url, policy);
         Err(EgressError::Denied)
+    }
+
+    /// The guest `connect()` guard (`cloudflare:sockets`); `None` = outbound TCP is not offered.
+    fn tcp(&self) -> Option<&crate::egress_tcp::TcpEgress> {
+        None
     }
 }
 
@@ -439,6 +516,7 @@ pub struct GuardedEgress {
     trusted: bool,
     metrics: Option<Arc<rt_obs::Metrics>>,
     pool: ClientPool,
+    tcp: Option<Arc<crate::egress_tcp::TcpEgress>>,
 }
 
 impl GuardedEgress {
@@ -452,7 +530,14 @@ impl GuardedEgress {
             trusted: false,
             metrics: None,
             pool,
+            tcp: None,
         }
+    }
+
+    /// Offer guest `connect()` through `tcp`.
+    pub fn with_tcp(mut self, tcp: Arc<crate::egress_tcp::TcpEgress>) -> Self {
+        self.tcp = Some(tcp);
+        self
     }
 
     /// Pinned clients currently cached for connection reuse.
@@ -554,17 +639,21 @@ impl GuardedEgress {
         } else if policy.default_deny {
             return Err(EgressError::Denied);
         }
+        #[cfg(debug_assertions)]
+        let exempt = self.trusted || self.cfg.local_test_origin.as_deref() == Some(&*format!("{host_name}:{port}"));
+        #[cfg(not(debug_assertions))]
+        let exempt = self.trusted;
         let ips: Vec<IpAddr> = match host {
             Host::Ipv4(a) => vec![IpAddr::V4(a)],
             Host::Ipv6(a) => vec![IpAddr::V6(a)],
             Host::Domain(d) => {
-                if is_localhost_name(d) && !self.trusted {
+                if is_localhost_name(d) && !exempt {
                     return Err(EgressError::Denied);
                 }
                 self.lookup(d).await?
             }
         };
-        self.check_addrs(&host_name, &ips, self.trusted)?;
+        self.check_addrs(&host_name, &ips, exempt)?;
         let pinned = *ips.first().ok_or(EgressError::Dns)?;
         let rewrite = |ip: IpAddr| self.rewrite.as_ref().map_or(ip, |f| f(ip));
         let dial = rewrite(pinned);
@@ -615,6 +704,10 @@ impl GuardedEgress {
                 .redirect(reqwest::redirect::Policy::none())
                 .no_proxy()
                 .connect_timeout(self.cfg.connect_timeout);
+            if let Some(pem) = &self.cfg.extra_root_pem {
+                let cert = reqwest::Certificate::from_pem(pem).map_err(|_| EgressError::Upstream)?;
+                builder = builder.add_root_certificate(cert);
+            }
             builder = if pooled {
                 builder
                     .pool_max_idle_per_host(POOL_IDLE_PER_CLIENT)
@@ -666,6 +759,9 @@ impl GuardedEgress {
             let _ = url.set_username("");
             let _ = url.set_password(None);
             url.set_fragment(None);
+            if self.cfg.require_https && url.scheme() != "https" {
+                return Err(EgressError::Denied);
+            }
             let target = self.validate_hop(&url, policy).await?;
             let mut hop_url = url.clone();
             let (client, host_override) = self.client_for_hop(&mut hop_url, &target, budget.tenant)?;
@@ -700,6 +796,9 @@ impl GuardedEgress {
                         headers.remove(header::AUTHORIZATION);
                         headers.remove(header::COOKIE);
                         headers.remove(header::PROXY_AUTHORIZATION);
+                        if self.cfg.drop_headers_cross_origin {
+                            headers = sanitize_request_headers(HeaderMap::new());
+                        }
                     }
                     if !keep_body {
                         body_bytes = Bytes::new();
@@ -779,6 +878,10 @@ impl GuardedEgress {
 
 #[async_trait]
 impl EgressGuard for GuardedEgress {
+    fn tcp(&self) -> Option<&crate::egress_tcp::TcpEgress> {
+        self.tcp.as_deref()
+    }
+
     async fn dial(&self, url: &Url, policy: &EgressPolicy) -> Result<Box<dyn EgressIo>, EgressError> {
         let tls = match url.scheme() {
             "ws" => false,
@@ -894,14 +997,14 @@ struct HopTarget {
     is_literal: bool,
 }
 
-fn is_localhost_name(host: &str) -> bool {
+pub(crate) fn is_localhost_name(host: &str) -> bool {
     let h = host.trim_end_matches('.').to_ascii_lowercase();
     h == "localhost" || h.ends_with(".localhost")
 }
 
 /// `is_blocked_ip` plus IPv6 forms that embed an IPv4 address (`::a.b.c.d`, NAT64 `64:ff9b::/96`),
 /// judged by the embedded address.
-fn address_blocked(ip: IpAddr) -> bool {
+pub(crate) fn address_blocked(ip: IpAddr) -> bool {
     if is_blocked_ip(ip) {
         return true;
     }

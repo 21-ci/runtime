@@ -148,6 +148,7 @@ async fn the_policy_table_answers_the_egress_rules_without_asking_the_control_pl
     let rules = EgressRules {
         allowed_hosts: vec!["api.example.com".into()],
         denied_hosts: vec!["bad.example.com".into()],
+        tcp_ports: Vec::new(),
     };
     let host = host(control.clone(), Some(Arc::new(TablePolicy { rules })), &dir);
     let spec = SpecBuilder::wasm().finish();

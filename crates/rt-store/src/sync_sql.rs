@@ -18,9 +18,11 @@
 //! The pool counts each connection in `storage.max_open_dbs`, evicts it with its service when it
 //! is idle, and closes it when the service is deleted; the owner reopens it on its next call.
 //! Opening (claiming a slot, which may close an idle service's connections; creating the file, WAL,
-//! bootstrap, up to 250 ms waiting for a lock) runs on the blocking pool: the Machine thread waits
-//! for it at most the statement budget and otherwise fails fast with `sql_busy`, the open going on
-//! for its next call. Connections the owner lets go are closed there too.
+//! bootstrap, up to 250 ms waiting for a lock) runs on the blocking pool: `LocalSqlSource::open`
+//! waits for it at most the statement budget, a statement that needs the connection (opened or
+//! reopened after an eviction) at most `OPEN_BUDGETS` of them (file I/O on a loaded node is not
+//! a statement); otherwise it fails fast with `sql_busy`, the open going on for its next call.
+//! Connections the owner lets go are closed there too.
 //! CPU is not metered here: the statement runs inside the task's poll, which the executor already
 //! charges to the task.
 
@@ -28,7 +30,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use rt_types::ServiceId;
 use rusqlite::fallible_iterator::FallibleIterator;
@@ -245,7 +247,7 @@ impl LocalSqlSource for LocalSource {
             in_call: Cell::new(false),
             opening: RefCell::new(None),
         };
-        match db.connect() {
+        match db.connect(db.shared.opts.sync_budget) {
             // Still opening on the blocking pool: the first statement waits for it (or fails fast).
             Err(e) if db.opening.borrow().is_some() && matches!(e.error, StoreError::SqlBusy) => Ok(db),
             Err(e) => Err(e),
@@ -330,15 +332,20 @@ fn nested_error() -> LocalError {
 /// Attempts to find the connection open (the pool may close it between two attempts).
 const OPEN_ATTEMPTS: usize = 3;
 
+/// Statement budgets a statement waits for the connection it needs to open (claiming a slot,
+/// closing an evicted service, creating the file, WAL, bootstrap: disk work a loaded node slows
+/// well past one statement's budget, and which an eviction makes happen under any statement).
+const OPEN_BUDGETS: u32 = 3;
+
 impl LocalDb {
     pub fn service(&self) -> ServiceId {
         self.svc
     }
 
     /// Make sure the connection is open: claim a slot (idle services are evicted if the node is at
-    /// `max_open_dbs`) and open it, both on the blocking pool. Waits for that at most the statement
-    /// budget, then fails fast with `sql_busy`; the open goes on and a later call installs it.
-    fn connect(&self) -> Result<(), LocalError> {
+    /// `max_open_dbs`) and open it, both on the blocking pool. Waits for that at most `wait`, then
+    /// fails fast with `sql_busy`; the open goes on and a later call installs it.
+    fn connect(&self, wait: Duration) -> Result<(), LocalError> {
         if self.slot.conn.lock().is_some() {
             return Ok(()); // LCOV_EXCL_LINE: defensive: every caller reaches connect() with no connection installed
         }
@@ -354,7 +361,7 @@ impl LocalDb {
                 self.start_open()
             }
         };
-        match rx.recv_timeout(self.shared.opts.sync_budget) {
+        match rx.recv_timeout(wait) {
             Ok(Ok(conn)) => {
                 let mut g = self.slot.conn.lock();
                 // Deregistered while it opened (its service was evicted or deleted): not installed;
@@ -433,7 +440,7 @@ impl LocalDb {
                     return r;
                 }
             }
-            self.connect()?;
+            self.connect(self.shared.opts.sync_budget * OPEN_BUDGETS)?;
         }
         Err(StoreError::SqlBusy.into()) // LCOV_EXCL_LINE: every retry finds the connection closed again; needs the pool to close it on each attempt
     }
@@ -462,7 +469,7 @@ impl LocalDb {
             precheck(sql)?;
             conn.with_guest(|c| {
                 let prep = prepare_guest_raw(c, sql).map_err(LocalError::from_sqlite)?;
-                let columns = prep.column_names().into_iter().map(str::to_string).collect();
+                let columns = prep.column_names().map(str::to_string).collect();
                 let param_names = (1..=prep.parameter_count())
                     .map(|i| prep.parameter_name(i).map(str::to_string))
                     .collect();

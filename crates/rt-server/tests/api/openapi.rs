@@ -136,7 +136,7 @@ fn curated_body(method: &str, path: &str) -> Option<(&'static str, Vec<u8>)> {
 /// control errors in the documented envelope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ac_api_01_every_response_validates_against_the_openapi_schemas() {
-    let node = start_node().await;
+    let node = start_node_with(|c| c.backup.enabled = true).await;
     let doc = fetch_doc(&node).await;
 
     // Fixtures so that path parameters point at real resources.
@@ -254,7 +254,10 @@ async fn ac_api_01_every_response_validates_against_the_openapi_schemas() {
         statuses.insert(resp.s());
         let label = format!("{} {url} -> {}", method.to_uppercase(), resp.s());
 
-        if resp.s() >= 500 {
+        // A node with no ingress instances configured answers the documented `503 disabled`; that is the
+        // feature's off state, validated below like any other documented error.
+        let ingress_off = path == "/v1/cluster/ingress" && resp.s() == 503 && resp.code() == "disabled";
+        if resp.s() >= 500 && !ingress_off {
             failures.push(format!("{label}: server error: {}", resp.text));
             continue;
         }

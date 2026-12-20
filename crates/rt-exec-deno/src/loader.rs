@@ -16,6 +16,7 @@ use rt_types::{BuildFailReason, BuildFailure, PreparedKey, TaskSpec};
 
 use crate::bundle_loader::ProducerLoader;
 use crate::config::DenoExecutorConfig;
+use crate::exts::guest_extensions;
 use crate::prepared::{init_v8_once, DenoPrepared};
 use crate::snapshot::{base_runtime_options, seal};
 
@@ -154,7 +155,7 @@ impl CodeCacheProducer for V8CodeCacheProducer {
         };
         let options = RuntimeOptions {
             module_loader: Some(Rc::new(loader)),
-            ..base_runtime_options().map_err(|e| internal(format!("no base snapshot: {e}")))?
+            ..base_runtime_options(guest_extensions()).map_err(|e| internal(format!("no base snapshot: {e}")))?
         };
         let mut runtime =
             JsRuntime::try_new(options).map_err(|e| internal(format!("cannot create the compile isolate: {e}")))?;

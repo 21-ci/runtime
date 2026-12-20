@@ -318,7 +318,7 @@ async fn ac_b37_sweep_open_deletes_expired_rows_of_every_open_service() {
                 format!("tmp{i}").as_bytes(),
                 json("x"),
                 KvSetOptions {
-                    ttl: Some(Duration::from_millis(200)),
+                    ttl: Some(Duration::from_secs(3)),
                 },
             )
             .await
@@ -331,7 +331,7 @@ async fn ac_b37_sweep_open_deletes_expired_rows_of_every_open_service() {
         0,
         "nothing has expired yet"
     );
-    tokio::time::sleep(Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(3300)).await;
     assert_eq!(store.sweep_open().await.expect("sweep"), 1 + 2 + 3);
     assert_eq!(store.sweep_open().await.expect("again"), 0);
     for n in 1..=3u128 {

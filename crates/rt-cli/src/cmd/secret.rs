@@ -54,6 +54,49 @@ pub fn run(app: &App, cmd: &SecretCmd) -> Result<()> {
                 fmt::emitln(&format!("Secret {name} set on {}.", svc.label));
             }
         }
+        SecretCmd::Put {
+            name,
+            project: pa,
+            from_file,
+        } => {
+            let value = read_value(from_file.as_deref())?;
+            let eff = crate::project::load(pa.file.as_deref(), pa.env.as_deref())?;
+            let c = app.client()?;
+            let id = super::deploy::service_id(&c, &eff)?;
+            c.send(
+                c.req(Method::PUT, &format!("/v1/services/{id}/secrets/{}", fmt::enc(name)))
+                    .json(&json!({"value": value})),
+            )?;
+            if app.json {
+                fmt::print_json(&json!({"service": id, "secret": name, "set": true}));
+            } else {
+                fmt::emitln(&format!("Secret {name} set on {}.", eff.slug));
+            }
+        }
+        SecretCmd::Bulk {
+            dotenv: file,
+            project: pa,
+        } => {
+            let text =
+                std::fs::read_to_string(file).map_err(|e| CliError::usage(format!("{}: {e}", file.display())))?;
+            let vars =
+                crate::project::parse_dotenv(&text).map_err(|e| CliError::usage(format!("{}: {e}", file.display())))?;
+            let eff = crate::project::load(pa.file.as_deref(), pa.env.as_deref())?;
+            let c = app.client()?;
+            let id = super::deploy::service_id(&c, &eff)?;
+            for (k, v) in &vars {
+                c.send(
+                    c.req(Method::PUT, &format!("/v1/services/{id}/secrets/{}", fmt::enc(k)))
+                        .json(&json!({"value": v})),
+                )?;
+            }
+            let names: Vec<&String> = vars.iter().map(|(k, _)| k).collect();
+            if app.json {
+                fmt::print_json(&json!({"service": id, "set": names}));
+            } else {
+                fmt::emitln(&format!("{} secrets set on {}.", names.len(), eff.slug));
+            }
+        }
         SecretCmd::List(a) => {
             let c = app.client()?;
             let svc = resolve(&c, &a.svc)?;
@@ -69,9 +112,25 @@ pub fn run(app: &App, cmd: &SecretCmd) -> Result<()> {
             }
             let rows: Vec<Vec<String>> = items
                 .iter()
-                .map(|s| vec![cell(s, "name"), fmt::ts_field(s, "updated_at")])
+                .map(|s| vec![cell(s, "name"), cell(s, "source"), fmt::ts_field(s, "updated_at")])
                 .collect();
-            fmt::emit(&fmt::table(&["NAME", "UPDATED"], &rows));
+            fmt::emit(&fmt::table(&["NAME", "SOURCE", "UPDATED"], &rows));
+        }
+        SecretCmd::Ref { svc, name, path, field } => {
+            let c = app.client()?;
+            let svc = resolve(&c, svc)?;
+            let url = svc.path(&format!("/secrets/{}/ref", fmt::enc(name)));
+            fmt::print_json(&c.put(&url, &json!({"path": path, "field": field}))?);
+        }
+        SecretCmd::Unref { svc, name } => {
+            let c = app.client()?;
+            let svc = resolve(&c, svc)?;
+            c.delete(&svc.path(&format!("/secrets/{}/ref", fmt::enc(name))), &[])?;
+        }
+        SecretCmd::Sync(a) => {
+            let c = app.client()?;
+            let svc = resolve(&c, &a.svc)?;
+            c.send(c.req(Method::POST, &svc.path("/secrets/sync")))?;
         }
         SecretCmd::Delete { svc, name } => {
             let c = app.client()?;

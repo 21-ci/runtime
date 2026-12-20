@@ -14,7 +14,9 @@ use serde_json::{json, Value};
 
 use crate::auth::Auth;
 use crate::control::{audit, fingerprint, idem_replay, idem_store, page_req, value_resp};
-use crate::dto::{CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView};
+use crate::dto::{
+    CreateEnvironmentBody, CreateProjectBody, EnvironmentsView, PageQuery, PatchProjectBody, ProjectPage, ProjectView,
+};
 use crate::error::{ApiError, ErrorEnvelope};
 use crate::extract::{ApiJson, ApiQuery};
 use crate::state::ApiState;
@@ -143,6 +145,10 @@ pub(crate) async fn projects_create(
     }
     let environments = b.environments.unwrap_or_else(rt_types::default_project_environments);
     check_environments(&environments)?;
+    let plan = s.plans.plan_arc(tenant);
+    crate::limits::check_environment_count(&plan, environments.len(), 0)?;
+    let counts = s.meta.tenant_counts(tenant).await?;
+    crate::limits::check_count("max_projects", counts.projects, plan.max_projects)?;
     let project = s
         .meta
         .create_project(
@@ -211,6 +217,18 @@ pub(crate) async fn projects_patch(
     }
     if let Some(e) = &b.environments {
         check_environments(e)?;
+        // A plan that shrank does not stop edits that do not grow the list.
+        let plan = s.plans.plan_arc(cur.tenant_id);
+        crate::limits::check_environment_count(&plan, e.len(), cur.environments.len())?;
+        // Topics live in an environment too: dropping one that still has topics is refused.
+        for gone in cur.environments.iter().filter(|x| !e.contains(x)) {
+            if s.streams.count_topics_in(cur.tenant_id, cur.id, Some(gone)).await? > 0 {
+                return Err(ApiError::new(
+                    "environment_in_use",
+                    format!("environment `{gone}` still has topics: delete them first"),
+                ));
+            }
+        }
     }
     let updated = s
         .meta
@@ -246,6 +264,12 @@ pub(crate) async fn projects_delete(
     a.require_scope(Scope::ServicesWrite)?;
     require_unrestricted(&a)?;
     let cur = load(&s, &a, &p).await?;
+    if s.streams.count_topics_in(cur.tenant_id, cur.id, None).await? > 0 {
+        return Err(ApiError::new(
+            "project_not_empty",
+            format!("project `{}` still has topics: delete them first", cur.slug),
+        ));
+    }
     s.meta.delete_project(cur.tenant_id, &cur.slug).await?;
     audit(
         &s,
@@ -269,6 +293,51 @@ pub(crate) async fn environments_get(State(s): State<ApiState>, a: Auth, Path(p)
         project: project.slug,
         environments: project.environments,
     }))
+}
+
+/// Add one environment to a project. Idempotent: `201` when added, `200` when already there.
+#[utoipa::path(post, path = "/v1/projects/{p}/environments", tag = "projects", request_body = CreateEnvironmentBody,
+    params(("p" = String, Path, description = "project slug or prj_ id")),
+    responses((status = 201, body = EnvironmentsView), (status = 200, body = EnvironmentsView),
+        (status = 404, body = ErrorEnvelope), (status = 422, body = ErrorEnvelope)))]
+pub(crate) async fn environments_add(
+    State(s): State<ApiState>,
+    a: Auth,
+    Path(p): Path<String>,
+    ApiJson(b): ApiJson<CreateEnvironmentBody>,
+) -> Result<Response, ApiError> {
+    a.require_scope(Scope::ServicesWrite)?;
+    require_unrestricted(&a)?;
+    let cur = load(&s, &a, &p).await?;
+    check_environments(std::slice::from_ref(&b.name))?;
+    let mut status = StatusCode::OK;
+    let mut envs = cur.environments.clone();
+    if !envs.contains(&b.name) {
+        let plan = s.plans.plan_arc(cur.tenant_id);
+        crate::limits::check_environment_count(&plan, envs.len() + 1, envs.len())?;
+        if s.meta
+            .add_project_environment(cur.tenant_id, &cur.slug, &b.name)
+            .await?
+        {
+            status = StatusCode::CREATED;
+            audit(
+                &s,
+                &a,
+                "project.updated",
+                Some(cur.tenant_id),
+                None,
+                json!({"project": cur.slug, "environment_added": b.name}),
+            );
+        }
+        envs = load(&s, &a, &p).await?.environments;
+    }
+    Ok(crate::control::json_resp(
+        status,
+        &EnvironmentsView {
+            project: cur.slug,
+            environments: envs,
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -352,5 +421,61 @@ mod tests {
             .filter(|p| p["slug"] == "shop")
             .count();
         assert_eq!(shops, 1, "the replay created nothing");
+    }
+
+    /// Adding an environment is idempotent (201 then 200), rejects bad labels, and the services
+    /// list filters by owner only for the operator.
+    #[tokio::test]
+    async fn environments_are_added_once_and_services_list_filters_by_tenant() {
+        let node = test_support::node().await;
+        let t = test_support::tenant(&node, "acme").await;
+        let other = test_support::tenant(&node, "other").await;
+        let (st, _, body) = node
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{body}");
+        assert!(body["environments"]
+            .as_array()
+            .expect("envs")
+            .iter()
+            .any(|e| e == "staging"));
+        let (st, _, again) = node
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "staging"})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(body, again);
+        let (st, _, _) = node
+            .call(
+                Method::POST,
+                "/v1/projects/default/environments",
+                Some(t),
+                Some(serde_json::json!({"name": "Bad Name"})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+        test_support::service(&node, t, "a-svc", serde_json::json!({})).await;
+        test_support::service(&node, other, "b-svc", serde_json::json!({})).await;
+        let (st, _, list) = node
+            .call(Method::GET, &format!("/v1/services?tenant={t}"), None, None)
+            .await;
+        assert_eq!(st, StatusCode::OK, "{list}");
+        let slugs: Vec<_> = list["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|x| x["slug"].clone())
+            .collect();
+        assert_eq!(slugs, vec![serde_json::json!("a-svc")]);
     }
 }

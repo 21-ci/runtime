@@ -117,6 +117,8 @@ pub struct BuildCx {
     /// `build.memory_mb` reserved from the governor for the duration of the build.
     pub reservation: Reservation,
     pub deadline: Instant,
+    /// Enabled compatibility flags of the service being built.
+    pub compat_flags: Vec<rt_types::CompatFlag>,
 }
 
 /// One file destined for T2 (`bundle`, `code_cache.bin`, `component.cwasm`).
@@ -227,6 +229,14 @@ impl UploadValidator for DefaultBuilder {
             Err(VErr::InvalidArtifact(r)) => Err(ValidationError::InvalidArtifact(r)),
             Err(VErr::TooLarge(r)) => Err(ValidationError::TooLarge(r)),
         }
+    }
+
+    fn reshape_archive(&self, body: &Bytes, shape: &rt_types::ArchiveShape) -> Result<Bytes, ValidationError> {
+        crate::extract::reshape(body, shape, &self.limits).map_err(|e| match e {
+            VErr::Invalid(d) => ValidationError::Invalid(d),
+            VErr::InvalidArtifact(r) => ValidationError::InvalidArtifact(r),
+            VErr::TooLarge(r) => ValidationError::TooLarge(r),
+        })
     }
 
     fn rpc_contract(

@@ -224,6 +224,11 @@ pub(crate) async fn build_deno(
         } else {
             (loaded.text, None)
         };
+        let emitted = if url == entry_url && cx.compat_flags.contains(&rt_types::CompatFlag::NodejsCompat) {
+            format!("import \"node:globals\";{emitted}")
+        } else {
+            emitted
+        };
         let parsed = analyze::parse(&url, &loaded.name, &emitted, MediaType::JavaScript)
             .map_err(|d| failure_with(BuildFailReason::Syntax, d))?;
         if url == entry_url {
@@ -249,6 +254,7 @@ pub(crate) async fn build_deno(
                 Resolved::Remote(u) => (u.to_string(), Some((u, Origin::Remote))),
                 Resolved::Generated { url, source } => (url.to_string(), Some((url, Origin::Generated(source)))),
                 Resolved::Local(u) => {
+                    let u = resolve_extensionless(u, &ex.files);
                     let found = url_path(&u).is_some_and(|p| ex.files.contains_key(&p));
                     if !found {
                         return Err(failure_with(
@@ -290,6 +296,7 @@ pub(crate) async fn build_deno(
     let lock_digest = lock.digest();
     let mut bundle = Bundle::new(entry_url.to_string(), handler_form, Some(lock_digest));
     bundle.modules = modules;
+    bundle.compat_flags = cx.compat_flags.iter().map(|f| f.as_str().to_string()).collect();
     bundle.canonicalize();
     let bundle_bytes = bundle.to_bytes();
     let bundle_digest = Digest::of(&bundle_bytes);
@@ -337,6 +344,27 @@ fn sdk_shim(spec: &str, cx: &BuildCx) -> Option<Result<Resolved, String>> {
     })
 }
 
+/// Node-style extensionless resolution of a local import: `./foo` -> `./foo.{ts,tsx,js,jsx,mjs,mts}`
+/// or `./foo/index.*`. An exact file in the upload wins; no match leaves the URL unchanged.
+fn resolve_extensionless(u: Url, files: &BTreeMap<String, Bytes>) -> Url {
+    const EXTS: [&str; 6] = ["ts", "tsx", "js", "jsx", "mjs", "mts"];
+    let Some(path) = url_path(&u) else { return u };
+    if files.contains_key(&path) {
+        return u;
+    }
+    let base = path.trim_end_matches('/');
+    let candidates = EXTS
+        .iter()
+        .map(|e| format!("{base}.{e}"))
+        .chain(EXTS.iter().map(|e| format!("{base}/index.{e}")));
+    for c in candidates {
+        if files.contains_key(&c) {
+            return file_url(&c);
+        }
+    }
+    u
+}
+
 fn resolve_dep(
     spec: &str,
     url: &Url,
@@ -366,6 +394,28 @@ fn resolve_dep(
             };
             return cx.resolver.resolve(&target, base).map_err(|e| e.to_string());
         }
+    }
+    let flagged = cx.compat_flags.contains(&rt_types::CompatFlag::NodejsCompat);
+    if spec == "node:globals" && flagged {
+        return Ok(Resolved::Builtin("node:globals".to_string()));
+    }
+    match rt_types::node_module(spec) {
+        Some(rt_types::NodeModule::Unsupported(n)) => {
+            return Err(format!(
+                "{}: `node:{n}` is not supported on rt",
+                rt_types::codes::NODE_MODULE_UNSUPPORTED
+            ));
+        }
+        Some(rt_types::NodeModule::Supported(n)) => {
+            if !flagged {
+                return Err(format!(
+                    "{}: `{spec}` needs compatibility_flags = [\"nodejs_compat\"]",
+                    rt_types::codes::NODE_COMPAT_REQUIRED
+                ));
+            }
+            return Ok(Resolved::Builtin(format!("node:{n}")));
+        }
+        None => {}
     }
     cx.resolver.resolve(spec, url).map_err(|e| e.to_string())
 }

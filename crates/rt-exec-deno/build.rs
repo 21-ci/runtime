@@ -72,6 +72,7 @@ stub_ops! {
     asynchronous op_rt_call(_a, _b);
     asynchronous op_rt_sdk_invoke(_a, _b, _c);
     asynchronous op_rt_platform_fetch(_a, _b);
+    asynchronous op_rt_assets_get(_a, _b);
     asynchronous op_rt_body_read(_a);
     fast op_rt_body_close(_a);
     asynchronous op_rt_kv_get(_a);
@@ -138,6 +139,17 @@ stub_ops! {
     asynchronous op_rt_ws_client_send(_a, _b, _c, _d);
     asynchronous op_rt_ws_client_recv(_a);
     asynchronous op_rt_ws_client_close(_a, _b, _c);
+    asynchronous op_rt_pubsub_publish(_a, _b);
+    asynchronous op_rt_pubsub_request(_a, _b);
+    asynchronous op_rt_stream_append(_a, _b);
+    asynchronous op_rt_stream_read(_a);
+    asynchronous op_rt_stream_info(_a);
+    asynchronous op_rt_tcp_connect(_a, _b, _c);
+    asynchronous op_rt_tcp_read(_a, _b);
+    asynchronous op_rt_tcp_write(_a, _b);
+    asynchronous op_rt_tcp_start_tls(_a);
+    asynchronous op_rt_tcp_shutdown(_a);
+    asynchronous op_rt_tcp_close(_a);
 }
 
 // Same order as `rt_ext` in `src/exts.rs`.
@@ -161,6 +173,7 @@ deno_core::extension!(
         op_rt_call,
         op_rt_sdk_invoke,
         op_rt_platform_fetch,
+        op_rt_assets_get,
         op_rt_body_read,
         op_rt_body_close,
         op_rt_kv_get,
@@ -226,6 +239,17 @@ deno_core::extension!(
         op_rt_ws_client_send,
         op_rt_ws_client_recv,
         op_rt_ws_client_close,
+        op_rt_pubsub_publish,
+        op_rt_pubsub_request,
+        op_rt_stream_append,
+        op_rt_stream_read,
+        op_rt_stream_info,
+        op_rt_tcp_connect,
+        op_rt_tcp_read,
+        op_rt_tcp_write,
+        op_rt_tcp_start_tls,
+        op_rt_tcp_shutdown,
+        op_rt_tcp_close,
     ],
 );
 

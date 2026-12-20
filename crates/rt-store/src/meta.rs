@@ -13,10 +13,11 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use rt_types::{
-    ApiKey, BuildFailure, BuildState, CompileMode, Digest, Etag, EventId, HostMapping, HostStatus, KeyId, NewKey,
-    NewProject, NewSchedule, NewService, NewTenant, NewVersion, NodeEvent, Profile, Project, ProjectId, ProjectPatch,
-    RouteEntry, RouteSnapshot, Schedule, ScheduleId, ScheduleKind, SecretsVersion, Service, ServiceConfig, ServiceId,
-    ServicePatch, Tenant, TenantId, UnixMs, UsageBatch, Version, VersionNo,
+    ApiKey, BuildFailure, BuildState, CompileMode, Digest, Etag, EventId, HostMapping, HostStatus, KeyId,
+    MigrationEntry, MigrationFile, NewKey, NewProject, NewSchedule, NewService, NewSwitch, NewTenant, NewVersion,
+    NodeEvent, Profile, Project, ProjectId, ProjectPatch, PublicBlock, RouteEntry, RouteSnapshot, Schedule, ScheduleId,
+    ScheduleKind, SecretsVersion, Service, ServiceConfig, ServiceId, ServicePatch, Switch, SwitchId, SwitchKind,
+    SwitchPatch, SwitchState, Tenant, TenantId, UnixMs, UsageBatch, Version, VersionNo, VersionOrigin,
 };
 use rt_types::{
     GrantEffect, GrantScope, NewSdkRelease, Sdk, SdkChannel, SdkGrant, SdkRelease, SdkSnapshot, SdkState, SdkTarget,
@@ -30,7 +31,37 @@ use crate::sqlutil::{
 };
 
 /// Forward-only migrations: `(version, sql)`. The newest version is the schema version.
-pub const MIGRATIONS: &[(u32, &str)] = &[(1, include_str!("../migrations/meta_0001_init.sql"))];
+pub const MIGRATIONS: &[(u32, &str)] = &[
+    (1, include_str!("../migrations/meta_0001_init.sql")),
+    (2, include_str!("../migrations/meta_0002_switches.sql")),
+    (3, include_str!("../migrations/meta_0003_backups.sql")),
+    (4, include_str!("../migrations/meta_0004_version_migrations.sql")),
+    (5, include_str!("../migrations/meta_0005_version_deploy.sql")),
+    (6, include_str!("../migrations/meta_0006_pending_imports.sql")),
+    (7, include_str!("../migrations/meta_0007_secret_refs.sql")),
+    (8, include_str!("../migrations/meta_0008_telemetry.sql")),
+    (9, include_str!("../migrations/meta_0009_project_config.sql")),
+    (10, include_str!("../migrations/meta_0010_public_block.sql")),
+    (11, include_str!("../migrations/meta_0011_tls_custom.sql")),
+];
+
+/// The persisted part of the anonymous daily report.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryState {
+    pub install_id: Option<String>,
+    pub first_start_ms: Option<i64>,
+    pub last_sent_ms: Option<i64>,
+    pub console_users: Option<u64>,
+    pub console_users_at: Option<i64>,
+}
+
+/// Counts of the daily report, without the system tenant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TelemetryCounts {
+    pub projects: u64,
+    pub services: u64,
+    pub organizations: u64,
+}
 
 /// Whose view a call has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +115,10 @@ pub struct ServiceFilter {
     pub project_ids: Option<Vec<ProjectId>>,
     /// A key's scope: only services in these environments (`None` = any environment).
     pub environments: Option<Vec<String>>,
+    /// Leave out branches and previews. An exact `slug` always finds its service.
+    pub hide_scratch: bool,
+    /// Only the scratch services of this parent.
+    pub scratch_of: Option<ServiceId>,
 }
 
 /// A tenant-wide bound on warm floors: `scaling.min_instances` summed over the tenant's services,
@@ -158,6 +193,27 @@ pub struct HostRelease {
     pub released_at_ms: UnixMs,
 }
 
+/// A secret whose value is synced from an external source (R15).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRef {
+    pub service: ServiceId,
+    pub name: String,
+    pub path: String,
+    pub field: String,
+    pub kv_version: Option<i64>,
+    pub last_synced_at_ms: Option<UnixMs>,
+    pub last_error: Option<String>,
+}
+
+/// A [`SecretRef`] with the service facts its full path is built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecretRefTarget {
+    pub secret: SecretRef,
+    pub tenant: TenantId,
+    pub project: ProjectId,
+    pub environment: String,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SecretMeta {
     pub name: String,
@@ -177,9 +233,28 @@ pub struct UsageRow {
     pub storage_bytes: i64,
 }
 
+/// What a tenant holds right now ([`MetaStore::tenant_counts`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TenantCounts {
+    pub projects: u64,
+    pub custom_hosts: u64,
+    pub branches: u64,
+    pub previews: u64,
+    /// Most secrets any one service of the tenant has.
+    pub busiest_service_secrets: u64,
+}
+
 #[async_trait]
 pub trait MetaStore: Send + Sync {
     /// Applied schema version.
+    /// Compat settings of a service (flags enable `nodejs_compat`).
+    async fn service_compat(&self, _id: ServiceId) -> Result<ServiceCompat> {
+        Ok(ServiceCompat::default())
+    }
+    /// Set (`Some`) or clear (`None`) the public-ingress block of a service. The default refuses.
+    async fn set_service_public_block(&self, _id: ServiceId, _block: Option<PublicBlock>) -> Result<()> {
+        Err(StoreError::Invalid("public block unsupported".into()))
+    }
     async fn schema_version(&self) -> Result<u32>;
 
     // ---- tenants & keys ----------------------------------------------------------------------
@@ -283,6 +358,21 @@ pub trait MetaStore: Send + Sync {
         self.create_service_capped(scope, tenant, s, cap).await
     }
     // LCOV_EXCL_STOP
+    /// [`Self::create_service_limited`] for a preview, also under `max_scratch` previews
+    /// (`Conflict("scratch_limit")`; 0 = no limit), in the same transaction.
+    // LCOV_EXCL_START: trait default body; the SQLite store overrides it, so only other implementors reach it
+    async fn create_preview_limited(
+        &self,
+        scope: TenantScope,
+        tenant: TenantId,
+        s: NewService,
+        cap: WarmFloorCap,
+        max_services: u32,
+        _max_scratch: u32,
+    ) -> Result<Service> {
+        self.create_service_limited(scope, tenant, s, cap, max_services).await
+    }
+    // LCOV_EXCL_STOP
     async fn get_service(&self, scope: TenantScope, id: ServiceId) -> Result<Option<Service>>;
     /// `filter.slug` supports `GET /v1/services?slug=<slug>` (contracts C-9).
     async fn list_services(&self, scope: TenantScope, filter: ServiceFilter, page: PageReq) -> Result<Page<Service>>;
@@ -308,8 +398,63 @@ pub trait MetaStore: Send + Sync {
         cap: WarmFloorCap,
     ) -> Result<Service>;
     async fn delete_service(&self, scope: TenantScope, id: ServiceId, keep_data: bool) -> Result<()>;
+    /// Scratch services whose `expires_at` has passed, at most `limit`, of any tenant.
+    async fn expired_scratch(&self, now: UnixMs, limit: u32) -> Result<Vec<Service>>;
+    /// Add `environment` to the project (one transaction, so concurrent adds keep each other's).
+    /// `true` when it was added here; a project past its environment cap is `Invalid`.
+    async fn add_project_environment(&self, tenant: TenantId, project: &str, environment: &str) -> Result<bool>;
+    /// Remove `environment` from the project unless a service is still in it.
+    async fn drop_project_environment(&self, tenant: TenantId, project: &str, environment: &str) -> Result<()>;
 
     async fn add_version(&self, id: ServiceId, v: NewVersion) -> Result<Version>;
+    /// [`MetaStore::add_version`] with the validator's list of migrations, in one transaction.
+    async fn add_version_with_migrations(
+        &self,
+        id: ServiceId,
+        v: NewVersion,
+        files: Vec<MigrationFile>,
+    ) -> Result<Version>;
+    /// Give a version with no list one (WASM, which has no source tree). Write-once:
+    /// `Conflict("migrations_already_set")`, also for an adopted version; `Conflict("version_is_live")`.
+    async fn set_version_migrations(&self, id: ServiceId, v: VersionNo, files: Vec<MigrationFile>) -> Result<()>;
+    /// The SQL of a version's migrations; empty without any.
+    async fn version_migration_files(&self, id: ServiceId, v: VersionNo) -> Result<Vec<MigrationFile>>;
+    /// Record what a deploy says about a new version: its claimed `meta` and, for
+    /// `activate: "after_build"`, who asked to make it live.
+    async fn set_version_deploy(
+        &self,
+        id: ServiceId,
+        v: VersionNo,
+        meta: Option<serde_json::Value>,
+        activate_by: Option<String>,
+    ) -> Result<()>;
+    /// Take the next number for a version whose archive is about to be fetched (`from-url`): no
+    /// source yet, shown as `fetching`, refused by flips and left alone by version GC.
+    async fn reserve_fetching_version(&self, id: ServiceId) -> Result<Version>;
+    /// Give a `fetching` version its source; it goes on as an upload would. `NotFound` unless it is
+    /// still `fetching` (the service was deleted).
+    async fn fill_fetching_version(
+        &self,
+        id: ServiceId,
+        n: VersionNo,
+        v: NewVersion,
+        files: Vec<MigrationFile>,
+    ) -> Result<Version>;
+    /// At startup: the tasks of `fetching` versions died with the process. They become `failed`
+    /// (`fetch_failed`) and any `after_build` activation is dropped. Returns how many.
+    async fn fail_interrupted_fetches(&self) -> Result<u64>;
+    /// Before an import creates its service: a durable note, so that a crash leaves no half service.
+    async fn import_begin(&self, tenant: TenantId, slug: String) -> Result<String>;
+    /// The import's service exists.
+    async fn import_bind(&self, import: String, service: ServiceId) -> Result<()>;
+    /// The import ended, either way.
+    async fn import_end(&self, import: String) -> Result<()>;
+    /// Imports left open, with the service each made. A note without a bound service names one only
+    /// if it matches the slug, is at least as new as the note and has no versions: a service that
+    /// was there before the import never qualifies.
+    async fn open_imports(&self) -> Result<Vec<(String, Option<ServiceId>)>>;
+    /// Clear and return the pending `after_build` activation: exactly one caller gets it.
+    async fn take_version_activation(&self, id: ServiceId, v: VersionNo) -> Result<Option<String>>;
     async fn get_version(&self, id: ServiceId, v: VersionNo) -> Result<Option<Version>>;
     async fn list_versions(&self, id: ServiceId) -> Result<Vec<Version>>;
     async fn set_build_state(
@@ -327,7 +472,39 @@ pub trait MetaStore: Send + Sync {
     /// Delete old versions beyond `keep` (never `live`); returns the artifact digests nothing
     /// references any more: sources, their `rt.lock`s, and the vendored modules of those locks
     /// that no remaining lock lists ([`MetaStore::record_lock_modules`]).
+    /// The `from_version` of the service's last 3 switches is kept too (rollback targets).
     async fn gc_versions(&self, id: ServiceId, keep: u32) -> Result<Vec<Digest>>;
+    /// Add to `parent` a version with the digests of `source`'s version, read here and never
+    /// taken from a caller. Reuses the row when that origin was already adopted. `NotFound` when
+    /// `source` is missing or in another tenant or project, `Conflict("version_not_ready")` unless
+    /// the source is `ready`, `Conflict("runtime_mismatch")` across runtimes.
+    async fn adopt_version(&self, parent: ServiceId, source: ServiceId, source_version: VersionNo) -> Result<Version>;
+    /// Start a tracked flip in `preparing`. `NotFound` without the service or `to_version`,
+    /// `Conflict("switch_in_progress")` while another is `preparing` or `migrating`.
+    async fn create_switch(&self, id: ServiceId, s: NewSwitch) -> Result<Switch>;
+    /// The commit point of a flip, one writer transaction: the row's `to_version` becomes live and
+    /// the row records what was live before. With another version to wait for the row is
+    /// `draining` until `drain_deadline_ms`; otherwise (nothing live before, or the same version)
+    /// it is `completed`. Refusals change nothing: the errors of [`MetaStore::set_live`],
+    /// `NotFound` unless the switch belongs to `id`, `Conflict("switch_not_open")` unless the row
+    /// is `preparing` or `migrating`.
+    async fn flip_switch(
+        &self,
+        id: ServiceId,
+        switch: SwitchId,
+        if_match: Option<Etag>,
+        drain_deadline_ms: UnixMs,
+    ) -> Result<(Service, Switch)>;
+    /// `NotFound` unless the switch belongs to `id`.
+    async fn update_switch(&self, id: ServiceId, switch: SwitchId, patch: SwitchPatch) -> Result<Switch>;
+    /// `None` unless the switch belongs to `id`.
+    async fn get_switch(&self, id: ServiceId, switch: SwitchId) -> Result<Option<Switch>>;
+    /// Newest first; the cursor is the last id returned.
+    async fn list_switches(&self, id: ServiceId, page: PageReq) -> Result<Page<Switch>>;
+    /// At startup, close what a crash left open: `preparing|migrating` become `failed` with
+    /// `error = interrupted`, `draining` becomes `completed`, both flagged `interrupted`. The live
+    /// version is not touched. Returns how many rows changed.
+    async fn recover_switches(&self) -> Result<u64>;
     /// True while any version (source or lock) or any recorded lock (module) still references
     /// `digest` (artifact refcount is computed live).
     async fn digest_referenced(&self, digest: &Digest) -> Result<bool>;
@@ -369,6 +546,22 @@ pub trait MetaStore: Send + Sync {
     async fn delete_secret(&self, id: ServiceId, name: &str) -> Result<SecretsVersion>;
     async fn get_sealed_secrets(&self, id: ServiceId) -> Result<Vec<(String, Vec<u8>)>>;
     async fn secrets_version(&self, id: ServiceId) -> Result<SecretsVersion>;
+    /// Make secret `name` follow `path` and `field`.
+    async fn put_secret_ref(&self, id: ServiceId, name: &str, path: &str, field: &str) -> Result<()>;
+    /// `false` when it was no ref. The sealed value stays.
+    async fn delete_secret_ref(&self, id: ServiceId, name: &str) -> Result<bool>;
+    async fn list_secret_refs(&self, id: ServiceId) -> Result<Vec<SecretRef>>;
+    /// Record a sync's outcome. `synced` also clears the error; an error leaves the last sync time.
+    async fn set_secret_ref_status(
+        &self,
+        id: ServiceId,
+        name: &str,
+        kv_version: Option<i64>,
+        synced_at_ms: Option<UnixMs>,
+        error: Option<&str>,
+    ) -> Result<()>;
+    /// Refs after `after`, in (service, name) order, for the sync's round robin.
+    async fn scan_secret_refs(&self, after: Option<(ServiceId, String)>, limit: u32) -> Result<Vec<SecretRefTarget>>;
 
     // ---- hosts -------------------------------------------------------------------------------
     async fn put_host(&self, h: HostMapping) -> Result<()>;
@@ -391,6 +584,8 @@ pub trait MetaStore: Send + Sync {
     async fn prune_host_releases(&self, released_before_ms: UnixMs) -> Result<u64>;
     /// Pending claims held by `tenant`'s services (`hosts.max_pending_per_tenant`).
     async fn count_pending_hosts(&self, tenant: TenantId) -> Result<u64>;
+    /// What a tenant holds, for control-time plan caps and `GET /v1/usage`.
+    async fn tenant_counts(&self, tenant: TenantId) -> Result<TenantCounts>;
 
     // ---- schedules ---------------------------------------------------------------------------
     async fn create_schedule(&self, id: ServiceId, s: NewSchedule) -> Result<Schedule>;
@@ -430,23 +625,191 @@ pub trait MetaStore: Send + Sync {
     async fn append_event(&self, ev: NodeEvent) -> Result<()>;
     async fn list_events(&self, service: ServiceId, page: PageReq) -> Result<Page<NodeEvent>>;
     async fn event_by_id(&self, id: EventId) -> Result<Option<NodeEvent>>;
+    /// Events of the whole node after the id `after`, oldest first, optionally of these `kinds`
+    /// only. One read over the primary key; `next_cursor` is the last id returned.
+    // LCOV_EXCL_START: trait default body; the SQLite store overrides it, so only other implementors reach it
+    async fn list_events_after(
+        &self,
+        after: Option<String>,
+        kinds: Vec<String>,
+        limit: u32,
+    ) -> Result<Page<NodeEvent>> {
+        let _ = (after, kinds, limit);
+        Ok(Page {
+            items: Vec::new(),
+            next_cursor: None,
+        })
+    }
+    // LCOV_EXCL_STOP
     async fn save_cache_freq(&self, snapshot: Vec<u8>) -> Result<()>;
     async fn load_cache_freq(&self) -> Result<Option<Vec<u8>>>;
+
+    async fn telemetry_state(&self) -> Result<TelemetryState>;
+    /// Record the first start once and return the state.
+    async fn telemetry_note_start(&self, now_ms: i64) -> Result<TelemetryState>;
+    /// Store `candidate` unless an id exists; the id in force either way.
+    async fn telemetry_install_id(&self, candidate: String) -> Result<String>;
+    async fn telemetry_mark_sent(&self, now_ms: i64) -> Result<()>;
+    async fn telemetry_set_console_users(&self, users: u64, now_ms: i64) -> Result<()>;
+    async fn telemetry_counts(&self) -> Result<TelemetryCounts>;
 }
 
 /// Read-only connections of a file-backed `meta.db` ([`SqliteMetaStore::open`]).
 pub const META_READERS: usize = 4;
 
+/// `meta.db` tables that stay node-local under catalog replication.
+pub const CATALOG_LOCAL_TABLES: &[&str] = &["node_secrets", "telemetry_state", "cache_freq"];
+
+fn quote_ident(s: &str) -> String {
+    format!("\"{}\"", s.replace('"', "\"\""))
+}
+
+/// Body of [`SqliteMetaStore::catalog_restore`]; `src` is attached, foreign keys are off.
+fn restore_from_src(c: &Connection) -> Result<Vec<String>> {
+    let schema = |db: &str| -> Result<i64> { Ok(c.query_row(&format!("PRAGMA {db}.user_version"), [], |r| r.get(0))?) };
+    let (mine, theirs) = (schema("main")?, schema("src")?);
+    if mine != theirs {
+        return Err(StoreError::Invalid(format!(
+            "catalog schema {theirs} does not match local schema {mine}"
+        )));
+    }
+    let tables: Vec<String> = {
+        let mut st = c.prepare(
+            "SELECT name FROM main.sqlite_master WHERE type = 'table' \
+             AND (name NOT LIKE 'sqlite_%' OR name = 'sqlite_sequence') \
+             AND name IN (SELECT name FROM src.sqlite_master WHERE type = 'table')",
+        )?;
+        let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<std::result::Result<Vec<_>, _>>()?
+    };
+    c.execute_batch("BEGIN IMMEDIATE")?;
+    let copy = (|| -> Result<()> {
+        for t in tables.iter().filter(|t| !CATALOG_LOCAL_TABLES.contains(&t.as_str())) {
+            let q = quote_ident(t);
+            let cols: Vec<String> = {
+                let mut st = c.prepare(&format!("SELECT name FROM pragma_table_info({})", quote_lit(t)))?;
+                let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+                rows.map(|r| r.map(|n| quote_ident(&n)))
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            let cols = cols.join(", ");
+            c.execute(&format!("DELETE FROM main.{q}"), [])?;
+            c.execute(&format!("INSERT INTO main.{q} ({cols}) SELECT {cols} FROM src.{q}"), [])?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = copy {
+        let _ = c.execute_batch("ROLLBACK");
+        return Err(e);
+    }
+    c.execute_batch("COMMIT")?;
+    let mut st = c.prepare(
+        "SELECT source_digest FROM versions \
+         UNION SELECT lock_digest FROM versions WHERE lock_digest IS NOT NULL \
+         UNION SELECT bundle_digest FROM versions WHERE bundle_digest IS NOT NULL \
+         UNION SELECT module_digest FROM lock_modules",
+    )?;
+    let rows = st.query_map([], |r| r.get::<_, String>(0))?;
+    Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+}
+
+fn quote_lit(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
 /// `rusqlite`-backed [`MetaStore`]. Writes run on one writer thread (the only read-write
 /// connection); reads run on [`META_READERS`] read-only connections, each on its own thread, so
 /// the control API, route snapshots and usage flushes do not serialize behind each other (WAL).
 pub struct SqliteMetaStore {
-    db: Arc<Db>,
+    pub(crate) db: Arc<Db>,
     /// Bumped by every write; reported as `RouteSnapshot::generation`.
     generation: Arc<AtomicU64>,
 }
 
 impl SqliteMetaStore {
+    /// The count and the insert are one transaction, so concurrent creates cannot overshoot.
+    async fn insert_service(
+        &self,
+        scope: TenantScope,
+        tenant: TenantId,
+        s: NewService,
+        cap: WarmFloorCap,
+        max_services: u32,
+        max_scratch: u32,
+    ) -> Result<Service> {
+        if let TenantScope::Tenant(t) = scope {
+            if t != tenant {
+                return Err(StoreError::NotFound);
+            }
+        }
+        if s.slug.is_empty() {
+            return Err(StoreError::Invalid("slug is empty".into()));
+        }
+        if !rt_types::valid_environment(&s.environment) {
+            return Err(StoreError::Invalid(
+                "environment must match ^[a-z][a-z0-9-]{0,31}$".into(),
+            ));
+        }
+        self.write(move |c| {
+            require_tenant(c, tenant)?;
+            if max_services > 0 {
+                let n: i64 = c.query_row("SELECT count(*) FROM services WHERE tenant_id = ?1", [tenant.to_string()], |r| r.get(0))?;
+                if u64::try_from(n).unwrap_or(u64::MAX) >= u64::from(max_services) {
+                    return Err(StoreError::Conflict("quota_exceeded"));
+                }
+            }
+            if max_scratch > 0 {
+                let n: i64 = c.query_row(
+                    "SELECT count(*) FROM services WHERE tenant_id = ?1 AND json_extract(config, '$.scratch.kind') = 'preview'",
+                    [tenant.to_string()],
+                    |r| r.get(0),
+                )?;
+                if u64::try_from(n).unwrap_or(u64::MAX) >= u64::from(max_scratch) {
+                    return Err(StoreError::Conflict("scratch_limit"));
+                }
+            }
+            check_warm_floor_total(c, tenant, None, s.config.scaling.min_instances.unwrap_or(0), cap)?;
+            let now = now_ms();
+            let project = project_for_service(c, tenant, &s.project, &s.environment)?;
+            let svc = Service {
+                id: ServiceId::new(),
+                tenant_id: tenant,
+                slug: s.slug,
+                runtime: s.runtime,
+                name: s.name,
+                profile: s.profile,
+                environment: s.environment,
+                project_id: project.id,
+                project: project.slug.clone(),
+                config: s.config,
+                public_block: None,
+                live_version: None,
+                etag: Etag(1),
+                created_at_ms: now,
+                updated_at_ms: now,
+            };
+            c.execute(
+                "INSERT INTO services (id, tenant_id, slug, runtime, name, profile, config, etag, created_at, updated_at, environment, project_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9, ?10)",
+                params![
+                    svc.id.to_string(),
+                    tenant.to_string(),
+                    svc.slug,
+                    svc.runtime.as_str(),
+                    svc.name,
+                    svc.profile.map(Profile::as_str),
+                    to_json(&svc.config)?,
+                    now,
+                    svc.environment,
+                    svc.project_id.to_string()
+                ],
+            )
+            .map_err(|e| if is_unique_violation(&e) { StoreError::Conflict("slug_taken") } else { e.into() })?;
+            Ok(svc)
+        })
+        .await
+    }
+
     /// Make the next operations of this store fail as `faults` plans (tests, TK-002).
     pub fn inject_faults(&self, faults: Arc<crate::faults::Faults>) {
         self.db.inject_faults(faults);
@@ -587,7 +950,7 @@ fn key_row(r: &Row<'_>) -> rusqlite::Result<ApiKey> {
 /// slug comes from its row. Both are correlated subqueries, so the query needs no join.
 const SERVICE_COLS: &str = "id, tenant_id, slug, runtime, name, profile, config, \
      (SELECT number FROM versions WHERE versions.service_id = services.id AND versions.is_live = 1), \
-     etag, created_at, updated_at, environment, project_id, (SELECT slug FROM projects WHERE projects.id = services.project_id)";
+     etag, created_at, updated_at, environment, project_id, (SELECT slug FROM projects WHERE projects.id = services.project_id), public_block";
 
 fn service_row(r: &Row<'_>) -> rusqlite::Result<Service> {
     Ok(Service {
@@ -608,6 +971,7 @@ fn service_row(r: &Row<'_>) -> rusqlite::Result<Service> {
         environment: r.get(11)?,
         project_id: parse_col(&r.get::<_, String>(12)?, 12)?,
         project: r.get(13)?,
+        public_block: r.get::<_, Option<String>>(14)?.map(|j| json_col(&j, 14)).transpose()?,
     })
 }
 
@@ -629,7 +993,124 @@ fn project_row(r: &Row<'_>) -> rusqlite::Result<Project> {
 }
 
 const VERSION_COLS: &str =
-    "service_id, number, source_digest, lock_digest, build_state, pending_reason, failure, created_at, bundle_digest";
+    "service_id, number, source_digest, lock_digest, build_state, pending_reason, failure, created_at, bundle_digest, origin, migrations, meta";
+
+const SWITCH_COLS: &str = "id, service_id, kind, state, source_service, source_version, from_version, to_version, \
+     error, interrupted, drain_deadline, created_by, created_at, updated_at";
+
+fn switch_kind_str(k: SwitchKind) -> &'static str {
+    match k {
+        SwitchKind::Promote => "promote",
+        SwitchKind::Switch => "switch",
+        SwitchKind::Rollback => "rollback",
+    }
+}
+
+/// The live flag and the service's etag, inside the caller's transaction.
+fn set_live_tx(c: &Connection, id: ServiceId, v: VersionNo, if_match: Option<Etag>) -> Result<Service> {
+    let cur = require_service(c, id)?;
+    if if_match.is_some_and(|e| e != cur.etag) {
+        return Err(StoreError::PreconditionFailed);
+    }
+    let state: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT build_state, pending_reason FROM versions WHERE service_id = ?1 AND number = ?2",
+            params![id.to_string(), v.0],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    match state {
+        None => return Err(StoreError::NotFound),
+        Some((state, reason)) => {
+            if state == "failed" || reason.as_deref() == Some(rt_types::PENDING_FETCHING) {
+                return Err(StoreError::Conflict("version_not_ready"));
+            }
+        }
+    }
+    let now = now_ms();
+    // One live version per service (`versions_one_live`): clear the old flag first.
+    c.execute(
+        "UPDATE versions SET is_live = 0 WHERE service_id = ?1 AND is_live = 1",
+        [id.to_string()],
+    )?;
+    c.execute(
+        "UPDATE versions SET is_live = 1 WHERE service_id = ?1 AND number = ?2",
+        params![id.to_string(), v.0],
+    )?;
+    c.execute(
+        "UPDATE services SET etag = etag + 1, updated_at = ?2 WHERE id = ?1",
+        params![id.to_string(), now],
+    )?;
+    Ok(Service {
+        live_version: Some(v),
+        etag: Etag(cur.etag.0 + 1),
+        updated_at_ms: now,
+        ..cur
+    })
+}
+
+fn switch_state_str(s: SwitchState) -> &'static str {
+    match s {
+        SwitchState::Preparing => "preparing",
+        SwitchState::Migrating => "migrating",
+        SwitchState::Draining => "draining",
+        SwitchState::Completed => "completed",
+        SwitchState::DrainTimedOut => "drain_timed_out",
+        SwitchState::Failed => "failed",
+    }
+}
+
+fn switch_row(r: &Row<'_>) -> rusqlite::Result<Switch> {
+    let kind = match r.get::<_, String>(2)?.as_str() {
+        "promote" => SwitchKind::Promote,
+        "switch" => SwitchKind::Switch,
+        "rollback" => SwitchKind::Rollback,
+        // LCOV_EXCL_START: the column's CHECK admits only the names above
+        other => return Err(bad_col(2, format!("unknown switch kind `{other}`"))),
+        // LCOV_EXCL_STOP
+    };
+    let state = match r.get::<_, String>(3)?.as_str() {
+        "preparing" => SwitchState::Preparing,
+        "migrating" => SwitchState::Migrating,
+        "draining" => SwitchState::Draining,
+        "completed" => SwitchState::Completed,
+        "drain_timed_out" => SwitchState::DrainTimedOut,
+        "failed" => SwitchState::Failed,
+        // LCOV_EXCL_START: the column's CHECK admits only the names above
+        other => return Err(bad_col(3, format!("unknown switch state `{other}`"))),
+        // LCOV_EXCL_STOP
+    };
+    let source = match (r.get::<_, Option<String>>(4)?, r.get::<_, Option<i64>>(5)?) {
+        (Some(service), Some(version)) => Some(VersionOrigin {
+            service: parse_col(&service, 4)?,
+            version: VersionNo(version as u32),
+        }),
+        _ => None,
+    };
+    Ok(Switch {
+        id: parse_col(&r.get::<_, String>(0)?, 0)?,
+        service_id: parse_col(&r.get::<_, String>(1)?, 1)?,
+        kind,
+        state,
+        source,
+        from_version: r.get::<_, Option<i64>>(6)?.map(|v| VersionNo(v as u32)),
+        to_version: VersionNo(r.get::<_, i64>(7)? as u32),
+        error: r.get(8)?,
+        interrupted: r.get::<_, i64>(9)? != 0,
+        drain_deadline_ms: r.get(10)?,
+        created_by: r.get(11)?,
+        created_at_ms: r.get(12)?,
+        updated_at_ms: r.get(13)?,
+    })
+}
+
+fn active_switch_conflict(e: rusqlite::Error) -> StoreError {
+    if is_unique_violation(&e) {
+        StoreError::Conflict("switch_in_progress")
+    } else {
+        e.into() // LCOV_EXCL_LINE: a constraint other than the active index cannot fail on these rows
+    }
+}
 
 fn state_str(s: BuildState) -> &'static str {
     match s {
@@ -648,6 +1129,15 @@ fn state_from(s: &str, col: usize) -> rusqlite::Result<BuildState> {
         "failed" => Ok(BuildState::Failed),
         other => Err(bad_col(col, format!("unknown build state `{other}`"))),
     }
+}
+
+/// The two columns of a list of migrations: `NULL` for none.
+fn migration_cols(files: &[MigrationFile]) -> Result<(Option<String>, Option<String>)> {
+    if files.is_empty() {
+        return Ok((None, None));
+    }
+    let list: Vec<MigrationEntry> = files.iter().map(MigrationFile::entry).collect();
+    Ok((Some(to_json(&list)?), Some(to_json(&files)?)))
 }
 
 fn version_row(r: &Row<'_>) -> rusqlite::Result<Version> {
@@ -669,6 +1159,19 @@ fn version_row(r: &Row<'_>) -> rusqlite::Result<Version> {
         bundle_digest: r
             .get::<_, Option<String>>(8)?
             .map(|d| parse_col::<Digest>(&d, 8))
+            .transpose()?,
+        origin: r
+            .get::<_, Option<String>>(9)?
+            .map(|o| json_col::<VersionOrigin>(&o, 9))
+            .transpose()?,
+        migrations: r
+            .get::<_, Option<String>>(10)?
+            .map(|m| json_col::<Vec<MigrationEntry>>(&m, 10))
+            .transpose()?
+            .unwrap_or_default(),
+        meta: r
+            .get::<_, Option<String>>(11)?
+            .map(|m| json_col::<serde_json::Value>(&m, 11))
             .transpose()?,
     })
 }
@@ -1097,6 +1600,21 @@ fn project_by_ref(c: &Connection, tenant: TenantId, project: &str) -> Result<Opt
     }
 }
 
+fn secret_ref_row(r: &Row<'_>) -> rusqlite::Result<SecretRef> {
+    let id: String = r.get(0)?;
+    Ok(SecretRef {
+        service: id
+            .parse()
+            .map_err(|_| rusqlite::Error::InvalidColumnType(0, "id".into(), rusqlite::types::Type::Text))?,
+        name: r.get(1)?,
+        path: r.get(2)?,
+        field: r.get(3)?,
+        kv_version: r.get(4)?,
+        last_synced_at_ms: r.get(5)?,
+        last_error: r.get(6)?,
+    })
+}
+
 /// Adds one to the generation of the service's env and secrets.
 fn bump_secrets_version(c: &Connection, id: ServiceId) -> Result<SecretsVersion> {
     c.execute(
@@ -1146,6 +1664,14 @@ fn clamp_i64(v: u64) -> i64 {
 
 #[async_trait]
 impl MetaStore for SqliteMetaStore {
+    async fn service_compat(&self, id: ServiceId) -> Result<ServiceCompat> {
+        SqliteMetaStore::service_compat(self, id).await
+    }
+
+    async fn set_service_public_block(&self, id: ServiceId, block: Option<PublicBlock>) -> Result<()> {
+        SqliteMetaStore::set_service_public_block(self, id, block).await
+    }
+
     async fn schema_version(&self) -> Result<u32> {
         self.db
             .read(|c| Ok(c.query_row("PRAGMA user_version", [], |r| r.get::<_, u32>(0))?))
@@ -1513,66 +2039,20 @@ impl MetaStore for SqliteMetaStore {
         cap: WarmFloorCap,
         max_services: u32,
     ) -> Result<Service> {
-        if let TenantScope::Tenant(t) = scope {
-            if t != tenant {
-                return Err(StoreError::NotFound);
-            }
-        }
-        if s.slug.is_empty() {
-            return Err(StoreError::Invalid("slug is empty".into()));
-        }
-        if !rt_types::valid_environment(&s.environment) {
-            return Err(StoreError::Invalid(
-                "environment must match ^[a-z][a-z0-9-]{0,31}$".into(),
-            ));
-        }
-        self.write(move |c| {
-            require_tenant(c, tenant)?;
-            if max_services > 0 {
-                let n: i64 = c.query_row("SELECT count(*) FROM services WHERE tenant_id = ?1", [tenant.to_string()], |r| r.get(0))?;
-                if u64::try_from(n).unwrap_or(u64::MAX) >= u64::from(max_services) {
-                    return Err(StoreError::Conflict("quota_exceeded"));
-                }
-            }
-            check_warm_floor_total(c, tenant, None, s.config.scaling.min_instances.unwrap_or(0), cap)?;
-            let now = now_ms();
-            let project = project_for_service(c, tenant, &s.project, &s.environment)?;
-            let svc = Service {
-                id: ServiceId::new(),
-                tenant_id: tenant,
-                slug: s.slug,
-                runtime: s.runtime,
-                name: s.name,
-                profile: s.profile,
-                environment: s.environment,
-                project_id: project.id,
-                project: project.slug.clone(),
-                config: s.config,
-                live_version: None,
-                etag: Etag(1),
-                created_at_ms: now,
-                updated_at_ms: now,
-            };
-            c.execute(
-                "INSERT INTO services (id, tenant_id, slug, runtime, name, profile, config, etag, created_at, updated_at, environment, project_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?8, ?9, ?10)",
-                params![
-                    svc.id.to_string(),
-                    tenant.to_string(),
-                    svc.slug,
-                    svc.runtime.as_str(),
-                    svc.name,
-                    svc.profile.map(Profile::as_str),
-                    to_json(&svc.config)?,
-                    now,
-                    svc.environment,
-                    svc.project_id.to_string()
-                ],
-            )
-            .map_err(|e| if is_unique_violation(&e) { StoreError::Conflict("slug_taken") } else { e.into() })?;
-            Ok(svc)
-        })
-        .await
+        self.insert_service(scope, tenant, s, cap, max_services, 0).await
+    }
+
+    async fn create_preview_limited(
+        &self,
+        scope: TenantScope,
+        tenant: TenantId,
+        s: NewService,
+        cap: WarmFloorCap,
+        max_services: u32,
+        max_scratch: u32,
+    ) -> Result<Service> {
+        self.insert_service(scope, tenant, s, cap, max_services, max_scratch)
+            .await
     }
 
     async fn get_service(&self, scope: TenantScope, id: ServiceId) -> Result<Option<Service>> {
@@ -1589,6 +2069,7 @@ impl MetaStore for SqliteMetaStore {
                     sql.push_str(" AND tenant_id = ?");
                     args.push(Box::new(t.to_string()));
                 }
+                let has_slug = filter.slug.is_some();
                 if let Some(slug) = filter.slug {
                     sql.push_str(" AND slug = ?");
                     args.push(Box::new(slug));
@@ -1611,6 +2092,13 @@ impl MetaStore for SqliteMetaStore {
                 if let Some(envs) = &filter.environments {
                     sql.push_str(" AND environment IN (SELECT value FROM json_each(?))");
                     args.push(Box::new(to_json(envs)?));
+                }
+                if filter.hide_scratch && !has_slug {
+                    sql.push_str(" AND json_extract(config, '$.scratch') IS NULL");
+                }
+                if let Some(of) = filter.scratch_of {
+                    sql.push_str(" AND json_extract(config, '$.scratch.of') = ?");
+                    args.push(Box::new(of.to_string()));
                 }
                 sql.push_str(" ORDER BY id LIMIT ?");
                 args.push(Box::new(limit as i64 + 1));
@@ -1707,6 +2195,13 @@ impl MetaStore for SqliteMetaStore {
             if let Some(v) = patch.ws {
                 config.ws = v;
             }
+            if let Some(v) = patch.events {
+                config.events = v;
+            }
+            if let Some(v) = patch.async_invoke {
+                config.async_invoke = v;
+            }
+            config.enforce_scratch_policy();
             if patch.environment.as_deref().is_some_and(|e| !rt_types::valid_environment(e)) {
                 return Err(StoreError::Invalid("environment must match ^[a-z][a-z0-9-]{0,31}$".into()));
             }
@@ -1740,6 +2235,66 @@ impl MetaStore for SqliteMetaStore {
         .await
     }
 
+    async fn expired_scratch(&self, now: UnixMs, limit: u32) -> Result<Vec<Service>> {
+        self.db
+            .read(move |c| {
+                let sql = format!(
+                    "SELECT {SERVICE_COLS} FROM services WHERE json_extract(config, '$.scratch.expires_at') <= ?1 \
+                     ORDER BY id LIMIT ?2"
+                );
+                let rows = c
+                    .prepare_cached(&sql)?
+                    .query_map(params![now, i64::from(limit)], service_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    async fn add_project_environment(&self, tenant: TenantId, project: &str, environment: &str) -> Result<bool> {
+        let (project, environment) = (project.to_string(), environment.to_string());
+        self.write(move |c| {
+            let cur = match project_by_slug(c, tenant, &project)? {
+                Some(p) => p,
+                None if project == rt_types::DEFAULT_PROJECT => {
+                    let p = default_project_row(tenant, now_ms());
+                    insert_project(c, &p)?;
+                    p
+                }
+                None => return Err(StoreError::NotFound),
+            };
+            if cur.environments.contains(&environment) {
+                return Ok(false);
+            }
+            let mut envs = cur.environments;
+            envs.push(environment);
+            rt_types::check_project_environments(&envs).map_err(StoreError::Invalid)?;
+            set_project_environments(c, cur.id, &envs)?;
+            Ok(true)
+        })
+        .await
+    }
+
+    async fn drop_project_environment(&self, tenant: TenantId, project: &str, environment: &str) -> Result<()> {
+        let (project, environment) = (project.to_string(), environment.to_string());
+        self.write(move |c| {
+            let Some(cur) = project_by_slug(c, tenant, &project)? else {
+                return Ok(());
+            };
+            let used: i64 = c.query_row(
+                "SELECT count(*) FROM services WHERE project_id = ?1 AND environment = ?2",
+                params![cur.id.to_string(), environment],
+                |r| r.get(0),
+            )?;
+            if used > 0 || !cur.environments.contains(&environment) {
+                return Ok(());
+            }
+            let envs: Vec<String> = cur.environments.into_iter().filter(|e| *e != environment).collect();
+            set_project_environments(c, cur.id, &envs)
+        })
+        .await
+    }
+
     async fn delete_service(&self, scope: TenantScope, id: ServiceId, _keep_data: bool) -> Result<()> {
         // `keep_data` concerns files owned by the data store / queue; metadata always goes.
         self.write(move |c| {
@@ -1752,6 +2307,60 @@ impl MetaStore for SqliteMetaStore {
     }
 
     async fn add_version(&self, id: ServiceId, v: NewVersion) -> Result<Version> {
+        self.add_version_with_migrations(id, v, Vec::new()).await
+    }
+
+    async fn set_version_migrations(&self, id: ServiceId, v: VersionNo, files: Vec<MigrationFile>) -> Result<()> {
+        self.write(move |c| {
+            require_service(c, id)?;
+            let key = id.to_string();
+            let (list, live, origin): (Option<String>, bool, Option<String>) = c
+                .query_row(
+                    "SELECT migrations, is_live, origin FROM versions WHERE service_id = ?1 AND number = ?2",
+                    params![key, v.0],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            if list.is_some() || origin.is_some() {
+                return Err(StoreError::Conflict("migrations_already_set"));
+            }
+            if live {
+                return Err(StoreError::Conflict("version_is_live"));
+            }
+            let (list, sql) = migration_cols(&files)?;
+            c.execute(
+                "UPDATE versions SET migrations = ?3, migrations_sql = ?4 WHERE service_id = ?1 AND number = ?2",
+                params![key, v.0, list, sql],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn version_migration_files(&self, id: ServiceId, v: VersionNo) -> Result<Vec<MigrationFile>> {
+        self.write(move |c| {
+            let sql: Option<Option<String>> = c
+                .query_row(
+                    "SELECT migrations_sql FROM versions WHERE service_id = ?1 AND number = ?2",
+                    params![id.to_string(), v.0],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match sql.ok_or(StoreError::NotFound)? {
+                Some(text) => serde_json::from_str(&text).map_err(|e| StoreError::Corrupt(e.to_string())),
+                None => Ok(Vec::new()),
+            }
+        })
+        .await
+    }
+
+    async fn add_version_with_migrations(
+        &self,
+        id: ServiceId,
+        v: NewVersion,
+        files: Vec<MigrationFile>,
+    ) -> Result<Version> {
         self.write(move |c| {
             require_service(c, id)?;
             let key = id.to_string();
@@ -1761,14 +2370,15 @@ impl MetaStore for SqliteMetaStore {
                 |r| r.get(0),
             )?; // LCOV_EXCL_LINE: require_service reads the live version of the same table, so a damaged versions table fails there first
             let now = now_ms();
+            let (list, sql) = migration_cols(&files)?;
             let (state, started) = match v.compile {
                 CompileMode::Eager => (BuildState::Building, Some(now)),
                 CompileMode::Lazy => (BuildState::Pending, None),
             };
             c.execute(
-                "INSERT INTO versions (service_id, number, source_digest, lock_digest, build_state, pending_reason, failure, created_at, build_started_at) \
-                 VALUES (?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, ?6)",
-                params![key, number, v.source_digest.to_string(), state_str(state), now, started],
+                "INSERT INTO versions (service_id, number, source_digest, lock_digest, build_state, pending_reason, failure, created_at, build_started_at, migrations, migrations_sql) \
+                 VALUES (?1, ?2, ?3, NULL, ?4, NULL, NULL, ?5, ?6, ?7, ?8)",
+                params![key, number, v.source_digest.to_string(), state_str(state), now, started, list, sql],
             )?;
             Ok(Version {
                 service_id: id,
@@ -1780,7 +2390,470 @@ impl MetaStore for SqliteMetaStore {
                 failure: None,
                 created_at_ms: now,
                 bundle_digest: None,
+                origin: None,
+                migrations: files.iter().map(MigrationFile::entry).collect(),
+                meta: None,
             })
+        })
+        .await
+    }
+
+    async fn reserve_fetching_version(&self, id: ServiceId) -> Result<Version> {
+        self.write(move |c| {
+            require_service(c, id)?;
+            let key = id.to_string();
+            let number: i64 = c.query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM versions WHERE service_id = ?1",
+                [&key],
+                |r| r.get(0),
+            )?; // LCOV_EXCL_LINE: require_service reads the live version of the same table, so a damaged versions table fails there first
+            let now = now_ms();
+            c.execute(
+                "INSERT INTO versions (service_id, number, source_digest, build_state, pending_reason, created_at) \
+                 VALUES (?1, ?2, ?3, 'pending', ?4, ?5)",
+                params![key, number, Digest::NONE.to_string(), rt_types::PENDING_FETCHING, now],
+            )?;
+            Ok(Version {
+                service_id: id,
+                number: VersionNo(number as u32),
+                source_digest: Digest::NONE,
+                lock_digest: None,
+                build_state: BuildState::Pending,
+                pending_reason: Some(rt_types::PENDING_FETCHING.to_string()),
+                failure: None,
+                created_at_ms: now,
+                bundle_digest: None,
+                origin: None,
+                migrations: Vec::new(),
+                meta: None,
+            })
+        })
+        .await
+    }
+
+    async fn fill_fetching_version(
+        &self,
+        id: ServiceId,
+        n: VersionNo,
+        v: NewVersion,
+        files: Vec<MigrationFile>,
+    ) -> Result<Version> {
+        self.write(move |c| {
+            let (list, sql) = migration_cols(&files)?;
+            let (state, started) = match v.compile {
+                CompileMode::Eager => (BuildState::Building, Some(now_ms())),
+                CompileMode::Lazy => (BuildState::Pending, None),
+            };
+            let changed = c.execute(
+                "UPDATE versions SET source_digest = ?3, build_state = ?4, pending_reason = NULL, \
+                 build_started_at = ?5, migrations = ?6, migrations_sql = ?7 \
+                 WHERE service_id = ?1 AND number = ?2 AND build_state = 'pending' AND pending_reason = ?8",
+                params![
+                    id.to_string(),
+                    n.0,
+                    v.source_digest.to_string(),
+                    state_str(state),
+                    started,
+                    list,
+                    sql,
+                    rt_types::PENDING_FETCHING
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(c.query_row(
+                &format!("SELECT {VERSION_COLS} FROM versions WHERE service_id = ?1 AND number = ?2"),
+                params![id.to_string(), n.0],
+                version_row,
+            )?)
+        })
+        .await
+    }
+
+    async fn fail_interrupted_fetches(&self) -> Result<u64> {
+        self.write(move |c| {
+            let failure = to_json(&BuildFailure::new(
+                rt_types::BuildFailReason::FetchFailed,
+                "the node restarted during the fetch",
+            ))?;
+            let n = c.execute(
+                "UPDATE versions SET build_state = 'failed', pending_reason = NULL, failure = ?1, \
+                 activate_after_build = NULL WHERE build_state = 'pending' AND pending_reason = ?2",
+                params![failure, rt_types::PENDING_FETCHING],
+            )?;
+            Ok(n as u64)
+        })
+        .await
+    }
+
+    async fn import_begin(&self, tenant: TenantId, slug: String) -> Result<String> {
+        self.write(move |c| {
+            // One import per tenant at a time, so this repeats for no two notes.
+            let now = now_ms();
+            let id = format!("{tenant}/{slug}/{now}");
+            c.execute(
+                "INSERT INTO pending_imports (id, tenant_id, slug, started_at) VALUES (?1, ?2, ?3, ?4)",
+                params![id, tenant.to_string(), slug, now],
+            )?;
+            Ok(id)
+        })
+        .await
+    }
+
+    async fn import_bind(&self, import: String, service: ServiceId) -> Result<()> {
+        self.write(move |c| {
+            c.execute(
+                "UPDATE pending_imports SET service_id = ?2 WHERE id = ?1",
+                params![import, service.to_string()],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn import_end(&self, import: String) -> Result<()> {
+        self.write(move |c| {
+            c.execute("DELETE FROM pending_imports WHERE id = ?1", [import])?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn open_imports(&self) -> Result<Vec<(String, Option<ServiceId>)>> {
+        self.db
+            .read(move |c| {
+                let rows: Vec<(String, Option<String>)> = c
+                    .prepare(
+                        "SELECT p.id, COALESCE(p.service_id, ( \
+                            SELECT s.id FROM services s WHERE s.tenant_id = p.tenant_id AND s.slug = p.slug \
+                            AND s.created_at >= p.started_at \
+                            AND NOT EXISTS (SELECT 1 FROM versions v WHERE v.service_id = s.id))) \
+                         FROM pending_imports p ORDER BY p.id",
+                    )?
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(id, svc)| (id, svc.and_then(|s| s.parse().ok())))
+                    .collect())
+            })
+            .await
+    }
+
+    async fn set_version_deploy(
+        &self,
+        id: ServiceId,
+        v: VersionNo,
+        meta: Option<serde_json::Value>,
+        activate_by: Option<String>,
+    ) -> Result<()> {
+        self.write(move |c| {
+            let meta = meta.as_ref().map(to_json).transpose()?;
+            let n = c.execute(
+                "UPDATE versions SET meta = ?3, activate_after_build = ?4 WHERE service_id = ?1 AND number = ?2",
+                params![id.to_string(), v.0, meta, activate_by],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    async fn take_version_activation(&self, id: ServiceId, v: VersionNo) -> Result<Option<String>> {
+        self.write(move |c| {
+            let key = id.to_string();
+            let actor: Option<String> = c
+                .query_row(
+                    "SELECT activate_after_build FROM versions WHERE service_id = ?1 AND number = ?2",
+                    params![key, v.0],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            if actor.is_some() {
+                c.execute(
+                    "UPDATE versions SET activate_after_build = NULL WHERE service_id = ?1 AND number = ?2",
+                    params![key, v.0],
+                )?;
+            }
+            Ok(actor)
+        })
+        .await
+    }
+
+    async fn adopt_version(&self, parent: ServiceId, source: ServiceId, source_version: VersionNo) -> Result<Version> {
+        self.write(move |c| {
+            if parent == source {
+                return Err(StoreError::Invalid("a service cannot adopt its own version".into()));
+            }
+            let to = require_service(c, parent)?;
+            let from = require_service(c, source)?;
+            // Callers load both through their key's scope; this holds even if one forgets.
+            if to.tenant_id != from.tenant_id || to.project_id != from.project_id {
+                return Err(StoreError::NotFound);
+            }
+            if to.runtime != from.runtime {
+                return Err(StoreError::Conflict("runtime_mismatch"));
+            }
+            let src = c
+                .prepare_cached(&format!(
+                    "SELECT {VERSION_COLS} FROM versions WHERE service_id = ?1 AND number = ?2"
+                ))?
+                .query_row(params![source.to_string(), source_version.0], version_row)
+                .optional()?
+                .ok_or(StoreError::NotFound)?;
+            if src.build_state != BuildState::Ready {
+                return Err(StoreError::Conflict("version_not_ready"));
+            }
+            let key = parent.to_string();
+            let existing = c
+                .prepare_cached(&format!(
+                    "SELECT {VERSION_COLS} FROM versions WHERE service_id = ?1 \
+                     AND json_extract(origin, '$.service') = ?2 AND json_extract(origin, '$.version') = ?3 \
+                     ORDER BY number DESC LIMIT 1"
+                ))?
+                .query_row(params![key, source.to_string(), source_version.0], version_row)
+                .optional()?;
+            if let Some(mut v) = existing {
+                // The WASM route can give the source its list after the first adoption.
+                if v.migrations.is_empty() && !src.migrations.is_empty() {
+                    c.execute(
+                        "UPDATE versions SET (migrations, migrations_sql) = \
+                         (SELECT migrations, migrations_sql FROM versions WHERE service_id = ?3 AND number = ?4) \
+                         WHERE service_id = ?1 AND number = ?2",
+                        params![key, v.number.0, source.to_string(), source_version.0],
+                    )?;
+                    v.migrations = src.migrations;
+                }
+                return Ok(v);
+            }
+            let number: i64 = c.query_row(
+                "SELECT COALESCE(MAX(number), 0) + 1 FROM versions WHERE service_id = ?1",
+                [&key],
+                |r| r.get(0),
+            )?;
+            let now = now_ms();
+            let origin = VersionOrigin {
+                service: source,
+                version: source_version,
+            };
+            c.execute(
+                "INSERT INTO versions (service_id, number, source_digest, lock_digest, bundle_digest, build_state, created_at, origin, migrations, migrations_sql, meta) \
+                 SELECT ?1, ?2, ?3, ?4, ?5, 'ready', ?6, ?7, migrations, migrations_sql, meta \
+                 FROM versions WHERE service_id = ?8 AND number = ?9",
+                params![
+                    key,
+                    number,
+                    src.source_digest.to_string(),
+                    src.lock_digest.map(|d| d.to_string()),
+                    src.bundle_digest.map(|d| d.to_string()),
+                    now,
+                    to_json(&origin)?,
+                    source.to_string(),
+                    source_version.0,
+                ],
+            )?;
+            Ok(Version {
+                service_id: parent,
+                number: VersionNo(number as u32),
+                pending_reason: None,
+                failure: None,
+                created_at_ms: now,
+                origin: Some(origin),
+                ..src
+            })
+        })
+        .await
+    }
+
+    async fn create_switch(&self, id: ServiceId, s: NewSwitch) -> Result<Switch> {
+        self.write(move |c| {
+            require_service(c, id)?;
+            let key = id.to_string();
+            let target: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM versions WHERE service_id = ?1 AND number = ?2)",
+                params![key, s.to_version.0],
+                |r| r.get(0),
+            )?;
+            if !target {
+                return Err(StoreError::NotFound);
+            }
+            // Strictly increasing per service: "the last 3" and paging order by id, and two ULIDs
+            // of one millisecond are in random order.
+            let last: Option<String> = c.query_row(
+                "SELECT MAX(id) FROM version_switches WHERE service_id = ?1",
+                [&key],
+                |r| r.get(0),
+            )?;
+            let mut switch = SwitchId::new();
+            if let Some(last) = last {
+                let last: SwitchId = parse_col(&last, 0)?;
+                if last >= switch {
+                    // LCOV_EXCL_START: overflow needs the largest possible ULID
+                    let next = last
+                        .ulid()
+                        .increment()
+                        .ok_or(StoreError::Conflict("switch_in_progress"))?;
+                    // LCOV_EXCL_STOP
+                    switch = SwitchId::from_ulid(next);
+                }
+            }
+            let now = now_ms();
+            c.execute(
+                "INSERT INTO version_switches (id, service_id, kind, state, source_service, source_version, \
+                 from_version, to_version, created_by, created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, 'preparing', ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    switch.to_string(),
+                    key,
+                    switch_kind_str(s.kind),
+                    s.source.map(|o| o.service.to_string()),
+                    s.source.map(|o| o.version.0),
+                    s.from_version.map(|v| v.0),
+                    s.to_version.0,
+                    s.created_by,
+                    now,
+                ],
+            )
+            .map_err(active_switch_conflict)?;
+            Ok(Switch {
+                id: switch,
+                service_id: id,
+                kind: s.kind,
+                state: SwitchState::Preparing,
+                source: s.source,
+                from_version: s.from_version,
+                to_version: s.to_version,
+                error: None,
+                interrupted: false,
+                drain_deadline_ms: None,
+                created_by: s.created_by,
+                created_at_ms: now,
+                updated_at_ms: now,
+            })
+        })
+        .await
+    }
+
+    async fn flip_switch(
+        &self,
+        id: ServiceId,
+        switch: SwitchId,
+        if_match: Option<Etag>,
+        drain_deadline_ms: UnixMs,
+    ) -> Result<(Service, Switch)> {
+        self.write(move |c| {
+            let key = id.to_string();
+            let read_row = |c: &Connection| {
+                c.query_row(
+                    &format!("SELECT {SWITCH_COLS} FROM version_switches WHERE id = ?1 AND service_id = ?2"),
+                    params![switch.to_string(), key],
+                    switch_row,
+                )
+                .optional()
+            };
+            let row = read_row(c)?.ok_or(StoreError::NotFound)?;
+            if !matches!(row.state, SwitchState::Preparing | SwitchState::Migrating) {
+                return Err(StoreError::Conflict("switch_not_open"));
+            }
+            let from = require_service(c, id)?.live_version;
+            let service = set_live_tx(c, id, row.to_version, if_match)?;
+            let state = match from {
+                Some(v) if v != row.to_version => SwitchState::Draining,
+                _ => SwitchState::Completed,
+            };
+            c.execute(
+                "UPDATE version_switches SET state = ?2, from_version = ?3, drain_deadline = ?4, updated_at = ?5 \
+                 WHERE id = ?1",
+                params![
+                    switch.to_string(),
+                    switch_state_str(state),
+                    from.map(|v| v.0),
+                    (state == SwitchState::Draining).then_some(drain_deadline_ms),
+                    now_ms(),
+                ],
+            )?;
+            let row = read_row(c)?.ok_or(StoreError::NotFound)?;
+            Ok((service, row))
+        })
+        .await
+    }
+
+    async fn update_switch(&self, id: ServiceId, switch: SwitchId, patch: SwitchPatch) -> Result<Switch> {
+        self.write(move |c| {
+            let changed = c
+                .execute(
+                    "UPDATE version_switches SET state = COALESCE(?3, state), from_version = COALESCE(?4, from_version), \
+                     drain_deadline = COALESCE(?5, drain_deadline), error = COALESCE(?6, error), updated_at = ?7 \
+                     WHERE id = ?1 AND service_id = ?2",
+                    params![
+                        switch.to_string(),
+                        id.to_string(),
+                        patch.state.map(switch_state_str),
+                        patch.from_version.map(|v| v.0),
+                        patch.drain_deadline_ms,
+                        patch.error,
+                        now_ms(),
+                    ],
+                )
+                .map_err(active_switch_conflict)?;
+            if changed == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(c.query_row(
+                &format!("SELECT {SWITCH_COLS} FROM version_switches WHERE id = ?1"),
+                [switch.to_string()],
+                switch_row,
+            )?)
+        })
+        .await
+    }
+
+    async fn get_switch(&self, id: ServiceId, switch: SwitchId) -> Result<Option<Switch>> {
+        self.db
+            .read(move |c| {
+                Ok(c.prepare_cached(&format!(
+                    "SELECT {SWITCH_COLS} FROM version_switches WHERE id = ?1 AND service_id = ?2"
+                ))?
+                .query_row(params![switch.to_string(), id.to_string()], switch_row)
+                .optional()?)
+            })
+            .await
+    }
+
+    async fn list_switches(&self, id: ServiceId, page: PageReq) -> Result<Page<Switch>> {
+        self.db
+            .read(move |c| {
+                let limit = page_limit(page.limit);
+                let rows = c
+                    .prepare_cached(&format!(
+                        "SELECT {SWITCH_COLS} FROM version_switches WHERE service_id = ?1 \
+                         AND (?2 IS NULL OR id < ?2) ORDER BY id DESC LIMIT ?3"
+                    ))?
+                    .query_map(params![id.to_string(), page.cursor, limit as i64 + 1], switch_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(paginate(rows, limit, |s| s.id.to_string()))
+            })
+            .await
+    }
+
+    async fn recover_switches(&self) -> Result<u64> {
+        self.write(move |c| {
+            let now = now_ms();
+            let failed = c.execute(
+                "UPDATE version_switches SET state = 'failed', error = 'interrupted', interrupted = 1, updated_at = ?1 \
+                 WHERE state IN ('preparing', 'migrating')",
+                [now],
+            )?;
+            let drained = c.execute(
+                "UPDATE version_switches SET state = 'completed', interrupted = 1, updated_at = ?1 \
+                 WHERE state = 'draining'",
+                [now],
+            )?;
+            Ok((failed + drained) as u64)
         })
         .await
     }
@@ -1842,45 +2915,7 @@ impl MetaStore for SqliteMetaStore {
     }
 
     async fn set_live(&self, id: ServiceId, v: VersionNo, if_match: Option<Etag>) -> Result<Service> {
-        self.write(move |c| {
-            let cur = require_service(c, id)?;
-            if if_match.is_some_and(|e| e != cur.etag) {
-                return Err(StoreError::PreconditionFailed);
-            }
-            let state: Option<String> = c
-                .query_row(
-                    "SELECT build_state FROM versions WHERE service_id = ?1 AND number = ?2",
-                    params![id.to_string(), v.0],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            match state.as_deref() {
-                None => return Err(StoreError::NotFound),
-                Some("failed") => return Err(StoreError::Conflict("version_not_ready")),
-                Some(_) => {}
-            }
-            let now = now_ms();
-            // One live version per service (`versions_one_live`): clear the old flag first.
-            c.execute(
-                "UPDATE versions SET is_live = 0 WHERE service_id = ?1 AND is_live = 1",
-                [id.to_string()],
-            )?;
-            c.execute(
-                "UPDATE versions SET is_live = 1 WHERE service_id = ?1 AND number = ?2",
-                params![id.to_string(), v.0],
-            )?;
-            c.execute(
-                "UPDATE services SET etag = etag + 1, updated_at = ?2 WHERE id = ?1",
-                params![id.to_string(), now],
-            )?;
-            Ok(Service {
-                live_version: Some(v),
-                etag: Etag(cur.etag.0 + 1),
-                updated_at_ms: now,
-                ..cur
-            })
-        })
-        .await
+        self.write(move |c| set_live_tx(c, id, v, if_match)).await
     }
 
     async fn count_builds_since(&self, tenant: TenantId, since_ms: UnixMs) -> Result<u64> {
@@ -1903,11 +2938,19 @@ impl MetaStore for SqliteMetaStore {
             let live: Option<i64> = c
                 .query_row("SELECT number FROM versions WHERE service_id = ?1 AND is_live = 1", [&key], |r| r.get(0))
                 .optional()?;
-            // Everything except the live version and the newest `keep` versions goes.
+            // Everything except the live version, the newest `keep` versions, the rollback targets
+            // of the last 3 switches and what is on its way to live goes: the target of an open
+            // switch (its migrations may have run) and a version going live after its build.
             let doomed: Vec<(i64, String, Option<String>)> = c
                 .prepare(
                     "SELECT number, source_digest, lock_digest FROM versions WHERE service_id = ?1 \
                      AND number NOT IN (SELECT number FROM versions WHERE service_id = ?1 ORDER BY number DESC LIMIT ?2) \
+                     AND number NOT IN (SELECT from_version FROM version_switches \
+                                        WHERE service_id = ?1 AND from_version IS NOT NULL ORDER BY id DESC LIMIT 3) \
+                     AND number NOT IN (SELECT to_version FROM version_switches WHERE service_id = ?1 \
+                                        AND state IN ('preparing', 'migrating', 'draining')) \
+                     AND activate_after_build IS NULL \
+                     AND pending_reason IS NOT 'fetching' \
                      AND (?3 IS NULL OR number != ?3)",
                 )?
                 .query_map(params![key, i64::from(keep), live], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1919,7 +2962,9 @@ impl MetaStore for SqliteMetaStore {
             // modules those locks listed (their module lists go with them).
             let mut candidates: Vec<String> = Vec::new();
             for (_, src, lock) in &doomed {
-                candidates.push(src.clone());
+                if *src != Digest::NONE.to_string() {
+                    candidates.push(src.clone());
+                }
                 let Some(lock) = lock else { continue };
                 let in_use: bool = c
                     .prepare_cached("SELECT EXISTS(SELECT 1 FROM versions WHERE lock_digest = ?1)")?
@@ -2032,6 +3077,7 @@ impl MetaStore for SqliteMetaStore {
                 let rows = stmt.query_map([], |r| {
                     let id: String = r.get(0)?;
                     let config: ServiceConfig = json_col(&r.get::<_, String>(4)?, 4)?;
+                    let isolated = config.is_preview();
                     Ok(RouteEntry {
                         tenant: parse_col(&r.get::<_, String>(1)?, 1)?,
                         service: parse_col(&id, 0)?,
@@ -2047,6 +3093,7 @@ impl MetaStore for SqliteMetaStore {
                         project: parse_col(&r.get::<_, String>(9)?, 9)?,
                         environment: r.get(8)?,
                         call: config.call,
+                        isolated,
                     })
                 })?;
                 let entries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -2329,6 +3376,91 @@ impl MetaStore for SqliteMetaStore {
         .await
     }
 
+    async fn put_secret_ref(&self, id: ServiceId, name: &str, path: &str, field: &str) -> Result<()> {
+        let (name, path, field) = (name.to_string(), path.to_string(), field.to_string());
+        self.write(move |c| {
+            c.execute(
+                "INSERT INTO secret_refs (service_id, name, path, field) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(service_id, name) DO UPDATE SET path = excluded.path, field = excluded.field, \
+                 last_error = NULL",
+                params![id.to_string(), name, path, field],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn delete_secret_ref(&self, id: ServiceId, name: &str) -> Result<bool> {
+        let name = name.to_string();
+        self.write(move |c| {
+            Ok(c.execute(
+                "DELETE FROM secret_refs WHERE service_id = ?1 AND name = ?2",
+                params![id.to_string(), name],
+            )? > 0)
+        })
+        .await
+    }
+
+    async fn list_secret_refs(&self, id: ServiceId) -> Result<Vec<SecretRef>> {
+        self.db
+            .read(move |c| {
+                Ok(c.prepare_cached(
+                    "SELECT service_id, name, path, field, kv_version, last_synced_at, last_error \
+                     FROM secret_refs WHERE service_id = ?1 ORDER BY name",
+                )?
+                .query_map([id.to_string()], secret_ref_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+    }
+
+    async fn set_secret_ref_status(
+        &self,
+        id: ServiceId,
+        name: &str,
+        kv_version: Option<i64>,
+        synced_at_ms: Option<UnixMs>,
+        error: Option<&str>,
+    ) -> Result<()> {
+        let (name, error) = (name.to_string(), error.map(str::to_string));
+        self.write(move |c| {
+            c.execute(
+                "UPDATE secret_refs SET kv_version = COALESCE(?3, kv_version), \
+                 last_synced_at = COALESCE(?4, last_synced_at), last_error = ?5 \
+                 WHERE service_id = ?1 AND name = ?2",
+                params![id.to_string(), name, kv_version, synced_at_ms, error],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn scan_secret_refs(&self, after: Option<(ServiceId, String)>, limit: u32) -> Result<Vec<SecretRefTarget>> {
+        let (svc, name) = after.map_or((String::new(), String::new()), |(s, n)| (s.to_string(), n));
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT r.service_id, r.name, r.path, r.field, r.kv_version, r.last_synced_at, r.last_error, \
+                     s.tenant_id, s.project_id, s.environment \
+                     FROM secret_refs r JOIN services s ON s.id = r.service_id \
+                     WHERE (r.service_id, r.name) > (?1, ?2) ORDER BY r.service_id, r.name LIMIT ?3",
+                )?;
+                let rows = st.query_map(params![svc, name, limit], |r| {
+                    let text = |i: usize, r: &Row<'_>| -> rusqlite::Result<String> { r.get(i) };
+                    let bad =
+                        |i: usize| rusqlite::Error::InvalidColumnType(i, "id".into(), rusqlite::types::Type::Text);
+                    Ok(SecretRefTarget {
+                        secret: secret_ref_row(r)?,
+                        tenant: text(7, r)?.parse().map_err(|_| bad(7))?,
+                        project: text(8, r)?.parse().map_err(|_| bad(8))?,
+                        environment: r.get(9)?,
+                    })
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .await
+    }
+
     async fn delete_secret(&self, id: ServiceId, name: &str) -> Result<SecretsVersion> {
         let name = name.to_string();
         self.write(move |c| {
@@ -2534,6 +3666,32 @@ impl MetaStore for SqliteMetaStore {
         .await
     }
 
+    async fn tenant_counts(&self, tenant: TenantId) -> Result<TenantCounts> {
+        self.db
+            .read(move |c| {
+                let n = |r: &rusqlite::Row<'_>, i: usize| r.get::<_, i64>(i).map(|v| v.max(0) as u64);
+                c.prepare_cached(
+                    "SELECT (SELECT count(*) FROM projects WHERE tenant_id = ?1), \
+                     (SELECT count(*) FROM hosts h JOIN services s ON s.id = h.service_id WHERE s.tenant_id = ?1), \
+                     (SELECT count(*) FROM services WHERE tenant_id = ?1 AND json_extract(config, '$.scratch.kind') = 'branch'), \
+                     (SELECT count(*) FROM services WHERE tenant_id = ?1 AND json_extract(config, '$.scratch.kind') = 'preview'), \
+                     (SELECT COALESCE(MAX(k), 0) FROM (SELECT count(*) AS k FROM secrets x JOIN services s ON s.id = x.service_id \
+                        WHERE s.tenant_id = ?1 GROUP BY x.service_id))",
+                )?
+                .query_row([tenant.to_string()], |r| {
+                    Ok(TenantCounts {
+                        projects: n(r, 0)?,
+                        custom_hosts: n(r, 1)?,
+                        branches: n(r, 2)?,
+                        previews: n(r, 3)?,
+                        busiest_service_secrets: n(r, 4)?,
+                    })
+                })
+                .map_err(Into::into)
+            })
+            .await
+    }
+
     async fn count_pending_hosts(&self, tenant: TenantId) -> Result<u64> {
         self.db
             .read(move |c| {
@@ -2734,6 +3892,30 @@ impl MetaStore for SqliteMetaStore {
             .await
     }
 
+    async fn list_events_after(
+        &self,
+        after: Option<String>,
+        kinds: Vec<String>,
+        limit: u32,
+    ) -> Result<Page<NodeEvent>> {
+        self.db
+            .read(move |c| {
+                let limit = page_limit(limit);
+                let rows = c
+                    .prepare_cached(&format!(
+                        "SELECT {EVENT_COLS} FROM events WHERE id > ?1 \
+                         AND (?2 = '[]' OR kind IN (SELECT value FROM json_each(?2))) ORDER BY id LIMIT ?3"
+                    ))?
+                    .query_map(
+                        params![after.unwrap_or_default(), to_json(&kinds)?, limit as i64 + 1],
+                        event_row,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(paginate(rows, limit, |e| e.id.to_string()))
+            })
+            .await
+    }
+
     async fn event_by_id(&self, id: EventId) -> Result<Option<NodeEvent>> {
         self.db
             .read(move |c| {
@@ -2768,4 +3950,1176 @@ impl MetaStore for SqliteMetaStore {
             })
             .await
     }
+
+    async fn telemetry_state(&self) -> Result<TelemetryState> {
+        self.db
+            .read(move |c| {
+                let row = c
+                    .query_row(
+                        "SELECT install_id, first_start_ms, last_sent_ms, console_users, console_users_at
+                         FROM telemetry_state WHERE id = 1",
+                        [],
+                        |r| {
+                            Ok(TelemetryState {
+                                install_id: r.get(0)?,
+                                first_start_ms: r.get(1)?,
+                                last_sent_ms: r.get(2)?,
+                                console_users: r.get::<_, Option<i64>>(3)?.map(|n| n as u64),
+                                console_users_at: r.get(4)?,
+                            })
+                        },
+                    )
+                    .optional()?;
+                Ok(row.unwrap_or_default())
+            })
+            .await
+    }
+
+    async fn telemetry_note_start(&self, now_ms: i64) -> Result<TelemetryState> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO telemetry_state (id, first_start_ms) VALUES (1, ?1)
+                     ON CONFLICT (id) DO UPDATE SET first_start_ms = COALESCE(first_start_ms, ?1)",
+                    [now_ms],
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.telemetry_state().await
+    }
+
+    async fn telemetry_install_id(&self, candidate: String) -> Result<String> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO telemetry_state (id, install_id) VALUES (1, ?1)
+                     ON CONFLICT (id) DO UPDATE SET install_id = COALESCE(install_id, ?1)",
+                    [&candidate],
+                )?;
+                Ok(c.query_row("SELECT install_id FROM telemetry_state WHERE id = 1", [], |r| r.get(0))?)
+            })
+            .await
+    }
+
+    async fn telemetry_mark_sent(&self, now_ms: i64) -> Result<()> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO telemetry_state (id, last_sent_ms) VALUES (1, ?1)
+                     ON CONFLICT (id) DO UPDATE SET last_sent_ms = ?1",
+                    [now_ms],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn telemetry_set_console_users(&self, users: u64, now_ms: i64) -> Result<()> {
+        self.db
+            .call(move |c| {
+                c.execute(
+                    "INSERT INTO telemetry_state (id, console_users, console_users_at) VALUES (1, ?1, ?2)
+                     ON CONFLICT (id) DO UPDATE SET console_users = ?1, console_users_at = ?2",
+                    [users as i64, now_ms],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    async fn telemetry_counts(&self) -> Result<TelemetryCounts> {
+        let system = rt_types::system_tenant().to_string();
+        self.db
+            .read(move |c| {
+                let count = |table: &str, column: &str| -> rusqlite::Result<u64> {
+                    c.query_row(
+                        &format!("SELECT COUNT(*) FROM {table} WHERE {column} != ?1"),
+                        [&system],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .map(|n| n as u64)
+                };
+                Ok(TelemetryCounts {
+                    projects: count("projects", "tenant_id")?,
+                    services: count("services", "tenant_id")?,
+                    organizations: count("tenants", "id")?,
+                })
+            })
+            .await
+    }
+}
+
+// ---- project config: assets, apply markers, TLS, DNS (docs/design/project-config.md) ----------
+
+/// Triggers `meta_0009` creates (asset refcounts). Backup restore refuses every other trigger.
+pub const META_TRIGGERS: &[&str] = &["asset_manifests_ref", "asset_manifests_unref"];
+
+/// One content-addressed asset blob of a tenant.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetBlobRow {
+    pub tenant_id: TenantId,
+    pub sha256: String,
+    pub size: u64,
+    /// Manifest rows naming this blob; GC deletes at 0 after a grace.
+    pub refs: u64,
+    /// Last (re)upload or last unreference, unix ms.
+    pub created_at: i64,
+}
+
+/// One file of a version's asset manifest.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetEntry {
+    pub path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub content_type: String,
+}
+
+/// An open upload session: the manifest the client announced.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AssetUploadRow {
+    pub id: String,
+    pub service_id: ServiceId,
+    pub tenant_id: TenantId,
+    /// `{path: {sha256, size}}`.
+    pub manifest: serde_json::Value,
+    pub config: serde_json::Value,
+    pub rules: serde_json::Value,
+    pub expires_at: i64,
+}
+
+/// A TLS certificate record (`tls_certs`); `chain_pem`/`key_sealed` are set once issued.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TlsCertRow {
+    pub host: String,
+    pub tenant_id: TenantId,
+    pub chain_pem: Option<String>,
+    pub key_sealed: Option<Vec<u8>>,
+    pub not_before: Option<i64>,
+    pub not_after: Option<i64>,
+    /// `none`, `pending`, `issued`, `renewing`, `failed`.
+    pub status: String,
+    pub last_error: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DnsZoneRow {
+    pub zone: String,
+    pub tenant_id: TenantId,
+    /// `pending_delegation` or `active`.
+    pub status: String,
+    pub created_at: i64,
+    pub verified_at: Option<i64>,
+    pub serial: u64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DnsRecordRow {
+    pub id: String,
+    pub zone: String,
+    pub name: String,
+    /// `A`, `AAAA`, `CNAME`, `TXT`, `MX`, `CAA`, `SRV`, `NS`.
+    pub rtype: String,
+    pub ttl: u32,
+    pub value: serde_json::Value,
+    pub managed_by: Option<String>,
+}
+
+/// Compat settings of a service.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ServiceCompat {
+    pub date: Option<String>,
+    pub flags: Vec<String>,
+}
+
+fn asset_entry_row(r: &Row<'_>) -> rusqlite::Result<AssetEntry> {
+    Ok(AssetEntry {
+        path: r.get(0)?,
+        sha256: r.get(1)?,
+        size: r.get::<_, i64>(2)?.max(0) as u64,
+        content_type: r.get(3)?,
+    })
+}
+
+fn tls_row(r: &Row<'_>) -> rusqlite::Result<TlsCertRow> {
+    Ok(TlsCertRow {
+        host: r.get(0)?,
+        tenant_id: parse_col(&r.get::<_, String>(1)?, 1)?,
+        chain_pem: r.get(2)?,
+        key_sealed: r.get(3)?,
+        not_before: r.get(4)?,
+        not_after: r.get(5)?,
+        status: r.get(6)?,
+        last_error: r.get(7)?,
+        updated_at: r.get(8)?,
+    })
+}
+
+const TLS_COLS: &str = "host, tenant_id, chain_pem, key_sealed, not_before, not_after, status, last_error, updated_at";
+
+fn zone_row(r: &Row<'_>) -> rusqlite::Result<DnsZoneRow> {
+    Ok(DnsZoneRow {
+        zone: r.get(0)?,
+        tenant_id: parse_col(&r.get::<_, String>(1)?, 1)?,
+        status: r.get(2)?,
+        created_at: r.get(3)?,
+        verified_at: r.get(4)?,
+        serial: r.get::<_, i64>(5)?.max(0) as u64,
+    })
+}
+
+const ZONE_COLS: &str = "zone, tenant_id, status, created_at, verified_at, serial";
+
+fn record_row(r: &Row<'_>) -> rusqlite::Result<DnsRecordRow> {
+    Ok(DnsRecordRow {
+        id: r.get(0)?,
+        zone: r.get(1)?,
+        name: r.get(2)?,
+        rtype: r.get(3)?,
+        ttl: r.get::<_, i64>(4)?.clamp(1, i64::from(u32::MAX)) as u32,
+        value: json_col(&r.get::<_, String>(5)?, 5)?,
+        managed_by: r.get(6)?,
+    })
+}
+
+const RECORD_COLS: &str = "id, zone, name, type, ttl, value_json, managed_by";
+
+fn insert_record(c: &Connection, r: &DnsRecordRow) -> Result<()> {
+    c.execute(
+        "INSERT INTO dns_records (id, zone, name, type, ttl, value_json, managed_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![r.id, r.zone, r.name, r.rtype, i64::from(r.ttl), to_json(&r.value)?, r.managed_by],
+    )?;
+    Ok(())
+}
+
+fn bump_serial(c: &Connection, zone: &str) -> Result<()> {
+    let n = c.execute("UPDATE dns_zones SET serial = serial + 1 WHERE zone = ?1", [zone])?;
+    if n == 0 {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
+impl SqliteMetaStore {
+    // -- asset blobs --
+
+    /// Record that the bytes of `(tenant, sha256)` are on disk: a new row with no references, or
+    /// the existing row with its grace restarted.
+    pub async fn asset_blob_register(&self, tenant: TenantId, sha256: &str, size: u64, now: i64) -> Result<()> {
+        let sha256 = sha256.to_string();
+        self.db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO asset_blobs (tenant_id, sha256, size, refs, created_at) VALUES (?1, ?2, ?3, 0, ?4) \
+                     ON CONFLICT (tenant_id, sha256) DO UPDATE SET created_at = excluded.created_at",
+                    params![tenant.to_string(), sha256, size as i64, now],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn asset_blob_get(&self, tenant: TenantId, sha256: &str) -> Result<Option<AssetBlobRow>> {
+        let sha256 = sha256.to_string();
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT size, refs, created_at FROM asset_blobs WHERE tenant_id = ?1 AND sha256 = ?2",
+                    params![tenant.to_string(), sha256],
+                    |r| {
+                        Ok(AssetBlobRow {
+                            tenant_id: tenant,
+                            sha256: sha256.clone(),
+                            size: r.get::<_, i64>(0)?.max(0) as u64,
+                            refs: r.get::<_, i64>(1)?.max(0) as u64,
+                            created_at: r.get(2)?,
+                        })
+                    },
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    /// The hashes of `shas` the tenant has no blob row for, in input order.
+    pub async fn asset_blobs_missing(&self, tenant: TenantId, shas: Vec<String>) -> Result<Vec<String>> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached("SELECT 1 FROM asset_blobs WHERE tenant_id = ?1 AND sha256 = ?2")?;
+                let t = tenant.to_string();
+                let mut missing = Vec::new();
+                for s in shas {
+                    if !st.exists(params![t, s])? {
+                        missing.push(s);
+                    }
+                }
+                Ok(missing)
+            })
+            .await
+    }
+
+    /// Bytes of the tenant's blobs (the quota's meter).
+    pub async fn asset_tenant_bytes(&self, tenant: TenantId) -> Result<u64> {
+        self.db
+            .read(move |c| {
+                let n: i64 = c.query_row(
+                    "SELECT COALESCE(SUM(size), 0) FROM asset_blobs WHERE tenant_id = ?1",
+                    [tenant.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as u64)
+            })
+            .await
+    }
+
+    /// Unreferenced blobs whose grace ended (`created_at <= cutoff_ms`).
+    pub async fn asset_blobs_unreferenced(&self, cutoff_ms: i64, limit: u32) -> Result<Vec<AssetBlobRow>> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT tenant_id, sha256, size, refs, created_at FROM asset_blobs \
+                     WHERE refs = 0 AND created_at <= ?1 ORDER BY created_at LIMIT ?2",
+                )?;
+                let rows = st
+                    .query_map(params![cutoff_ms, i64::from(limit)], |r| {
+                        Ok(AssetBlobRow {
+                            tenant_id: parse_col(&r.get::<_, String>(0)?, 0)?,
+                            sha256: r.get(1)?,
+                            size: r.get::<_, i64>(2)?.max(0) as u64,
+                            refs: r.get::<_, i64>(3)?.max(0) as u64,
+                            created_at: r.get(4)?,
+                        })
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Delete the blob row when it is still unreferenced and past its grace. `true` = the caller
+    /// now removes the file; the row goes first, so a concurrent upload re-registers it.
+    pub async fn asset_blob_delete_unreferenced(&self, tenant: TenantId, sha256: &str, cutoff_ms: i64) -> Result<bool> {
+        let sha256 = sha256.to_string();
+        self.db
+            .write(move |c| {
+                let n = c.execute(
+                    "DELETE FROM asset_blobs WHERE tenant_id = ?1 AND sha256 = ?2 AND refs = 0 AND created_at <= ?3",
+                    params![tenant.to_string(), sha256, cutoff_ms],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    // -- upload sessions --
+
+    pub async fn asset_upload_create(&self, u: AssetUploadRow) -> Result<()> {
+        self.db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO asset_uploads (id, service_id, tenant_id, manifest_json, config_json, rules_json, expires_at) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    params![
+                        u.id,
+                        u.service_id.to_string(),
+                        u.tenant_id.to_string(),
+                        to_json(&u.manifest)?,
+                        to_json(&u.config)?,
+                        to_json(&u.rules)?,
+                        u.expires_at
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn asset_upload_get(&self, id: &str) -> Result<Option<AssetUploadRow>> {
+        let id = id.to_string();
+        self.db.read(move |c| upload_by_id(c, &id)).await
+    }
+
+    /// Single-use: return the session and delete it in one transaction.
+    pub async fn asset_upload_take(&self, id: &str) -> Result<Option<AssetUploadRow>> {
+        let id = id.to_string();
+        self.db
+            .write(move |c| {
+                let u = upload_by_id(c, &id)?;
+                if u.is_some() {
+                    c.execute("DELETE FROM asset_uploads WHERE id = ?1", [&id])?;
+                }
+                Ok(u)
+            })
+            .await
+    }
+
+    pub async fn asset_uploads_purge_expired(&self, now: i64) -> Result<u64> {
+        self.db
+            .write(move |c| Ok(c.execute("DELETE FROM asset_uploads WHERE expires_at <= ?1", [now])? as u64))
+            .await
+    }
+
+    // -- version manifests --
+
+    /// Store a version's manifest and config. Every blob must have a row for the tenant
+    /// (`assets_incomplete` otherwise); the insert triggers count the references. Replaces a
+    /// manifest the version already has.
+    pub async fn asset_manifest_set(
+        &self,
+        service: ServiceId,
+        version: VersionNo,
+        tenant: TenantId,
+        entries: Vec<AssetEntry>,
+        config: serde_json::Value,
+        rules: serde_json::Value,
+    ) -> Result<()> {
+        self.db
+            .write(move |c| {
+                let (s, v, t) = (service.to_string(), version.0, tenant.to_string());
+                c.execute("DELETE FROM asset_manifests WHERE service_id = ?1 AND version = ?2", params![s, v])?;
+                c.execute("DELETE FROM asset_configs WHERE service_id = ?1 AND version = ?2", params![s, v])?;
+                {
+                    let mut blob = c.prepare_cached("SELECT size FROM asset_blobs WHERE tenant_id = ?1 AND sha256 = ?2")?;
+                    let mut ins = c.prepare_cached(
+                        "INSERT INTO asset_manifests (service_id, version, path, tenant_id, sha256, size, content_type) \
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    )?;
+                    for e in &entries {
+                        let size: Option<i64> = blob.query_row(params![t, e.sha256], |r| r.get(0)).optional()?;
+                        if size != Some(e.size as i64) {
+                            return Err(StoreError::Conflict("assets_incomplete"));
+                        }
+                        ins.execute(params![s, v, e.path, t, e.sha256, e.size as i64, e.content_type])?;
+                    }
+                }
+                c.execute(
+                    "INSERT INTO asset_configs (service_id, version, config_json, rules_json) VALUES (?1, ?2, ?3, ?4)",
+                    params![s, v, to_json(&config)?, to_json(&rules)?],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Give `to` the manifest and config of `from` (adoption of a version by digest).
+    pub async fn asset_manifest_copy(&self, service: ServiceId, from: VersionNo, to: VersionNo) -> Result<()> {
+        self.db
+            .write(move |c| {
+                let (s, f, t) = (service.to_string(), from.0, to.0);
+                c.execute(
+                    "INSERT INTO asset_manifests (service_id, version, path, tenant_id, sha256, size, content_type) \
+                     SELECT service_id, ?3, path, tenant_id, sha256, size, content_type FROM asset_manifests \
+                     WHERE service_id = ?1 AND version = ?2",
+                    params![s, f, t],
+                )?;
+                c.execute(
+                    "INSERT INTO asset_configs (service_id, version, config_json, rules_json) \
+                     SELECT service_id, ?3, config_json, rules_json FROM asset_configs WHERE service_id = ?1 AND version = ?2",
+                    params![s, f, t],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Entries ordered by path; `cursor` is the last path of the previous page.
+    pub async fn asset_manifest_page(
+        &self,
+        service: ServiceId,
+        version: VersionNo,
+        req: PageReq,
+    ) -> Result<Page<AssetEntry>> {
+        self.db
+            .read(move |c| {
+                let limit = page_limit(req.limit);
+                let after = req.cursor.unwrap_or_default();
+                let mut st = c.prepare_cached(
+                    "SELECT path, sha256, size, content_type FROM asset_manifests \
+                     WHERE service_id = ?1 AND version = ?2 AND path > ?3 ORDER BY path LIMIT ?4",
+                )?;
+                let rows = st
+                    .query_map(
+                        params![service.to_string(), version.0, after, (limit + 1) as i64],
+                        asset_entry_row,
+                    )?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(paginate(rows, limit, |e| e.path.clone()))
+            })
+            .await
+    }
+
+    pub async fn asset_get(&self, service: ServiceId, version: VersionNo, path: &str) -> Result<Option<AssetEntry>> {
+        let path = path.to_string();
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT path, sha256, size, content_type FROM asset_manifests \
+                     WHERE service_id = ?1 AND version = ?2 AND path = ?3",
+                    params![service.to_string(), version.0, path],
+                    asset_entry_row,
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    /// `(files, bytes)` of a version's manifest.
+    pub async fn asset_manifest_totals(&self, service: ServiceId, version: VersionNo) -> Result<(u64, u64)> {
+        self.db
+            .read(move |c| {
+                let (n, b): (i64, i64) = c.query_row(
+                    "SELECT count(*), COALESCE(SUM(size), 0) FROM asset_manifests WHERE service_id = ?1 AND version = ?2",
+                    params![service.to_string(), version.0],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                Ok((n.max(0) as u64, b.max(0) as u64))
+            })
+            .await
+    }
+
+    /// Parsed `(config, rules)` of a version; `None` when it has no assets.
+    pub async fn asset_config_get(
+        &self,
+        service: ServiceId,
+        version: VersionNo,
+    ) -> Result<Option<(serde_json::Value, serde_json::Value)>> {
+        self.db
+            .read(move |c| {
+                let row: Option<(String, String)> = c
+                    .query_row(
+                        "SELECT config_json, rules_json FROM asset_configs WHERE service_id = ?1 AND version = ?2",
+                        params![service.to_string(), version.0],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                row.map(|(a, b)| {
+                    Ok((
+                        json_col(&a, 0).map_err(StoreError::from)?,
+                        json_col(&b, 1).map_err(StoreError::from)?,
+                    ))
+                })
+                .transpose()
+            })
+            .await
+    }
+
+    // -- compat columns --
+
+    pub async fn service_compat(&self, service: ServiceId) -> Result<ServiceCompat> {
+        self.db
+            .read(move |c| {
+                let (date, flags): (Option<String>, String) = c
+                    .query_row(
+                        "SELECT compatibility_date, compatibility_flags FROM services WHERE id = ?1",
+                        [service.to_string()],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?
+                    .ok_or(StoreError::NotFound)?;
+                Ok(ServiceCompat {
+                    date,
+                    flags: json_col(&flags, 1).map_err(StoreError::from)?,
+                })
+            })
+            .await
+    }
+
+    pub async fn set_service_compat(&self, service: ServiceId, compat: ServiceCompat) -> Result<()> {
+        self.write(move |c| {
+            let n = c.execute(
+                "UPDATE services SET compatibility_date = ?2, compatibility_flags = ?3 WHERE id = ?1",
+                params![service.to_string(), compat.date, to_json(&compat.flags)?],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn set_service_public_block(&self, service: ServiceId, block: Option<PublicBlock>) -> Result<()> {
+        let json = block.as_ref().map(to_json).transpose()?;
+        self.write(move |c| {
+            let n = c.execute(
+                "UPDATE services SET public_block = ?2 WHERE id = ?1",
+                params![service.to_string(), json],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    // -- apply markers (`managed_by`) --
+
+    /// Mark (or unmark with `None`) a schedule as created by apply.
+    pub async fn schedule_set_managed_by(&self, id: ScheduleId, managed_by: Option<String>) -> Result<()> {
+        self.write(move |c| {
+            let n = c.execute(
+                "UPDATE schedules SET managed_by = ?2 WHERE id = ?1",
+                params![id.to_string(), managed_by],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Ids of the service's schedules marked `managed_by`.
+    pub async fn schedules_managed(&self, service: ServiceId, managed_by: &str) -> Result<Vec<ScheduleId>> {
+        let managed_by = managed_by.to_string();
+        self.db
+            .read(move |c| {
+                let mut st =
+                    c.prepare_cached("SELECT id FROM schedules WHERE service_id = ?1 AND managed_by = ?2 ORDER BY id")?;
+                let ids = st
+                    .query_map(params![service.to_string(), managed_by], |r| {
+                        parse_col::<ScheduleId>(&r.get::<_, String>(0)?, 0)
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(ids)
+            })
+            .await
+    }
+
+    /// `(id, managed_by)` of the service's schedules whose marker starts with `prefix`.
+    pub async fn schedules_managed_prefixed(
+        &self,
+        service: ServiceId,
+        prefix: &str,
+    ) -> Result<Vec<(ScheduleId, String)>> {
+        let like = format!(
+            "{}%",
+            prefix.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_")
+        );
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT id, managed_by FROM schedules WHERE service_id = ?1 AND managed_by LIKE ?2 ESCAPE '\\' ORDER BY id",
+                )?;
+                let rows = st
+                    .query_map(params![service.to_string(), like], |r| {
+                        Ok((parse_col::<ScheduleId>(&r.get::<_, String>(0)?, 0)?, r.get::<_, String>(1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// `(managed_by, redirect_to)` of a host mapping; `None` when the host is unknown.
+    pub async fn host_project_fields(&self, host: &str) -> Result<Option<(Option<String>, Option<String>)>> {
+        let host = host.to_string();
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    "SELECT managed_by, redirect_to FROM hosts WHERE host = ?1",
+                    [host],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    pub async fn host_set_project_fields(
+        &self,
+        host: &str,
+        managed_by: Option<String>,
+        redirect_to: Option<String>,
+    ) -> Result<()> {
+        let host = host.to_string();
+        self.write(move |c| {
+            let n = c.execute(
+                "UPDATE hosts SET managed_by = ?2, redirect_to = ?3 WHERE host = ?1",
+                params![host, managed_by, redirect_to],
+            )?;
+            if n == 0 {
+                return Err(StoreError::NotFound);
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    /// Hosts of a service marked `managed_by`.
+    pub async fn hosts_managed(&self, service: ServiceId, managed_by: &str) -> Result<Vec<String>> {
+        let managed_by = managed_by.to_string();
+        self.db
+            .read(move |c| {
+                let mut st =
+                    c.prepare_cached("SELECT host FROM hosts WHERE service_id = ?1 AND managed_by = ?2 ORDER BY host")?;
+                let hosts = st
+                    .query_map(params![service.to_string(), managed_by], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(hosts)
+            })
+            .await
+    }
+
+    pub async fn managed_consumer_set(
+        &self,
+        service: ServiceId,
+        topic: &str,
+        group: &str,
+        managed_by: &str,
+    ) -> Result<()> {
+        let (topic, group, managed_by) = (topic.to_string(), group.to_string(), managed_by.to_string());
+        self.db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO managed_consumers (service_id, topic, group_name, managed_by) VALUES (?1, ?2, ?3, ?4) \
+                     ON CONFLICT (service_id, topic, group_name) DO UPDATE SET managed_by = excluded.managed_by",
+                    params![service.to_string(), topic, group, managed_by],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// `true` when a marker existed.
+    pub async fn managed_consumer_clear(&self, service: ServiceId, topic: &str, group: &str) -> Result<bool> {
+        let (topic, group) = (topic.to_string(), group.to_string());
+        self.db
+            .write(move |c| {
+                let n = c.execute(
+                    "DELETE FROM managed_consumers WHERE service_id = ?1 AND topic = ?2 AND group_name = ?3",
+                    params![service.to_string(), topic, group],
+                )?;
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    /// `(topic, group)` pairs of the service marked `managed_by`.
+    pub async fn managed_consumers(&self, service: ServiceId, managed_by: &str) -> Result<Vec<(String, String)>> {
+        let managed_by = managed_by.to_string();
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT topic, group_name FROM managed_consumers WHERE service_id = ?1 AND managed_by = ?2 \
+                     ORDER BY topic, group_name",
+                )?;
+                let rows = st
+                    .query_map(params![service.to_string(), managed_by], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    // -- TLS certificates and node secrets --
+
+    pub async fn tls_cert_get(&self, host: &str) -> Result<Option<TlsCertRow>> {
+        let host = host.to_string();
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    &format!("SELECT {TLS_COLS} FROM tls_certs WHERE host = ?1"),
+                    [host],
+                    tls_row,
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    /// Insert or replace the whole record.
+    pub async fn tls_cert_put(&self, row: TlsCertRow) -> Result<()> {
+        self.db
+            .write(move |c| {
+                c.execute(
+                    &format!(
+                        "INSERT INTO tls_certs ({TLS_COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) \
+                         ON CONFLICT (host) DO UPDATE SET tenant_id = excluded.tenant_id, chain_pem = excluded.chain_pem, \
+                         key_sealed = excluded.key_sealed, not_before = excluded.not_before, not_after = excluded.not_after, \
+                         status = excluded.status, last_error = excluded.last_error, updated_at = excluded.updated_at"
+                    ),
+                    params![
+                        row.host,
+                        row.tenant_id.to_string(),
+                        row.chain_pem,
+                        row.key_sealed,
+                        row.not_before,
+                        row.not_after,
+                        row.status,
+                        row.last_error,
+                        row.updated_at
+                    ],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Change status and error only (the issued chain and key stay).
+    pub async fn tls_cert_set_status(
+        &self,
+        host: &str,
+        status: &str,
+        last_error: Option<String>,
+        now: i64,
+    ) -> Result<()> {
+        let (host, status) = (host.to_string(), status.to_string());
+        self.db
+            .write(move |c| {
+                let n = c.execute(
+                    "UPDATE tls_certs SET status = ?2, last_error = ?3, updated_at = ?4 WHERE host = ?1",
+                    params![host, status, last_error, now],
+                )?;
+                if n == 0 {
+                    return Err(StoreError::NotFound);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    pub async fn tls_cert_delete(&self, host: &str) -> Result<bool> {
+        let host = host.to_string();
+        self.db
+            .write(move |c| Ok(c.execute("DELETE FROM tls_certs WHERE host = ?1", [host])? > 0))
+            .await
+    }
+
+    /// All records, or one tenant's, ordered by host.
+    pub async fn tls_certs_list(&self, tenant: Option<TenantId>) -> Result<Vec<TlsCertRow>> {
+        self.db
+            .read(move |c| {
+                let t = tenant.map(|t| t.to_string());
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT {TLS_COLS} FROM tls_certs WHERE (?1 IS NULL OR tenant_id = ?1) ORDER BY host"
+                ))?;
+                let rows = st.query_map([t], tls_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    /// Issued certificates expiring at or before `before_ms`.
+    pub async fn tls_certs_expiring(&self, before_ms: i64) -> Result<Vec<TlsCertRow>> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT {TLS_COLS} FROM tls_certs WHERE status IN ('issued', 'renewing') AND not_after <= ?1 \
+                     ORDER BY not_after"
+                ))?;
+                let rows = st
+                    .query_map([before_ms], tls_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn tls_cert_count(&self, tenant: TenantId) -> Result<u64> {
+        self.db
+            .read(move |c| {
+                let n: i64 = c.query_row(
+                    "SELECT count(*) FROM tls_certs WHERE tenant_id = ?1",
+                    [tenant.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as u64)
+            })
+            .await
+    }
+
+    /// Every active host with its owner tenant (the hosts that need a certificate).
+    pub async fn hosts_active_with_tenant(&self) -> Result<Vec<(String, TenantId)>> {
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(
+                    "SELECT h.host, s.tenant_id FROM hosts h JOIN services s ON s.id = h.service_id \
+                     WHERE h.status = 'active' ORDER BY h.host",
+                )?;
+                let rows = st
+                    .query_map([], |r| {
+                        Ok((r.get::<_, String>(0)?, parse_col(&r.get::<_, String>(1)?, 1)?))
+                    })?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn node_secret_get(&self, name: &str) -> Result<Option<Vec<u8>>> {
+        let name = name.to_string();
+        self.db
+            .read(move |c| {
+                Ok(
+                    c.query_row("SELECT sealed FROM node_secrets WHERE name = ?1", [name], |r| r.get(0))
+                        .optional()?,
+                )
+            })
+            .await
+    }
+
+    pub async fn node_secret_put(&self, name: &str, sealed: Vec<u8>, now: i64) -> Result<()> {
+        let name = name.to_string();
+        self.db
+            .write(move |c| {
+                c.execute(
+                    "INSERT INTO node_secrets (name, sealed, updated_at) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT (name) DO UPDATE SET sealed = excluded.sealed, updated_at = excluded.updated_at",
+                    params![name, sealed, now],
+                )?;
+                Ok(())
+            })
+            .await
+    }
+
+    // -- catalog replication (cluster) --
+
+    /// Rows modified through the writer since it opened: changes whenever the catalog may have.
+    pub async fn catalog_changes(&self) -> Result<u64> {
+        self.db
+            .call(|c| Ok(c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))? as u64))
+            .await
+    }
+
+    /// A consistent copy of the whole `meta.db` (`VACUUM INTO`) with [`Self::catalog_changes`] at
+    /// the moment it was taken. The leader ships it to followers ([`Self::catalog_restore`]).
+    pub async fn catalog_snapshot(&self) -> Result<(u64, Vec<u8>)> {
+        self.db
+            .call(|c| {
+                let tmp = std::env::temp_dir().join(format!("rt-catalog-{}.db", crate::sqlutil::unique_name()));
+                let out = (|| {
+                    c.execute("VACUUM INTO ?1", [tmp.to_string_lossy()])?;
+                    let changes = c.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0))? as u64;
+                    Ok((changes, std::fs::read(&tmp)?))
+                })();
+                let _ = std::fs::remove_file(&tmp);
+                out
+            })
+            .await
+    }
+
+    /// Replace every replicated table of this `meta.db` with the rows of `snapshot` (a leader's
+    /// [`Self::catalog_snapshot`]), in one transaction. Node-local tables ([`CATALOG_LOCAL_TABLES`])
+    /// stay. Refused when the schema versions differ. Returns the artifact digests the catalog
+    /// references (sources, locks, bundles, vendored modules), so the caller can fetch missing ones.
+    pub async fn catalog_restore(&self, snapshot: Vec<u8>) -> Result<Vec<String>> {
+        let out = self
+            .db
+            .call(move |c| {
+                let tmp = std::env::temp_dir().join(format!("rt-catalog-{}.db", crate::sqlutil::unique_name()));
+                std::fs::write(&tmp, &snapshot)?;
+                c.execute_batch("PRAGMA foreign_keys = OFF")?;
+                let attached = c.execute("ATTACH DATABASE ?1 AS src", [tmp.to_string_lossy()]);
+                let out = attached.map_err(StoreError::from).and_then(|_| restore_from_src(c));
+                let _ = c.execute_batch("DETACH DATABASE src");
+                let _ = c.execute_batch("PRAGMA foreign_keys = ON");
+                let _ = std::fs::remove_file(&tmp);
+                out
+            })
+            .await?;
+        self.generation.fetch_add(1, Ordering::Relaxed);
+        Ok(out)
+    }
+
+    // -- hosted DNS --
+
+    /// `zone_taken` when the apex exists, for any tenant.
+    pub async fn dns_zone_create(&self, zone: &str, tenant: TenantId, now: i64) -> Result<DnsZoneRow> {
+        let zone = zone.to_string();
+        self.db
+            .write(move |c| {
+                match c.execute(
+                    "INSERT INTO dns_zones (zone, tenant_id, status, created_at, serial) \
+                     VALUES (?1, ?2, 'pending_delegation', ?3, 1)",
+                    params![zone, tenant.to_string(), now],
+                ) {
+                    Ok(_) => {}
+                    Err(e) if is_unique_violation(&e) => return Err(StoreError::Conflict("zone_taken")),
+                    Err(e) => return Err(e.into()),
+                }
+                Ok(DnsZoneRow {
+                    zone,
+                    tenant_id: tenant,
+                    status: "pending_delegation".into(),
+                    created_at: now,
+                    verified_at: None,
+                    serial: 1,
+                })
+            })
+            .await
+    }
+
+    pub async fn dns_zone_get(&self, zone: &str) -> Result<Option<DnsZoneRow>> {
+        let zone = zone.to_string();
+        self.db
+            .read(move |c| {
+                Ok(c.query_row(
+                    &format!("SELECT {ZONE_COLS} FROM dns_zones WHERE zone = ?1"),
+                    [zone],
+                    zone_row,
+                )
+                .optional()?)
+            })
+            .await
+    }
+
+    pub async fn dns_zones_list(&self, tenant: Option<TenantId>) -> Result<Vec<DnsZoneRow>> {
+        self.db
+            .read(move |c| {
+                let t = tenant.map(|t| t.to_string());
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT {ZONE_COLS} FROM dns_zones WHERE (?1 IS NULL OR tenant_id = ?1) ORDER BY zone"
+                ))?;
+                let rows = st.query_map([t], zone_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn dns_zone_count(&self, tenant: TenantId) -> Result<u64> {
+        self.db
+            .read(move |c| {
+                let n: i64 = c.query_row(
+                    "SELECT count(*) FROM dns_zones WHERE tenant_id = ?1",
+                    [tenant.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as u64)
+            })
+            .await
+    }
+
+    /// `active` stamps `verified_at`; `pending_delegation` clears it. Bumps the serial.
+    pub async fn dns_zone_set_status(&self, zone: &str, status: &str, now: i64) -> Result<()> {
+        let (zone, status) = (zone.to_string(), status.to_string());
+        self.db
+            .write(move |c| {
+                let verified = (status == "active").then_some(now);
+                let n = c.execute(
+                    "UPDATE dns_zones SET status = ?2, verified_at = ?3, serial = serial + 1 WHERE zone = ?1",
+                    params![zone, status, verified],
+                )?;
+                if n == 0 {
+                    return Err(StoreError::NotFound);
+                }
+                Ok(())
+            })
+            .await
+    }
+
+    /// Deletes its records with it.
+    pub async fn dns_zone_delete(&self, zone: &str) -> Result<bool> {
+        let zone = zone.to_string();
+        self.db
+            .write(move |c| Ok(c.execute("DELETE FROM dns_zones WHERE zone = ?1", [zone])? > 0))
+            .await
+    }
+
+    pub async fn dns_records_list(&self, zone: &str) -> Result<Vec<DnsRecordRow>> {
+        let zone = zone.to_string();
+        self.db
+            .read(move |c| {
+                let mut st = c.prepare_cached(&format!(
+                    "SELECT {RECORD_COLS} FROM dns_records WHERE zone = ?1 ORDER BY name, type, id"
+                ))?;
+                let rows = st
+                    .query_map([zone], record_row)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok(rows)
+            })
+            .await
+    }
+
+    pub async fn dns_record_count(&self, tenant: TenantId) -> Result<u64> {
+        self.db
+            .read(move |c| {
+                let n: i64 = c.query_row(
+                    "SELECT count(*) FROM dns_records r JOIN dns_zones z ON z.zone = r.zone WHERE z.tenant_id = ?1",
+                    [tenant.to_string()],
+                    |r| r.get(0),
+                )?;
+                Ok(n.max(0) as u64)
+            })
+            .await
+    }
+
+    /// Insert one record and bump the zone serial.
+    pub async fn dns_record_insert(&self, rec: DnsRecordRow) -> Result<()> {
+        self.db
+            .write(move |c| {
+                bump_serial(c, &rec.zone)?;
+                insert_record(c, &rec)
+            })
+            .await
+    }
+
+    /// `true` when the record existed; bumps the serial then.
+    pub async fn dns_record_delete(&self, zone: &str, id: &str) -> Result<bool> {
+        let (zone, id) = (zone.to_string(), id.to_string());
+        self.db
+            .write(move |c| {
+                let n = c.execute("DELETE FROM dns_records WHERE zone = ?1 AND id = ?2", params![zone, id])?;
+                if n > 0 {
+                    bump_serial(c, &zone)?;
+                }
+                Ok(n > 0)
+            })
+            .await
+    }
+
+    /// Replace every record of the zone (all of it, or only those with `only_managed_by`) with
+    /// `records` in one transaction; one serial bump.
+    pub async fn dns_records_replace(
+        &self,
+        zone: &str,
+        only_managed_by: Option<String>,
+        records: Vec<DnsRecordRow>,
+    ) -> Result<()> {
+        let zone = zone.to_string();
+        self.db
+            .write(move |c| {
+                bump_serial(c, &zone)?;
+                match &only_managed_by {
+                    Some(m) => c.execute(
+                        "DELETE FROM dns_records WHERE zone = ?1 AND managed_by = ?2",
+                        params![zone, m],
+                    )?,
+                    None => c.execute("DELETE FROM dns_records WHERE zone = ?1", [&zone])?,
+                };
+                for r in &records {
+                    if r.zone != zone {
+                        return Err(StoreError::Invalid("record zone differs".into()));
+                    }
+                    insert_record(c, r)?;
+                }
+                Ok(())
+            })
+            .await
+    }
+}
+
+fn upload_by_id(c: &Connection, id: &str) -> Result<Option<AssetUploadRow>> {
+    let row = c
+        .query_row(
+            "SELECT id, service_id, tenant_id, manifest_json, config_json, rules_json, expires_at \
+             FROM asset_uploads WHERE id = ?1",
+            [id],
+            |r| {
+                Ok(AssetUploadRow {
+                    id: r.get(0)?,
+                    service_id: parse_col(&r.get::<_, String>(1)?, 1)?,
+                    tenant_id: parse_col(&r.get::<_, String>(2)?, 2)?,
+                    manifest: json_col(&r.get::<_, String>(3)?, 3)?,
+                    config: json_col(&r.get::<_, String>(4)?, 4)?,
+                    rules: json_col(&r.get::<_, String>(5)?, 5)?,
+                    expires_at: r.get(6)?,
+                })
+            },
+        )
+        .optional()?;
+    Ok(row)
 }

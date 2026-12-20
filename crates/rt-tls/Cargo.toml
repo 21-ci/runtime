@@ -1,0 +1,42 @@
+[package]
+name = "rt-tls"
+description = "TLS certificates: ACME client (HTTP-01, TLS-ALPN-01, DNS-01), certificate storage, SNI resolver, renewal (L3)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+rt-types.workspace = true
+rt-config.workspace = true
+rt-store.workspace = true
+rt-sec.workspace = true
+instant-acme.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+rustls-pemfile.workspace = true
+x509-parser.workspace = true
+hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
+tokio = { workspace = true, features = ["rt", "sync", "time"] }
+arc-swap.workspace = true
+dashmap.workspace = true
+parking_lot.workspace = true
+bytes.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+httpmock.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }

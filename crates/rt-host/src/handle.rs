@@ -21,6 +21,7 @@ use rt_store::{
     CpuMeter, DelayedEntry, DelayedStore, DurableListOptions, DurableValue, DurableWrite, NewDelayed, QueueStore,
     ServiceDataStore,
 };
+use rt_types::events::{REQUEST_TIMEOUT_DEFAULT_MS, REQUEST_TIMEOUT_MAX_MS};
 use rt_types::{
     ControlPlane, EgressRules, EnvBundle, Limits, MsgId, ObjectRef, SecretsVersion, ServiceId, SocketInfo, TaskId,
     TaskSpec, TenantId, TraceCtx, Trigger, UsageBatch, UsageDelta, VersionNo, WsData, DEFAULT_OBJECT, MAX_CALL_DEPTH,
@@ -30,6 +31,10 @@ use zeroize::Zeroizing;
 
 use crate::calls::{BindingError, CallError, Calls, EnqueueOpts, PlatformBindings, TaskCtx};
 use crate::egress::{EgressBudget, EgressError, EgressGuard, EgressPolicy, EgressUsage, Request, Response};
+use crate::events::{
+    check_append, check_info, check_publish, check_read, AppendEntry, AppendedOut, PublishOpts, PublishOut, PubsubBus,
+    ReadOpts, ReadPage, Reply, RequestOpts, StreamBus, TopicInfo,
+};
 use crate::facade::{BlobFacade, FacadeLimits, HostError, KvFacade, SqlFacade, StorageLeft};
 use crate::lock::{LockHold, LockTable};
 use crate::rpc::RpcError;
@@ -67,6 +72,11 @@ pub trait TenantPolicy: Send + Sync {
     fn egress_bytes_left(&self, tenant: TenantId) -> Option<u64>;
     /// Bytes left in the tenant's storage quota (KV + SQL + blobs; `None` = unlimited).
     fn storage_bytes_left(&self, tenant: TenantId) -> Option<u64>;
+    /// Plan `egress_tcp_ports`: the ports `connect()` may use at most (empty = none).
+    fn egress_tcp_ports(&self, tenant: TenantId) -> Vec<u16> {
+        let _ = tenant;
+        Vec::new()
+    }
     /// Account the egress bytes a finished task received.
     fn record_egress(&self, tenant: TenantId, service: ServiceId, bytes: u64);
     /// Account guest CPU a task used after its outcome was delivered (the tail of a streamed
@@ -108,6 +118,12 @@ pub struct HostServices {
     deps: HostDeps,
     /// The node's `std:lock` table: every task of the node shares it.
     locks: Arc<LockTable>,
+    /// The node's pub/sub router (`std:pubsub`); `None`: every call is `unavailable`.
+    pubsub: Option<Arc<dyn PubsubBus>>,
+    /// The node's stream log (`std:stream`); `None`: every call is `unavailable`.
+    streams: Option<Arc<dyn StreamBus>>,
+    /// The node's static assets (`std:assets`); `None`: every read is `unavailable`.
+    assets: Option<(Arc<rt_store::AssetStore>, Arc<rt_store::SqliteMetaStore>)>,
 }
 
 impl HostServices {
@@ -115,7 +131,28 @@ impl HostServices {
         Self {
             deps,
             locks: LockTable::new(),
+            pubsub: None,
+            streams: None,
+            assets: None,
         }
+    }
+
+    /// Attach the node's asset store and the meta store holding the per-version manifests.
+    pub fn with_assets(mut self, store: Arc<rt_store::AssetStore>, meta: Arc<rt_store::SqliteMetaStore>) -> Self {
+        self.assets = Some((store, meta));
+        self
+    }
+
+    /// Attach the node's pub/sub router.
+    pub fn with_pubsub(mut self, bus: Arc<dyn PubsubBus>) -> Self {
+        self.pubsub = Some(bus);
+        self
+    }
+
+    /// Attach the node's stream log.
+    pub fn with_streams(mut self, bus: Arc<dyn StreamBus>) -> Self {
+        self.streams = Some(bus);
+        self
     }
 
     pub fn deps(&self) -> &HostDeps {
@@ -138,7 +175,8 @@ impl HostServices {
                 _ => Default::default(),
             },
         };
-        cfg.egress_policy = EgressPolicy::from_rules(&rules, deny);
+        let plan_tcp = policy.map(|p| p.egress_tcp_ports(tenant)).unwrap_or_default();
+        cfg.egress_policy = EgressPolicy::from_rules(&rules, deny).with_tcp_ports(&rules, &plan_tcp);
         if let Some(p) = policy {
             cfg.egress_quota_left = p.egress_bytes_left(tenant);
             cfg.facade_limits.storage_bytes_left = p.storage_bytes_left(tenant);
@@ -334,6 +372,8 @@ struct Inner {
     accepted: Mutex<Option<String>>,
     /// The task's request offered a WebSocket upgrade: only then may it `accept`.
     upgrade_offered: bool,
+    /// Open-socket slots of `connect()` (created on first use).
+    tcp_sockets: std::sync::OnceLock<crate::egress_tcp::TcpSockets>,
 }
 
 impl Drop for Inner {
@@ -420,6 +460,7 @@ impl HostHandle {
                 log_dropped: AtomicU64::new(0),
                 system_logs: AtomicU32::new(0),
                 env: OnceCell::new(),
+                tcp_sockets: std::sync::OnceLock::new(),
                 storage_left,
                 tail_cpu_ns: AtomicU64::new(0),
                 detached,
@@ -496,6 +537,39 @@ impl HostHandle {
     pub fn sql(&self) -> SqlFacade {
         let i = &self.inner;
         SqlFacade::new(i.services.deps.data.sql(i.ctx.service)).with_cpu_meter(i.cpu.clone())
+    }
+
+    /// `std:assets`: one file of this task's service version. `exact` looks `path` up verbatim;
+    /// otherwise a directory path (`/docs/`) falls back to its `index.html` and a path without a
+    /// trailing slash to `<path>.html` / `<path>/index.html`. `None`: no such asset.
+    pub async fn asset_get(
+        &self,
+        path: &str,
+        exact: bool,
+    ) -> Result<Option<(rt_store::AssetEntry, bytes::Bytes)>, HostError> {
+        let i = &self.inner;
+        let Some((store, meta)) = &i.services.assets else {
+            return Err(HostError::new("unavailable", "assets are not available on this node"));
+        };
+        if !path.starts_with('/') {
+            return Err(HostError::new("validation_failed", "asset path must start with `/`"));
+        }
+        let mut cands = vec![path.to_string()];
+        if !exact {
+            if path.ends_with('/') {
+                cands = vec![format!("{path}index.html")];
+            } else {
+                cands.push(format!("{path}.html"));
+                cands.push(format!("{path}/index.html"));
+            }
+        }
+        for c in cands {
+            if let Some(e) = meta.asset_get(i.ctx.service, i.version, &c).await? {
+                let data = store.get(i.ctx.tenant, &e.sha256).await?;
+                return Ok(Some((e, data)));
+            }
+        }
+        Ok(None)
     }
 
     pub fn blob(&self) -> BlobFacade {
@@ -610,6 +684,35 @@ impl HostHandle {
                 "the WebSocket did not connect within the task's time",
             )),
         }
+    }
+
+    /// Guest `connect()` (`cloudflare:sockets`): a guarded TCP socket to `host:port`
+    /// (`egress_tcp::TcpEgress::connect`). Bytes count toward the task's egress usage; the socket
+    /// closes when it is dropped, at the latest when the task's handle is.
+    pub async fn tcp_connect(
+        &self,
+        host: &str,
+        port: u16,
+        mode: crate::egress_tcp::TcpMode,
+    ) -> Result<crate::egress_tcp::GuardedTcp, crate::egress_tcp::TcpError> {
+        use crate::egress_tcp::TcpError;
+        let i = &self.inner;
+        if i.detached {
+            return Err(TcpError::Denied);
+        }
+        let tcp = i.services.deps.egress.tcp().ok_or(TcpError::Disabled)?;
+        let sockets = i.tcp_sockets.get_or_init(|| tcp.task_sockets()).clone();
+        let budget =
+            EgressBudget::shared(0, i.concurrency.clone(), i.usage.clone(), i.ctx.deadline).for_tenant(i.ctx.tenant);
+        let r = tcp
+            .connect(&i.cfg.egress_policy, &budget, &sockets, host, port, mode)
+            .await;
+        if let Err(e) = &r {
+            if matches!(e, TcpError::Denied | TcpError::PortDenied) {
+                self.log_system(LogLevel::Warn, format!("egress denied: {host}:{port}"));
+            }
+        }
+        r
     }
 
     /// `std:services` `call(slug, request)`.
@@ -736,6 +839,9 @@ impl HostHandle {
         if i.detached {
             return Ok(BindingError::Denied.to_response());
         }
+        if i.services.deps.calls.is_isolated(i.ctx.service) {
+            return Ok(BindingError::Denied.to_response());
+        }
         match i.services.deps.platform.fetch(&i.ctx, binding, req).await {
             Ok(resp) => Ok(resp),
             Err(e @ (BindingError::Denied | BindingError::NotAllowed | BindingError::RateLimited)) => {
@@ -824,6 +930,7 @@ impl HostHandle {
                 "std:schedule is not available outside a task",
             ));
         }
+        self.check_not_isolated()?;
         let id = match id {
             Some(id) => {
                 check_id(&id)?;
@@ -889,6 +996,108 @@ impl HostHandle {
             .list(i.ctx.service, after, limit)
             .await
             .map_err(|e| HostError::from_store(&e))
+    }
+
+    /// A preview runs alone: `preview_isolated` for what would reach or outlive its requests (R5).
+    fn check_not_isolated(&self) -> Result<(), HostError> {
+        let i = &self.inner;
+        if i.services.deps.calls.is_isolated(i.ctx.service) {
+            return Err(HostError::new(
+                "preview_isolated",
+                "a preview has no streams, pub/sub or schedules",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pubsub_bus(&self) -> Result<&Arc<dyn PubsubBus>, HostError> {
+        let i = &self.inner;
+        if i.detached {
+            return Err(HostError::new("unavailable", "pub/sub is only available inside a task"));
+        }
+        self.check_not_isolated()?;
+        i.services
+            .pubsub
+            .as_ref()
+            .ok_or_else(|| HostError::new("unavailable", "this node runs without the event bus"))
+    }
+
+    fn stream_bus(&self) -> Result<&Arc<dyn StreamBus>, HostError> {
+        let i = &self.inner;
+        if i.detached {
+            return Err(HostError::new(
+                "unavailable",
+                "streams are only available inside a task",
+            ));
+        }
+        self.check_not_isolated()?;
+        i.services
+            .streams
+            .as_ref()
+            .ok_or_else(|| HostError::new("unavailable", "this node runs without the event bus"))
+    }
+
+    fn check_depth(&self) -> Result<(), HostError> {
+        if self.inner.ctx.depth >= MAX_CALL_DEPTH {
+            return Err(HostError::new("call_depth", "pub/sub is nested too deeply"));
+        }
+        Ok(())
+    }
+
+    /// `std:pubsub` `publish(subject, body, opts)`: route to the matching subscribers (at most
+    /// once, in memory). Resolves after routing.
+    pub async fn pubsub_publish(&self, subject: &str, body: Bytes, o: PublishOpts) -> Result<PublishOut, HostError> {
+        let bus = self.pubsub_bus()?;
+        check_publish(subject, &body, &o.headers)?;
+        self.check_depth()?;
+        bus.publish(&self.inner.ctx, subject, body, o).await
+    }
+
+    /// `std:pubsub` `request(subject, body, opts)`: one responder, first answer wins. The timeout
+    /// defaults to [`REQUEST_TIMEOUT_DEFAULT_MS`] and is clamped to [`REQUEST_TIMEOUT_MAX_MS`] and
+    /// the task's remaining time; nothing left -> `timeout`.
+    pub async fn pubsub_request(&self, subject: &str, body: Bytes, mut o: RequestOpts) -> Result<Reply, HostError> {
+        let bus = self.pubsub_bus()?;
+        check_publish(subject, &body, &o.headers)?;
+        self.check_depth()?;
+        let timeout = self.request_timeout(o.timeout)?;
+        o.timeout = Some(timeout);
+        match tokio::time::timeout(timeout, bus.request(&self.inner.ctx, subject, body, o)).await {
+            Ok(r) => r,
+            Err(_) => Err(HostError::new("timeout", "no reply within the timeout")),
+        }
+    }
+
+    /// The effective request timeout: `asked` (default 5 s) clamped to 30 s and the deadline.
+    pub fn request_timeout(&self, asked: Option<Duration>) -> Result<Duration, HostError> {
+        let asked = asked.unwrap_or(Duration::from_millis(REQUEST_TIMEOUT_DEFAULT_MS));
+        let left = self.inner.ctx.deadline.saturating_duration_since(Instant::now());
+        let t = asked.min(Duration::from_millis(REQUEST_TIMEOUT_MAX_MS)).min(left);
+        if t.is_zero() {
+            return Err(HostError::new("timeout", "no time left for a request"));
+        }
+        Ok(t)
+    }
+
+    /// `std:stream` `append` / `appendBatch`: durable when it resolves.
+    pub async fn stream_append(&self, topic: &str, entries: Vec<AppendEntry>) -> Result<Vec<AppendedOut>, HostError> {
+        let bus = self.stream_bus()?;
+        check_append(topic, &entries)?;
+        bus.append(&self.inner.ctx, topic, entries).await
+    }
+
+    /// `std:stream` `read(topic, opts)`: replay without a consumer group.
+    pub async fn stream_read(&self, topic: &str, o: ReadOpts) -> Result<ReadPage, HostError> {
+        let bus = self.stream_bus()?;
+        check_read(topic, &o)?;
+        bus.read(&self.inner.ctx, topic, o).await
+    }
+
+    /// `std:stream` `info(topic)`.
+    pub async fn stream_info(&self, topic: &str) -> Result<TopicInfo, HostError> {
+        let bus = self.stream_bus()?;
+        check_info(topic)?;
+        bus.info(&self.inner.ctx, topic).await
     }
 
     /// The object this task acts for, if any.

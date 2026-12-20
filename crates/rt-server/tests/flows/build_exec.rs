@@ -470,7 +470,7 @@ async fn a_lock_the_store_cannot_keep_or_the_meta_store_cannot_index_does_not_fa
     assert!(logs.contains("could not store rt.lock"), "{}", logs.text());
     rig.artifacts.fail_put.store(false, Ordering::SeqCst);
 
-    rig.faults.fail_next(2, Fault::Io); // the lookup of an earlier lock (so: none), then the index of the new one
+    rig.faults.fail_next(3, Fault::Io); // the compatibility lookup (so: no flags), the lookup of an earlier lock (so: none), then the index of the new one
     let spec = rig.spec(key, service());
     assert!(matches!(rig.run(spec).await, Outcome::Ok(_)));
     assert!(logs.contains("could not record the lock's modules"), "{}", logs.text());

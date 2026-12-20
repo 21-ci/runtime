@@ -39,8 +39,8 @@
 //! then taken from the pool instead of being created on the request path).
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::collections::VecDeque;
+use std::collections::{BTreeSet, HashMap};
 use std::future::{poll_fn, Future};
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
@@ -54,7 +54,7 @@ use futures_util::FutureExt;
 use rt_host::{HostHandle, HostServices};
 use rt_mem::{MemCategory, Owner, Pressure};
 use rt_obs::{LogLevel, Metrics};
-use rt_sched::{ExecCx, Executor, Interrupter, TaskFuture, WarmKey};
+use rt_sched::{after_answer, AfterAnswer, ExecCx, Executor, Interrupter, TaskFuture, WarmKey};
 use rt_types::{
     Body, BodyError, KillReason, Limits, Outcome, Payload, PreparedKey, Reply, ServiceId, ServiceKnobs, ServiceRef,
     TaskId, TaskKind, TaskSpec, TaskTimings, TenantId, Trigger,
@@ -72,6 +72,11 @@ use crate::ops::{add_request_body, Head, TaskOps, ENV_FETCH_MAX_WAIT};
 use crate::prepared::{init_v8_once, DenoPrepared};
 use crate::warm::{env_hash, Keep, WarmId, WarmStore, REUSE_MAX_GROWTH};
 
+#[path = "migration.rs"]
+mod migration;
+#[path = "migration_bridge.rs"]
+pub mod migration_bridge;
+
 /// State shared between the executor and its task drivers (both live on the Machine thread).
 #[derive(Default)]
 struct Shared {
@@ -83,13 +88,47 @@ struct Shared {
     warm: WarmStore,
     /// What the warm floor builds from, per service: the latest task's spec and artifact (D-B2).
     templates: HashMap<(TenantId, ServiceId), Template>,
+    /// Services explicitly prewarmed for migration also reuse their restored isolates.
+    migration_services: HashMap<ServiceRef, usize>,
     /// Warm-ups running, per service (local tasks building a kept isolate).
     warming: HashMap<(TenantId, ServiceId), usize>,
     /// Numbers the ids of warm-up tasks.
     warmups: u64,
+    /// Keep-alive ends of parked isolates (coalesced within [`EXPIRY_SLACK`]): what
+    /// [`Executor::next_deadline`] reports so an idle Machine wakes to expire them.
+    expiries: BTreeSet<Instant>,
+    /// [`Executor::wake_signal`]: notified when an isolate is parked or queued for disposal.
+    signal: Arc<tokio::sync::Notify>,
+}
+
+/// Expiries this close together share one wake-up (the later one): an isolate expires at most
+/// this late on an idle Machine, and the set holds at most one entry per slack of keep-alive.
+const EXPIRY_SLACK: Duration = Duration::from_millis(50);
+
+impl Shared {
+    /// Remember a keep-alive end for [`Executor::next_deadline`] and wake a parked Machine.
+    fn note_expiry(&mut self, at: Instant) {
+        if self.expiries.range(at..=at + EXPIRY_SLACK).next().is_none() {
+            self.expiries.insert(at + EXPIRY_SLACK);
+        }
+        self.signal.notify_one();
+    }
+
+    /// The next keep-alive end after `now`; past ones were handled by the housekeeping that ran
+    /// before the Machine parks (expired, or protected by the warm floor) and are forgotten.
+    fn next_expiry(&mut self, now: Instant) -> Option<Instant> {
+        while let Some(&first) = self.expiries.first() {
+            if first > now {
+                return Some(first);
+            }
+            self.expiries.pop_first();
+        }
+        None
+    }
 }
 
 /// What a warm-up needs of a service: the limits and knobs of its latest task and its artifact.
+#[derive(Clone)]
 struct Template {
     id: WarmId,
     prepared: Arc<DenoPrepared>,
@@ -100,6 +139,8 @@ struct Template {
     seen: Instant,
     /// No warm-up before this time (the last one did not produce a kept isolate).
     retry_at: Instant,
+    /// Ordinary warm floors learn templates only while a target is published.
+    floor_eligible: bool,
 }
 
 /// A template of a service that has no target and has not run for this long is forgotten.
@@ -118,16 +159,36 @@ fn target_of(cfg: &DenoExecutorConfig, id: &WarmId) -> usize {
     })
 }
 
+/// The `min_instances` floor of `id` on this P: the published target, capped by the configured
+/// `min_instances` (the target also carries the autoscaler's demand, which keeps nothing at
+/// `min_run_time = 0`).
+fn floor_of(cfg: &DenoExecutorConfig, id: &WarmId, min_instances: u32) -> usize {
+    target_of(cfg, id).min(min_instances as usize)
+}
+
+/// Tasks of `id`'s service waiting in admission (0 without a scheduler).
+fn waiting_of(cfg: &DenoExecutorConfig, id: &WarmId) -> u32 {
+    cfg.warm_targets.as_ref().map_or(0, |t| t.waiting(id.service.service))
+}
+
+/// Count `n` keep-alive events of `outcome` (`rt_instance_keepalive_total{kind="deno"}`).
+fn keepalive(metrics: Option<&Metrics>, outcome: &str, n: usize) {
+    if let (Some(m), true) = (metrics, n > 0) {
+        m.instance_keepalive_total
+            .with_label_values(&["deno", outcome])
+            .inc_by(n as u64);
+    }
+}
+
 /// How many isolates to keep for `id`: the scheduler's warm target when one is published, else
 /// `reuse_max_idle`; the target's worth is exempt from the idle TTL.
 fn warm_keep(cfg: &DenoExecutorConfig, id: &WarmId) -> Keep {
     let target = target_of(cfg, id);
     Keep {
-        bound: if target > 0 {
-            target
-        } else {
-            cfg.reuse_max_idle as usize
-        },
+        // The published target is a floor, not a cap: a target under the load's concurrency
+        // evicted one isolate per request (KV read: ~1 creation per request). Isolates above the
+        // target still go once idle past their TTL.
+        bound: target.max(cfg.reuse_max_idle as usize),
         protected: target,
     }
 }
@@ -145,11 +206,13 @@ impl DenoExecutor {
     /// process (flags, platform with `v8_platform_threads` workers).
     pub fn new(cfg: DenoExecutorConfig, host: HostServices) -> Self {
         init_v8_once(&cfg);
+        let shared = Rc::new(RefCell::new(Shared::default()));
+        shared.borrow_mut().warm.publisher = cfg.warm_targets.clone().map(crate::warm::ReadyPool::new);
         Self {
             cfg,
             host,
             interrupter: DenoInterrupter::new(),
-            shared: Rc::default(),
+            shared,
             metrics: None,
         }
     }
@@ -192,6 +255,16 @@ impl Executor for DenoExecutor {
     type Prepared = DenoPrepared;
 
     fn start(&mut self, spec: TaskSpec, prepared: Arc<DenoPrepared>, cx: ExecCx) -> TaskFuture {
+        if let Some(warm) = &self.cfg.warm_targets {
+            let mut shared = self.shared.borrow_mut();
+            if !shared.warm.publisher.as_ref().is_some_and(|p| p.current()) {
+                shared.warm.publisher = Some(crate::warm::ReadyPool::new(warm.clone()));
+            }
+            warm.observe_arrival(WarmKey {
+                service: spec.service.service,
+                key: prepared.key,
+            });
+        }
         self.note_template(&spec, &prepared);
         let run = TaskRun {
             cfg: self.cfg.clone(),
@@ -209,6 +282,14 @@ impl Executor for DenoExecutor {
         self.interrupter.clone()
     }
 
+    fn next_deadline(&self) -> Option<Instant> {
+        self.shared.borrow_mut().next_expiry(Instant::now())
+    }
+
+    fn wake_signal(&self) -> Option<Arc<tokio::sync::Notify>> {
+        Some(self.shared.borrow().signal.clone())
+    }
+
     fn on_idle(&mut self, budget: Duration) {
         let started = Instant::now();
         if self.relieve_pressure() >= Pressure::High {
@@ -222,7 +303,7 @@ impl Executor for DenoExecutor {
             return;
         }
         // 2. build a kept isolate the warm floor is short of (a local task)
-        self.prewarm();
+        self.prewarm_floor();
         // 3. refill the pool, never above its size (`isolate_pool_per_p`, or the warm floor of
         // services without reuse). One isolate is always created when the pool is empty so an
         // idle P converges even with a tiny budget.
@@ -246,7 +327,7 @@ impl Executor for DenoExecutor {
         let shed = self.relieve_pressure() >= Pressure::High;
         if !shed {
             self.trim_warm();
-            self.prewarm();
+            self.prewarm_floor();
         }
         // One unit at a time, then the budget. An empty pool is refilled first (otherwise the
         // next task creates its isolate on its own path); else a finished isolate is disposed
@@ -316,6 +397,8 @@ impl DenoExecutor {
         };
         match create_isolate(&self.cfg, Some(reservation)) {
             Ok(iso) => {
+                // `rt_deno_isolate_create_seconds` counts only creations on a task's path
+                keepalive(self.metrics.as_deref(), "pooled", 1);
                 self.shared.borrow_mut().pool.push_back(iso);
                 true
             }
@@ -348,32 +431,69 @@ impl DenoExecutor {
                 s.dispose.push_back(iso);
             }
         }
+        let Shared {
+            warm,
+            migration_services,
+            ..
+        } = &mut *s;
         let kept = if critical {
-            s.warm.drain()
+            warm.drain()
         } else {
-            s.warm.shed_to(|id| target_of(&self.cfg, id))
+            warm.shed_to(|id| target_of(&self.cfg, id).max(migration_services.get(&id.service).copied().unwrap_or(0)))
         };
+        if !kept.is_empty() {
+            if let Some(warm) = &self.cfg.warm_targets {
+                for id in s.templates.values().map(|t| t.id) {
+                    warm.observe_lifecycle(
+                        WarmKey {
+                            service: id.service.service,
+                            key: id.key,
+                        },
+                        rt_sched::warm::WarmLifecycle::Pressure,
+                    );
+                }
+            }
+        }
+        keepalive(self.metrics.as_deref(), "shed", kept.len());
         s.dispose.extend(kept);
         pressure
     }
 
-    /// Kept isolates past `reuse_idle_ttl` (those above their service's warm target) or above
+    /// Kept isolates past their keep-alive (`min_run_time` or `reuse_idle_ttl`, a handoff once
+    /// nothing of its service waits; those above their service's warm target) or above
     /// their service's bound go to the dispose queue; templates of services that went quiet are
     /// forgotten; a pool larger than it should be shrinks (cheap when nothing is kept).
     fn trim_warm(&self) {
         let now = Instant::now();
         let cfg = &self.cfg;
         let pool_size = self.pool_size();
+        if let Some(publisher) = &self.shared.borrow().warm.publisher {
+            publisher.refresh();
+        }
         let mut s = self.shared.borrow_mut();
         let Shared {
             warm,
             dispose,
             pool,
             templates,
+            migration_services,
             ..
         } = &mut *s;
         if !warm.is_empty() {
-            dispose.extend(warm.trim(now, cfg.reuse_idle_ttl, |id| warm_keep(cfg, id)));
+            let out = warm.trim(
+                now,
+                |id| {
+                    let mut keep = warm_keep(cfg, id);
+                    keep.protected = keep
+                        .protected
+                        .max(migration_services.get(&id.service).copied().unwrap_or(0));
+                    keep.bound = keep.bound.max(keep.protected);
+                    keep
+                },
+                |id| waiting_of(cfg, id) > 0,
+            );
+            keepalive(self.metrics.as_deref(), "expired", out.len());
+            dispose.extend(out);
         }
         templates.retain(|_, t| {
             target_of(cfg, &t.id) > 0 || warm.len_of(&t.id) > 0 || now.duration_since(t.seen) < TEMPLATE_IDLE
@@ -392,14 +512,14 @@ impl DenoExecutor {
             service: spec.service,
             key: prepared.key,
         };
-        if target_of(&self.cfg, &id) == 0 {
-            return;
-        }
         let key = (id.service.tenant, id.service.service);
         let now = Instant::now();
         let mut s = self.shared.borrow_mut();
+        s.migration_services
+            .retain(|service, _| (service.tenant, service.service) != key || *service == spec.service);
         if let Some(t) = s.templates.get_mut(&key) {
             if t.id == id && t.knobs == spec.knobs && t.limits == spec.limits {
+                t.floor_eligible |= target_of(&self.cfg, &id) > 0;
                 t.seen = now;
                 return;
             }
@@ -414,6 +534,7 @@ impl DenoExecutor {
                 slug: spec.slug.clone(),
                 seen: now,
                 retry_at: now,
+                floor_eligible: target_of(&self.cfg, &id) > 0,
             },
         );
     }
@@ -422,11 +543,11 @@ impl DenoExecutor {
     /// does not meet (kept plus warm-ups running), unless the Machine already holds
     /// `reuse_max_idle_total`. The isolate evaluates the entry module through a warm-up dispatch
     /// (no handler runs) as a local task and parks itself like any task's.
-    fn prewarm(&self) {
+    fn prewarm_floor(&self) {
         let now = Instant::now();
         let picked = {
             let s = self.shared.borrow();
-            if s.templates.is_empty() {
+            if s.templates.is_empty() || !s.warming.is_empty() {
                 return;
             }
             let building: usize = s.warming.values().sum();
@@ -434,9 +555,10 @@ impl DenoExecutor {
                 return;
             }
             s.templates.iter().find_map(|(key, t)| {
-                let missing =
-                    target_of(&self.cfg, &t.id) > s.warm.len_of(&t.id) + s.warming.get(key).copied().unwrap_or(0);
-                (t.knobs.reuse_isolates && missing && now >= t.retry_at)
+                let migration_floor = s.migration_services.get(&t.id.service).copied().unwrap_or(0);
+                let missing = target_of(&self.cfg, &t.id).max(migration_floor)
+                    > s.warm.len_of(&t.id) + s.warming.get(key).copied().unwrap_or(0);
+                ((migration_floor > 0 || t.floor_eligible && t.knobs.reuse_isolates) && missing && now >= t.retry_at)
                     .then(|| (*key, t.id, t.prepared.clone(), t.limits, t.knobs, t.slug.clone()))
             })
         };
@@ -464,6 +586,7 @@ impl DenoExecutor {
             slug,
             caller: None,
             object: None,
+            reentrant: false,
         };
         let run = TaskRun {
             cfg: self.cfg.clone(),
@@ -474,7 +597,7 @@ impl DenoExecutor {
             started: now,
             warmup: true,
         };
-        let deadline = now + limits.wall;
+        let deadline = now + limits.wall.min(Duration::from_secs(1));
         let building = Building {
             shared: self.shared.clone(),
             key,
@@ -558,6 +681,19 @@ fn header_pairs(h: &http::HeaderMap) -> Vec<Value> {
         .collect()
 }
 
+/// `ctx.invocation` of an async HTTP invocation (`{id, attempt}` from the runtime headers), else
+/// `null`. HTTP trigger only: a service call's headers come from guest code.
+fn invocation_ctx(h: &http::HeaderMap) -> Value {
+    let get = |n: &str| h.get(n).and_then(|v| v.to_str().ok());
+    match (
+        get(rt_types::events::INVOCATION_ID_HEADER),
+        get(rt_types::events::INVOCATION_ATTEMPT_HEADER).and_then(|a| a.parse::<u32>().ok()),
+    ) {
+        (Some(id), Some(attempt)) => json!({ "id": id, "attempt": attempt }),
+        _ => Value::Null,
+    }
+}
+
 /// The dispatch payload for `__rt.start` plus the request body, still streaming (B4.4): the
 /// caller registers it as a resource and sets `request.bodyRid`; and the binary message of a
 /// socket event (read with `op_rt_ws_event_data`).
@@ -577,6 +713,9 @@ fn build_payload(
     let mut req_body: Option<Body> = None;
     let mut invoker = Value::Null;
     let mut client = Value::Null;
+    let mut invocation = Value::Null;
+    let mut pubsub = Value::Null;
+    let mut stream = Value::Null;
 
     match std::mem::take(&mut spec.payload) {
         Payload::Http(mut req) => {
@@ -591,6 +730,7 @@ fn build_payload(
             // strips any client-sent `x-rt-client-ip` first). HTTP trigger only: a call's
             // headers come from the calling guest.
             if matches!(spec.trigger, Trigger::Http) {
+                invocation = invocation_ctx(&req.headers);
                 if let Some(ip) = req
                     .headers
                     .get("x-rt-client-ip")
@@ -610,7 +750,11 @@ fn build_payload(
                 req.uri.to_string()
             } else {
                 let pq = req.uri.path_and_query().map_or("/", |p| p.as_str());
-                format!("http://{host}{pq}")
+                let scheme = match req.headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()) {
+                    Some("https") => "https",
+                    _ => "http",
+                };
+                format!("{scheme}://{host}{pq}")
             };
             let has_body = !matches!(req.method, http::Method::GET | http::Method::HEAD);
             let headers = header_pairs(&req.headers);
@@ -630,6 +774,7 @@ fn build_payload(
                 "scheduleId": ev.schedule_id.to_string(),
                 "scheduledTime": ev.scheduled_time_ms,
                 "payload": ev.payload,
+                "cron": ev.cron,
             });
         }
         Payload::Delayed(ev) => {
@@ -679,6 +824,8 @@ fn build_payload(
             }
             socket = out;
         }
+        Payload::Pubsub(m) => pubsub = m.guest_json(),
+        Payload::Stream(b) => stream = b.guest_json(),
         Payload::None => {
             if matches!(spec.trigger, Trigger::Http | Trigger::Call { .. }) {
                 request = json!({ "method": "GET", "url": "http://localhost/", "headers": [], "hasBody": false });
@@ -715,6 +862,7 @@ fn build_payload(
             "invoker": invoker,
             "client": client,
             "caller": caller,
+            "invocation": invocation,
             "deadline": (now_ms + remaining.as_secs_f64() * 1000.0).floor(),
             // The object this task acts for, with its turn (warm objects, see `ObjectRef`).
             "object": spec.object.as_ref().map_or(Value::Null, |o| json!({ "name": &*o.name, "seq": o.seq, "prev": o.prev })),
@@ -723,6 +871,8 @@ fn build_payload(
         "socket": socket,
         "schedule": schedule,
         "queue": queue,
+        "pubsub": pubsub,
+        "stream": stream,
         "warmup": warmup,
     });
     (payload, req_body, event_data)
@@ -752,6 +902,7 @@ fn dispose_later(shared: &Rc<RefCell<Shared>>, backlog: u32, mut iso: Isolate) {
     let overflow = {
         let mut s = shared.borrow_mut();
         s.dispose.push_back(iso);
+        s.signal.notify_one();
         if s.dispose.len() > backlog as usize {
             s.dispose.pop_front()
         } else {
@@ -786,6 +937,7 @@ fn fresh_isolate(
 async fn take_kept(
     cfg: &DenoExecutorConfig,
     shared: &Rc<RefCell<Shared>>,
+    metrics: Option<&Metrics>,
     id: &WarmId,
     handle: &HostHandle,
     limit_bytes: u64,
@@ -793,13 +945,18 @@ async fn take_kept(
     loop {
         let (kept, expired) = {
             let mut out = Vec::new();
-            let protected = target_of(cfg, id);
-            let kept = shared
-                .borrow_mut()
-                .warm
-                .take(id, Instant::now(), cfg.reuse_idle_ttl, protected, &mut out);
+            let protected = target_of(cfg, id).max(
+                shared
+                    .borrow()
+                    .migration_services
+                    .get(&id.service)
+                    .copied()
+                    .unwrap_or(0),
+            );
+            let kept = shared.borrow_mut().warm.take(id, Instant::now(), protected, &mut out);
             (kept, out)
         };
+        keepalive(metrics, "expired", expired.len());
         for iso in expired {
             dispose_later(shared, cfg.dispose_backlog, iso);
         }
@@ -815,7 +972,17 @@ async fn take_kept(
             // Defensive: a termination request can only come from a kill, and killed isolates
             // are never kept, but a stale one must not fail this task.
             iso.handle.cancel_terminate_execution();
+            keepalive(metrics, "reused", 1);
             return Some(iso);
+        }
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_lifecycle(
+                WarmKey {
+                    service: id.service.service,
+                    key: id.key,
+                },
+                rt_sched::warm::WarmLifecycle::Invalidated,
+            );
         }
         dispose_later(shared, cfg.dispose_backlog, iso);
         env_ok?;
@@ -850,14 +1017,17 @@ async fn run_task_as(
         warmup,
     } = run;
 
+    let dispatch_entered = Instant::now();
+    rt_obs::observe_dispatch(metrics.as_deref(), "deno");
     // 1. context (before the isolate: a kept isolate is checked against the current env)
     let host_cfg = host.config_for(&spec).await;
     let slug = spec.slug.clone();
     let handle: HostHandle = host.handle_for(&spec, task, deadline, host_cfg);
-    let warm_id = spec.knobs.reuse_isolates.then_some(WarmId {
-        service: spec.service,
-        key: prepared.key,
-    });
+    let warm_id = (spec.knobs.reuse_isolates || shared.borrow().migration_services.contains_key(&spec.service))
+        .then_some(WarmId {
+            service: spec.service,
+            key: prepared.key,
+        });
     let limit_bytes = u64::from(spec.limits.memory_mb) * MIB;
     // `Deno.env` reads are synchronous: fetch the env here, asynchronously, whenever the code may
     // read it, so a read never parks the Machine thread (`ops::env_of`).
@@ -876,8 +1046,15 @@ async fn run_task_as(
     // 2. isolate: one kept for this service version (D-A4), a pooled one, or a new one
     let kept = match &warm_id {
         // A warm-up builds a new isolate: it never takes one that is kept already.
-        Some(id) if !warmup => take_kept(&cfg, &shared, id, &handle, limit_bytes).await,
+        Some(id) if !warmup => take_kept(&cfg, &shared, metrics.as_deref(), id, &handle, limit_bytes).await,
         _ => None,
+    };
+    let cold = kept.is_none();
+    let acquire_started = Instant::now();
+    let instance_source = if kept.as_ref().is_some_and(|i| i.reuse.uses > 0) {
+        "reuse"
+    } else {
+        "fresh"
     };
     let mut iso = match kept {
         Some(i) => i,
@@ -898,6 +1075,13 @@ async fn run_task_as(
         return Outcome::Killed(KillReason::Oom);
     }
     iso.loader.attach(prepared.clone());
+    if !warmup {
+        if let Some(m) = metrics.as_deref() {
+            m.dispatch_to_start_seconds
+                .with_label_values(&["deno", instance_source])
+                .observe(dispatch_entered.elapsed().as_secs_f64());
+        }
+    }
     if !warmup {
         iso.reuse.uses += 1;
     }
@@ -967,6 +1151,24 @@ async fn run_task_as(
         } // LCOV_EXCL_STOP
     };
     let init = started.elapsed();
+    tracing::trace!(
+        runtime = "deno",
+        phase = "acquire_dispatch",
+        cold,
+        elapsed_us = acquire_started.elapsed().as_micros() as u64,
+        "instance lifecycle"
+    );
+    if cold {
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_setup(
+                WarmKey {
+                    service: spec.service.service,
+                    key: prepared.key,
+                },
+                acquire_started.elapsed(),
+            );
+        }
+    }
 
     // 5. drive the isolate inside this task's future until the response head exists, so the
     // scheduler's per-poll accounting (CPU limit, billing, autoscaler load) sees the guest's work;
@@ -985,6 +1187,9 @@ async fn run_task_as(
         task,
         deadline,
         warm_id,
+        min_run_time: spec.knobs.min_run_time,
+        min_instances: spec.knobs.min_instances,
+        queue_timeout: spec.knobs.queue_timeout,
         limit_bytes,
         head_cpu: head_cpu.clone(),
         warmup,
@@ -992,7 +1197,15 @@ async fn run_task_as(
     let mut slot = DriverSlot(Some(Box::pin(driver.run(iso, promise))));
 
     // 6. the outcome is decided by the response head
+    let evaluation_started = Instant::now();
     let head = slot.until_head(&mut head_rx).await;
+    tracing::trace!(
+        runtime = "deno",
+        phase = "evaluate_to_head",
+        cold,
+        elapsed_us = evaluation_started.elapsed().as_micros() as u64,
+        "instance lifecycle"
+    );
     head_cpu.set(Some(guard.used()));
     drop(slot);
     let elapsed = started.elapsed();
@@ -1072,6 +1285,13 @@ struct Driver {
     deadline: Instant,
     /// Reuse is on for this service (`deno.reuse_isolates`): where a clean finish is kept.
     warm_id: Option<WarmId>,
+    /// The service's `min_run_time` (`None`: inherit `reuse_idle_ttl`), see [`Driver::park`].
+    min_run_time: Option<Duration>,
+    /// The service's `scaling.min_instances`: the only floor a `min_run_time = 0` isolate is
+    /// kept for (the autoscaler's demand target does not keep it).
+    min_instances: u32,
+    /// The service's `queue_timeout`: how long a handoff isolate waits at most.
+    queue_timeout: Duration,
     /// `limits.memory_mb` in bytes.
     limit_bytes: u64,
     /// Guest CPU when the task future returned the head; what the driver uses afterwards (the
@@ -1262,12 +1482,17 @@ impl Driver {
             self.handle.charge_cpu(guard.used().saturating_sub(at_head));
         }
         iso.loader.flush_cache_stats(self.metrics.as_deref());
+        let refused = match (self.warm_id, reusable) {
+            (None, _) => None,
+            (Some(_), false) => Some("refused_pending"),
+            (Some(_), true) => self.keep(&mut iso, &op_state).err(),
+        };
         let kept = match self.warm_id {
-            Some(id) if reusable && self.keep(&mut iso, &op_state) => {
-                self.park(id, iso);
-                true
-            }
+            Some(id) if refused.is_none() => self.park(id, iso),
             _ => {
+                if let Some(reason) = refused {
+                    keepalive(self.metrics.as_deref(), reason, 1);
+                }
                 dispose_later(&self.shared, self.cfg.dispose_backlog, iso);
                 false
             }
@@ -1293,14 +1518,21 @@ impl Driver {
     /// charged memory within 3/4 of the task limit and not grown more than [`REUSE_MAX_GROWTH`]
     /// (or half) past what it held after its first task. If so, the task context is removed
     /// (remembering whether the guest read env) and what the task left open is closed.
-    fn keep(&self, iso: &mut Isolate, op_state: &Rc<RefCell<deno_core::OpState>>) -> bool {
+    /// Refusals are named for `rt_instance_keepalive_total{outcome}`.
+    fn keep(&self, iso: &mut Isolate, op_state: &Rc<RefCell<deno_core::OpState>>) -> Result<(), &'static str> {
         let killed = self.kill_reason.lock().is_some()
             || self.guard.tripped()
             || iso.oom()
             || iso.mem.0.buffers_refused()
             || iso.handle.is_execution_terminating();
-        if killed || iso.reuse.uses >= self.cfg.reuse_max_uses || self.host.deps().mem.pressure() >= Pressure::High {
-            return false;
+        if killed {
+            return Err("refused_killed");
+        }
+        if iso.reuse.uses >= self.cfg.reuse_max_uses {
+            return Err("refused_uses");
+        }
+        if self.host.deps().mem.pressure() >= Pressure::High {
+            return Err("refused_pressure");
         }
         let limit = self.limit_bytes;
         let over = |charged: u64, baseline: u64| {
@@ -1315,7 +1547,7 @@ impl Driver {
             iso.mem.0.check(scope)
         };
         if !within {
-            return false; // LCOV_EXCL_LINE: the last poll's sample already killed a task over its limit
+            return Err("refused_memory"); // LCOV_EXCL_LINE: the last poll's sample already killed a task over its limit
         }
         let mut charged = iso.mem.0.charged();
         if over(charged, iso.reuse.baseline.unwrap_or(charged)) && iso.mem.0.buffer_bytes() > BUFFER_ALLOWANCE {
@@ -1329,7 +1561,13 @@ impl Driver {
         }
         let baseline = *iso.reuse.baseline.get_or_insert(charged);
         if over(charged, baseline) {
-            return false;
+            return Err("refused_memory");
+        }
+        {
+            let _entered = iso.enter();
+            let rt = &mut iso.runtime;
+            deno_core::scope!(scope, rt);
+            iso.mem.0.settle_idle(scope);
         }
         let mut s = op_state.borrow_mut();
         if let Some(t) = s.try_take::<TaskOps>() {
@@ -1350,21 +1588,74 @@ impl Driver {
                 r.close();
             }
         }
-        true
+        Ok(())
     }
 
-    fn park(&self, id: WarmId, iso: Isolate) {
-        let bound = warm_keep(&self.cfg, &id).bound;
-        let total = self.cfg.reuse_max_idle_total as usize;
+    /// Keep a reusable isolate per the service's `min_run_time` (`rt_sched::after_answer`): unset,
+    /// for `reuse_idle_ttl` (today's rule); `t > 0`, for `t`; `0` while work of the service waits,
+    /// until that work is gone (at most `queue_timeout`); `0` with nothing waiting, disposed,
+    /// unless the service holds fewer than its warm floor (then kept, protected, expiring now).
+    /// Returns whether it was handed to the store.
+    fn park(&self, id: WarmId, iso: Isolate) -> bool {
         let cfg = &self.cfg;
-        let out = self
-            .shared
-            .borrow_mut()
-            .warm
-            .park(&id, iso, Instant::now(), bound, total, |i| target_of(cfg, i));
-        for i in out {
-            dispose_later(&self.shared, self.cfg.dispose_backlog, i);
+        let metrics = self.metrics.as_deref();
+        let now = Instant::now();
+        let (expires, handoff) = match after_answer(self.min_run_time, waiting_of(cfg, &id), self.queue_timeout) {
+            AfterAnswer::Inherit => {
+                let ttl = cfg.warm_targets.as_ref().map_or(cfg.reuse_idle_ttl, |warm| {
+                    warm.retention(
+                        WarmKey {
+                            service: id.service.service,
+                            key: id.key,
+                        },
+                        None,
+                        cfg.reuse_idle_ttl,
+                    )
+                });
+                (now + ttl, false)
+            }
+            AfterAnswer::For(t) => (now + t, false),
+            AfterAnswer::Handoff { cap } => (now + cap, true),
+            AfterAnswer::Dispose => {
+                let floor = floor_of(cfg, &id, self.min_instances).max(
+                    self.shared
+                        .borrow()
+                        .migration_services
+                        .get(&id.service)
+                        .copied()
+                        .unwrap_or(0),
+                );
+                if floor <= self.shared.borrow().warm.len_of(&id) {
+                    keepalive(metrics, "disposed", 1);
+                    dispose_later(&self.shared, cfg.dispose_backlog, iso);
+                    return false;
+                }
+                (now, false)
+            }
+        };
+        let bound = warm_keep(cfg, &id).bound;
+        let total = cfg.reuse_max_idle_total as usize;
+        let out = {
+            let mut s = self.shared.borrow_mut();
+            s.note_expiry(expires);
+            s.warm
+                .park(&id, iso, now, expires, handoff, bound, total, |i| target_of(cfg, i))
+        };
+        if let Some(warm) = &cfg.warm_targets {
+            warm.observe_lifecycle(
+                WarmKey {
+                    service: id.service.service,
+                    key: id.key,
+                },
+                rt_sched::warm::WarmLifecycle::Retain,
+            );
         }
+        keepalive(metrics, if handoff { "handoff" } else { "kept" }, 1);
+        keepalive(metrics, "evicted", out.len());
+        for i in out {
+            dispose_later(&self.shared, cfg.dispose_backlog, i);
+        }
+        true
     }
 }
 
@@ -1383,5 +1674,139 @@ mod tests {
             abort_reason(&Ended::Killed(KillReason::WallTimeout)).as_deref(),
             Some("WallTimeout")
         );
+    }
+
+    fn prepared() -> DenoPrepared {
+        DenoPrepared {
+            key: PreparedKey {
+                digest: rt_types::Digest::of(b"x"),
+                kind: rt_types::RuntimeKind::Deno,
+                engine_fp: 0,
+            },
+            bundle: rt_build::Bundle {
+                format: "esm".into(),
+                entry: "main.js".into(),
+                handler_form: rt_types::HandlerForm::B,
+                lock_digest: None,
+                compat_flags: Vec::new(),
+                modules: Vec::new(),
+            },
+            code_cache: None,
+            handler_form: rt_types::HandlerForm::B,
+            accounted_bytes: 0,
+            reads_env: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn spec(trigger: Trigger, payload: Payload) -> TaskSpec {
+        let svc = ServiceRef {
+            tenant: TenantId::from_u128(1),
+            service: ServiceId::from_u128(2),
+            version: rt_types::VersionNo(1),
+            digest: rt_types::Digest::of(b"x"),
+        };
+        TaskSpec::new(TaskKind::Exec(rt_types::RuntimeKind::Deno), svc, trigger).with_payload(payload)
+    }
+
+    fn payload_of(mut s: TaskSpec) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        build_payload(&mut s, &prepared(), TaskId(1), "svc", deadline, false).0
+    }
+
+    fn invocation_request() -> rt_types::HttpRequest {
+        let mut req = rt_types::HttpRequest::get("/hook");
+        req.headers
+            .insert("x-rt-invocation-id", http::HeaderValue::from_static("inv_01"));
+        req.headers
+            .insert("x-rt-invocation-attempt", http::HeaderValue::from_static("2"));
+        req
+    }
+
+    /// Pub/sub and stream payloads land in `pubsub` / `stream` with the guest JSON shape; an async
+    /// HTTP invocation gets `ctx.invocation` from the runtime headers.
+    #[test]
+    fn build_payload_maps_pubsub_stream_and_invocation() {
+        use rt_types::events::{PubsubMessage, StreamBatch, StreamRecord};
+        let msg = PubsubMessage {
+            id: rt_types::MsgId::from_u128(3),
+            subject: "orders.created".into(),
+            body: bytes::Bytes::from_static(br#"{"n":1}"#),
+            headers: vec![("k".into(), "v".into())],
+            replyable: true,
+            published_at_ms: 42,
+        };
+        let p = payload_of(spec(
+            Trigger::Pubsub {
+                subject: Arc::from("orders.created"),
+                depth: 1,
+                reply: true,
+            },
+            Payload::Pubsub(msg.clone()),
+        ));
+        assert_eq!(p["pubsub"], msg.guest_json());
+        assert_eq!(p["pubsub"]["body"], json!({"n": 1}));
+        assert_eq!(p["pubsub"]["headers"], json!({"k": "v"}));
+        assert_eq!(
+            (p["pubsub"]["replyable"].clone(), p["pubsub"]["publishedAt"].clone()),
+            (json!(true), json!(42))
+        );
+        assert_eq!(p["ctx"]["trigger"], "pubsub");
+        assert!(p["stream"].is_null() && p["request"].is_null() && p["ctx"]["invocation"].is_null());
+
+        let batch = StreamBatch {
+            topic: "orders".into(),
+            group: "default".into(),
+            partition: 1,
+            attempt: 2,
+            records: vec![StreamRecord {
+                partition: 1,
+                offset: 7,
+                key: Some("k".into()),
+                headers: vec![],
+                body: bytes::Bytes::from_static(b"not json"),
+                ts_ms: 5,
+            }],
+        };
+        let p = payload_of(spec(
+            Trigger::Stream {
+                topic: Arc::from("orders"),
+                partition: 1,
+                attempt: 2,
+            },
+            Payload::Stream(batch),
+        ));
+        let s = &p["stream"];
+        assert_eq!(
+            (s["topic"].clone(), s["group"].clone()),
+            (json!("orders"), json!("default"))
+        );
+        assert_eq!((s["partition"].clone(), s["attempt"].clone()), (json!(1), json!(2)));
+        assert_eq!(
+            s["messages"],
+            json!([{"partition": 1, "offset": 7, "key": "k", "body": "not json", "headers": {}, "timestamp": 5}])
+        );
+        assert_eq!(p["ctx"]["trigger"], "stream");
+        assert!(p["pubsub"].is_null());
+
+        let p = payload_of(spec(Trigger::Http, Payload::Http(invocation_request())));
+        assert_eq!(p["ctx"]["invocation"], json!({"id": "inv_01", "attempt": 2}));
+        let p = payload_of(spec(Trigger::Http, Payload::Http(rt_types::HttpRequest::get("/"))));
+        assert!(p["ctx"]["invocation"].is_null());
+    }
+
+    /// `ctx.invocation` is built only for the HTTP trigger: a service call carrying the same
+    /// headers (set by guest code) gets `null`.
+    #[test]
+    fn invocation_ctx_only_for_http_trigger() {
+        let call = Trigger::Call {
+            parent: TaskId(9),
+            depth: 1,
+        };
+        let p = payload_of(spec(call, Payload::Http(invocation_request())));
+        assert!(p["ctx"]["invocation"].is_null());
+        let mut bad = invocation_request();
+        bad.headers
+            .insert("x-rt-invocation-attempt", http::HeaderValue::from_static("x"));
+        assert!(payload_of(spec(Trigger::Http, Payload::Http(bad)))["ctx"]["invocation"].is_null());
     }
 }

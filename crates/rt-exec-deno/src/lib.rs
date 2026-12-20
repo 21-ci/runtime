@@ -22,6 +22,8 @@ pub mod loader;
 pub mod memory;
 pub mod ops;
 pub mod ops_durable;
+pub mod ops_events;
+pub mod ops_net;
 pub mod ops_sqlite;
 pub mod ops_ws;
 pub mod platform;
@@ -31,6 +33,7 @@ mod v8sql;
 pub mod warm;
 
 pub use config::{DenoExecutorConfig, BASE_V8_FLAGS, HEAP_GROW_STEP_MB};
+pub use executor::migration_bridge::DenoMigrationBridge;
 pub use executor::DenoExecutor;
 pub use exts::guest_extensions;
 pub use interrupt::DenoInterrupter;

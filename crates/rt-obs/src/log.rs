@@ -233,7 +233,13 @@ pub trait LogStore: LogSink {
 
     /// Delete segments older than `retention_days` or beyond `max_mb_per_service`, oldest first
     /// (OBS-04). Called periodically by sysmon / an I/O timer.
-    fn sweep_retention(&self, now_ms: UnixMs) -> SweepReport;
+    fn sweep_retention(&self, now_ms: UnixMs) -> SweepReport {
+        self.sweep_retention_for(now_ms, &|_| None)
+    }
+
+    /// [`Self::sweep_retention`] with a per-service cap in days (a plan's `log_retention_days`):
+    /// the lower of it and `retention_days` applies.
+    fn sweep_retention_for(&self, now_ms: UnixMs, cap_days: &dyn Fn(ServiceId) -> Option<u32>) -> SweepReport;
 
     /// Records dropped by the per-service rate limit (`rt_logs_dropped_total`).
     fn dropped_total(&self) -> u64;
@@ -390,6 +396,8 @@ struct Svc {
     counts: Counts,
     published: Counts,
     live: watch::Sender<u64>,
+    /// Reused serialization buffer (one line at a time).
+    line_buf: Vec<u8>,
 }
 
 impl Svc {
@@ -432,6 +440,7 @@ impl Svc {
             counts: Counts::default(),
             published: Counts::default(),
             live: watch::channel(next_seq - 1).0,
+            line_buf: Vec::with_capacity(512),
         }
     }
 
@@ -577,13 +586,15 @@ impl Svc {
         rec.seq = self.next_seq;
         self.next_seq += 1;
         self.counts.records[rec.kind.index()] += 1;
-        match serde_json::to_string(&rec) {
-            Ok(mut line) => {
-                line.push('\n');
+        let mut line = std::mem::take(&mut self.line_buf);
+        line.clear();
+        match serde_json::to_writer(&mut line, &rec) {
+            Ok(()) => {
+                line.push(b'\n');
                 let len = line.len() as u64;
                 match self.active_segment(cfg, rec.ts_ms, len) {
                     Ok(idx) => {
-                        let res = self.writer.as_mut().map(|w| w.write_all(line.as_bytes()));
+                        let res = self.writer.as_mut().map(|w| w.write_all(&line));
                         if let Some(Err(e)) = res {
                             tracing::warn!(target: "rt::logs", error = %e, "log segment write failed");
                             self.writer = None;
@@ -596,10 +607,14 @@ impl Svc {
                     Err(e) => tracing::warn!(target: "rt::logs", error = %e, "cannot open log segment"),
                 }
                 if cfg.stdout {
-                    let _ = std::io::stdout().lock().write_all(line.as_bytes());
+                    let _ = std::io::stdout().lock().write_all(&line);
                 }
             }
             Err(e) => tracing::warn!(target: "rt::logs", error = %e, "cannot serialize log record"),
+        }
+        // keep the buffer for the next record unless one huge record bloated it
+        if line.capacity() <= 64 * 1024 {
+            self.line_buf = line;
         }
         self.ring.push_back(rec);
         while self.ring.len() > cfg.ring_lines.max(1) {
@@ -891,11 +906,12 @@ impl LogStore for FileLogStore {
         LogPage { records, next_cursor }
     }
 
-    fn sweep_retention(&self, now_ms: UnixMs) -> SweepReport {
+    fn sweep_retention_for(&self, now_ms: UnixMs, cap_days: &dyn Fn(ServiceId) -> Option<u32>) -> SweepReport {
         let cfg = &self.inner.cfg;
-        let cutoff = now_ms.saturating_sub(i64::from(cfg.retention_days) * DAY_MS);
         let mut report = SweepReport::default();
         for id in self.inner.all_services() {
+            let days = cap_days(id).map_or(cfg.retention_days, |d| d.min(cfg.retention_days));
+            let cutoff = now_ms.saturating_sub(i64::from(days) * DAY_MS);
             let svc = self.inner.svc(id);
             let mut s = svc.lock();
             let mut doomed: Vec<usize> = s

@@ -2,7 +2,7 @@
 //! caps concurrent copies of a service and queues the excess (D-A3), `scaling.min_instances` keeps
 //! the service's warm target and admission state through the idle TTL.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -274,6 +274,81 @@ async fn a_tenant_above_its_warm_floor_cap_keeps_only_the_floors_that_fit() {
     assert_eq!(admission(&node, &t.key, &first).await["min_instances"], json!(2), "the oldest floor fits and is kept");
     assert_eq!(invoke(&node, &second_slug, "/").await.s(), 200);
     assert_eq!(admission(&node, &t.key, &second).await["min_instances"], json!(0), "a request does not bring it back");
+    node.shutdown().await;
+}
+}
+
+node_test! {
+/// mrt_flow_01: with `min_run_time_ms = 0` and no work waiting, the isolate is gone once the answer
+/// has been sent, so the next request on an idle service sees fresh module state. The control
+/// service has the same source and `min_run_time_ms` unset: its isolate is kept and the module
+/// counter carries on. Both services reuse isolates (`deno.reuse_isolates`), so only the keep-alive
+/// setting differs. Kept isolates are per Machine and a request goes to a random P of its kind, so
+/// the node has one Deno P: with more, the control's second request may land on a Machine that keeps
+/// nothing and see `n1` although its isolate is still kept.
+async fn mrt_flow_01_zero_min_run_time_gives_fresh_module_state_when_idle() {
+    let node = start_node_with(|c| {
+        c.sched.kinds.deno.min = 1;
+        c.sched.kinds.deno.max = 1;
+    })
+    .await;
+    let t = new_tenant(&node, "pro").await;
+    let src = r#"
+let n = 0;
+export default function (): Response { n += 1; return new Response("n" + n); }
+"#;
+    let mut svcs = Vec::new();
+    for (tag, scaling) in [("mrt01z", json!({"min_run_time_ms": 0})), ("mrt01k", json!({}))] {
+        let slug = uniq(tag);
+        let created = post(
+            &node,
+            &t.key,
+            "/v1/services",
+            json!({"slug": slug, "runtime": "deno", "deno": {"reuse_isolates": true}, "scaling": scaling}),
+        )
+        .await;
+        assert_eq!(created.s(), 201, "{}", created.text);
+        let svc = created.json["id"].as_str().expect("id").to_string();
+        let up = upload_ts(&node, &t.key, &svc, src, "activate=1").await;
+        assert_eq!(up.s(), 201, "{}", up.text);
+        svcs.push(slug);
+    }
+    let (zero_slug, kept_slug) = (&svcs[0], &svcs[1]);
+
+    for slug in [zero_slug, kept_slug] {
+        let first = invoke(&node, slug, "/").await;
+        assert_eq!((first.s(), first.text.as_str()), (200, "n1"), "{slug}: {}", first.text);
+    }
+    // wait for what the keep-alive metric reports, not for a fixed delay: both isolates are parked
+    // after the answer is sent
+    let (client, metrics) = (node.http().clone(), node.metrics_url("/metrics"));
+    eventually(Duration::from_secs(10), "the zero service is disposed and the control's isolate kept", || {
+        let (client, metrics) = (client.clone(), metrics.clone());
+        async move {
+            let text = send(client.get(metrics)).await.text;
+            let values = metric_values(&text, "rt_instance_keepalive_total");
+            ["disposed", "kept"].iter().all(|outcome| {
+                let series_of = format!("kind=\"deno\",outcome=\"{outcome}\"");
+                values.iter().any(|(series, v)| series.contains(&series_of) && *v >= 1.0)
+            })
+        }
+    })
+    .await;
+
+    let fresh = invoke(&node, zero_slug, "/").await;
+    assert_eq!((fresh.s(), fresh.text.as_str()), (200, "n1"), "min_run_time 0 starts fresh when idle: {}", fresh.text);
+    // The keep-alive metric is node-wide, so it can be satisfied before the control's own isolate is
+    // parked (the answer is sent before the isolate is handed back). A request that races that hand-back
+    // starts a new isolate (n1) and parks it; so ask until the control carries on, within a deadline.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let carried = loop {
+        let r = invoke(&node, kept_slug, "/").await;
+        if r.text == "n2" || Instant::now() >= deadline {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!((carried.s(), carried.text.as_str()), (200, "n2"), "without the setting the isolate is kept: {}", carried.text);
     node.shutdown().await;
 }
 }

@@ -16,6 +16,59 @@ use rt_sched::{Clock, SimClock};
 use rt_testkit::VirtualClock;
 use rt_types::{BuildFailReason, BuildFailure, PreparedKey, RuntimeKind, TaskId};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn likely_deployment_prefetch_shares_demand_flight_and_charges_memory() {
+    let r = rig(
+        FakeLoader::memory(1000, Duration::from_millis(20)),
+        100_000,
+        Duration::from_secs(600),
+        100,
+    );
+    let k = key(901);
+    assert_eq!(r.cache.prefetch(&[k, k], 2, 8000), 1);
+    let value = get(&r.cache, &k, 901).await;
+    assert_eq!(value.key, k);
+    assert_eq!(
+        r.loader.loads_for(&k),
+        1,
+        "demand joins prefetch rather than duplicating load"
+    );
+    assert_eq!(r.mem.committed(), 1000);
+    assert_eq!(r.cache.prefetch(&[k], 1, 8000), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn speculative_misses_never_build_and_oversized_values_do_not_enter_t1() {
+    let r = rig(
+        FakeLoader::memory(5000, Duration::ZERO),
+        100_000,
+        Duration::from_secs(600),
+        100,
+    );
+    let missing = key(902);
+    let oversized = key(903);
+    r.loader.mark_missing(&missing);
+    assert_eq!(r.cache.prefetch(&[missing, oversized], 2, 4000), 2);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while r.cache.stats().loads_inflight != 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        r.loader.build_specs(),
+        0,
+        "speculation never escalates to compilation/download"
+    );
+    assert!(!r.cache.is_ready(&missing));
+    assert!(!r.cache.is_ready(&oversized));
+    assert_eq!(r.mem.committed(), 0);
+    assert_eq!(r.cache.stats().t1_unreserved_inserts, 0);
+    assert_eq!(r.cache.prefetch(&[key(904)], 0, 4000), 0);
+    assert_eq!(r.cache.prefetch(&[key(904)], 1, 0), 0);
+}
+
 // ---- CCH-01 ------------------------------------------------------------------------------------
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

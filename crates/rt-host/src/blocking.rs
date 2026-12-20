@@ -13,7 +13,7 @@ use std::future::Future;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
 use rt_store::{charge_cpu, BlockingRunner};
@@ -236,10 +236,22 @@ impl BlockingRunner for FairBlockingPool {
         job: Box<dyn FnOnce() + Send + 'static>,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'static>> {
         let (tx, rx) = oneshot::channel::<Duration>();
+        let queued_at = Instant::now();
         let wrapped: Job = Box::new(move || {
+            tracing::debug!(
+                phase = "blocking_queue",
+                elapsed_us = queued_at.elapsed().as_micros() as u64,
+                "storage phase"
+            );
+            let wall = Instant::now();
             let start = thread_cpu();
             let outcome = catch_unwind(AssertUnwindSafe(job));
             let _ = tx.send(thread_cpu().saturating_sub(start));
+            tracing::debug!(
+                phase = "blocking_execution",
+                elapsed_us = wall.elapsed().as_micros() as u64,
+                "storage phase"
+            );
             if let Err(p) = outcome {
                 std::panic::resume_unwind(p);
             }
@@ -259,10 +271,8 @@ impl BlockingRunner for FairBlockingPool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::Instant;
-
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn tenant(n: u128) -> Option<TenantId> {
         Some(TenantId::from_u128(n))

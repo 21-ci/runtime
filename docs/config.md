@@ -1,6 +1,7 @@
 # Configuration Guide
 
-This guide explains how to configure the Rust runtime, including available profiles, configuration tools, and common tuning scenarios.
+Start with a profile, change only what you need, then print the resolved config before starting the node.
+Node settings belong in `rt.toml`; service settings belong in the control API.
 
 ## Quick Start
 
@@ -51,6 +52,45 @@ make oldconfig
 make savedefconfig
 ```
 
+## Cluster settings
+
+A cluster is optional. Create or join it through the [control API](api.md#cluster-op);
+membership is persisted under the node's data directory, not by rewriting `rt.toml`.
+Keep peer port 7946 private and reachable between members.
+
+```toml
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""             # Reachable host:port; supply when creating/joining
+region = ""
+zone = ""
+priority = 50                  # 0–100; higher prefers leadership
+role = "voter"                  # voter, replica, witness
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false         # Development only; permits otherwise blocked peer addresses
+```
+
+Heartbeats must be 100–10000 ms. The election timeout must be at least four heartbeats
+and at most 60000 ms. After cluster creation, change shared timing through
+`PUT /v1/cluster/settings`, not independently on each node.
+See [cluster operations](deploy.md#multi-node-cluster) for quorum, certificates and failover limits.
+
+### Resident code and warm isolates
+
+`scaling.keep_resident` is a **service** setting, not a node section. Its profile default is
+`false` in all three profiles, including `min_latency`. The API accepts it, but service-level
+pinning is not wired into the cache yet. It is not durable application state or an
+always-running handler. It is separate from
+`cache.preload`, `deno.reuse_isolates`, and `wasm.linear_memory_keep_resident`.
+
+`deno.reuse_isolates` defaults to `false` in `max_density` and `balanced`, and `true` in
+`min_latency`. A service override wins over the node default and profile. Reused isolates
+retain module globals between requests of the same version: never store user-specific
+data there. Reuse is a cache, not persistence; errors, idle eviction and memory pressure
+can discard it.
+
 ## Profiles
 
 Profiles bundle a set of knobs optimized for different workload characteristics. The node knows three
@@ -92,7 +132,7 @@ config block `"wasm": {"reuse_instances": true}`; `effective.reuse_instances.sou
 | `memory.critical` | 0.97 | 0.92 | 0.88 |
 | `memory.purge_min_interval` | 5s | 30s | 120s |
 | `cache.t1_share` | 10% | 20% | 35% |
-| `wasm.linear_memory_keep_resident` | 0 | 1 MB | 8 MB |
+| `wasm.linear_memory_keep_resident` | 0 | 8 MB | 32 MB |
 | `wasm.max_unused_warm_slots` | 0 | 100 | 1000 |
 
 **Caching and Service Lifecycle:**
@@ -153,6 +193,8 @@ Service routing and discovery:
 [routing]
 base_domain = "fn.example.com"  # Base domain for service URLs
                                  # Services become {slug}.fn.example.com
+public_target = ""               # CNAME target custom hosts point at (e.g. "edge.example.net");
+                                 # empty: hosts are told A/AAAA from dns.public_ipv4/ipv6
 ```
 
 ### Custom Hosts
@@ -188,6 +230,10 @@ max_queued = 0                  # Node bound on waiting tasks; over it 503 overl
                                  # 0 = auto (4 x max_inflight); one service may hold half
 max_queued_mb = 0               # Node bound on bytes held by waiting tasks (MB)
                                  # 0 = auto (1/16 of the memory budget)
+min_run_time_max_ms = 600000    # Largest scaling.min_run_time_ms any service may set (0..=86400000)
+                                 # The plan's limits_max.min_run_time_ms may lower it
+aging_factor = 4                # Admission aging k (0..=64): deadline = since + min(k*pred, queue_timeout/2)
+                                 # 0 = arrival order within a tenant
 
 spin_us = 10                    # Processor spin time (μs) before sleep
                                  # Higher = lower latency but more CPU usage
@@ -216,7 +262,9 @@ warm_share = 0.15               # Share of the memory budget warm instances may 
 Per-service concurrency is adaptive: each service starts at a profile limit and the
 scheduler grows it while requests wait and latency holds, and shrinks it on latency regressions, memory
 pressure or saturated processors. An *instance* is one concurrently running copy of a service
-A service's `scaling.max_instances` is a hard cap on its instances (the adaptive limit)
+A service's `scaling.max_instances` is a hard cap on its instances (the adaptive limit; only the
+service's own self-calls and self-request replies may borrow the instance their waiting parent
+holds: at most one per waiting parent, and never more than 15 past the cap)
 and `scaling.min_instances` keeps that many warm and floors the limit; both are at most the plan's
 `max_instances`, and the plan's `max_concurrency` caps a tenant. Over a limit, requests wait (FIFO per
 service, fair across tenants).
@@ -313,9 +361,9 @@ reuse_isolates = false          # Keep an isolate with the evaluated module for 
                                  # request of the same service version (module state persists).
                                  # Service-scoped default:
                                  # max_density=false, min_latency=true
-reuse_max_idle = 4              # Kept isolates per service version per machine when the
+reuse_max_idle = 32             # Kept isolates per service version per machine when the
                                  # scheduler publishes no warm target (0 = keep none)
-reuse_max_idle_total = 16       # Kept isolates per machine, all services (oldest go first)
+reuse_max_idle_total = 0        # Kept isolates per machine, all services (oldest go first); 0 = budget/4 ÷ 4 MB ÷ machines, 16–1024
 reuse_idle_ttl = "60s"          # A kept isolate unused this long is disposed (not the published warm target's worth)
 reuse_max_uses = 1000           # Requests one kept isolate serves before it is replaced
 ```
@@ -331,7 +379,7 @@ fuel = false                    # Enable WASM fuel metering
 
 reuse_max_idle = 8              # Maximum idle reused instances
 
-linear_memory_keep_resident = 1 # Keep N MB of linear memory resident
+linear_memory_keep_resident = 8 # Keep N MB of linear memory resident
                                  # Profile-scoped: max_density=0, min_latency=8
 
 reuse_instances = false         # Reuse WASM instances across tasks
@@ -343,7 +391,7 @@ max_unused_warm_slots = 100     # Pool slots kept warm (affine to their module) 
                                  # Profile-scoped: max_density=0, min_latency=1000
 ```
 
-The pooling allocator is sized at startup: `slots = wasm budget / plan max memory` (at most 10,000)
+The pooling allocator is sized at startup: `slots = wasm budget / 8 MiB per-slot footprint` (or `linear_memory_keep_resident` if larger; at most 254, so the pool reserves no more than ~1 TiB of address space at 4 GiB + 32 MiB per slot)
 component instances, memories and async stacks (`total_stacks = slots`: each running task holds one slot
 and at most one stack). `max_unused_warm_slots` and `linear_memory_keep_resident` decide how much of a
 released slot stays warm: more for `min_latency` (faster re-instantiation, more RSS), none for
@@ -387,8 +435,12 @@ max_conns_per_ip = 256          # Open connections per peer IP
 h2_max_streams = 100            # Concurrent HTTP/2 streams per connection
 sse_streams_per_key = 10        # Concurrent log/event streams per credential
 backlog = 4096                  # listen() backlog of each TCP listener
+rate_keys_max = 0               # Client cells of by-IP rate rules (0 = auto)
 ```
 
+- **`rate_keys_max`** bounds the memory of by-IP `ingress.rate_rules`, at about 90 bytes per client.
+  One service holds at most 1/8 of the cells, so its IP churn cannot crowd out the others. `0` is as many
+  as fit in 1/64 of the memory budget (at least 1024). Past a cap, new clients share one cell per rule.
 - **`backlog`** is the queue of connections the kernel has accepted but the node has not yet
   picked up. A burst larger than the backlog gets connection resets. The kernel silently caps
   the value: raise `kern.ipc.somaxconn` (macOS, default 128) or `net.core.somaxconn` (Linux,
@@ -461,6 +513,73 @@ tenant, 0 = only the node cap), `max_sockets_per_object` and `ws_max_message_byt
 message over it closes the socket with 1009); `allowed_triggers` must list `websocket`. A service
 can narrow them with its `ws` block (`allowed_origins`, `warm`, `max_sockets`, docs/api.md).
 
+### Static Assets and Outbound TCP (`[assets]`, `[egress]`)
+
+Limits for the static assets a version carries (restart required):
+
+```toml
+[assets]
+max_file_bytes = 26214400  # Largest single file in bytes (25 MiB); 413 assets_too_large
+max_files = 20000          # Files per version; 413 assets_too_many
+upload_ttl = "1h"          # An asset upload session expires after this (410 upload_expired)
+```
+
+Sizes are plain byte counts. The tenant-wide total is the plan's `assets_max_bytes`.
+
+Guest TCP sockets (`connect()` from `cloudflare:sockets` / `std:sockets/tcp`) are off by default:
+
+```toml
+[egress]
+tcp_enabled = false           # false: connect() fails with tcp_disabled
+tcp_allowed_ports = []        # Ports connect() may reach, e.g. [465, 587] for SMTP submission
+tcp_max_sockets_per_task = 4  # 1..=64; one more fails with tcp_too_many_sockets
+tcp_idle_timeout = "60s"      # A socket without traffic this long is closed
+```
+
+A port is usable only if it is in `tcp_allowed_ports`, in the plan's `egress_tcp_ports` and in the
+service's `egress.tcp_ports`. `denied_ports` applies to `fetch` only. `denied_hosts`,
+`denied_cidrs` and the private-address checks apply to `connect()` as they do to `fetch`.
+
+### HTTPS, Certificates and DNS (`[tls]`, `[acme]`, `[dns]`)
+
+All three are off by default and restart-required.
+
+```toml
+[tls]
+enabled = false
+listen = "0.0.0.0:443"
+http_redirect = true   # The plain public listener answers 308 to https (not /.well-known/acme-challenge/)
+min_version = "1.2"    # "1.2" | "1.3"
+
+[acme]
+enabled = false        # Needs tls.enabled and accept_terms = true
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"  # https; http to loopback only (Pebble)
+contact = []           # mailto: URLs
+accept_terms = false
+challenges = ["tls-alpn-01", "http-01"]  # Order of preference; "dns-01" needs dns.enabled
+renew_before = "30d"   # At least 1d
+check_interval = "1h"  # At least 60s
+max_orders_per_hour = 20
+base_domain_wildcard = false  # *.routing.base_domain via dns-01; needs dns.enabled and the base domain in dns.operator_zones
+
+[dns]
+enabled = false        # Needs nameservers and soa_email
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+nameservers = []       # This node's name servers, e.g. ["ns1.example.net", "ns2.example.net"]
+public_ipv4 = []       # A records for hosts under hosted zones
+public_ipv6 = []       # AAAA records
+soa_email = ""         # SOA RNAME as a host name: "hostmaster.example.net"
+default_ttl = "300s"   # 1s..1d
+max_records_per_zone = 500   # 1..=10000
+verify_interval = "5m" # How often pending zones are checked for NS delegation (at least 60s)
+rate_limit_qps_per_ip = 100
+operator_zones = []    # Zones the operator hosts itself, e.g. the base domain
+```
+
+Listeners must be `host:port` (no unix sockets). Plans cap tenants with `acme_max_certs` and
+`dns_max_zones` (0 = no hosted DNS).
+
 ### Other Sections
 
 Remaining sections keep the shape of the defconfigs; every key is listed in `config/schema.json`.
@@ -469,9 +588,53 @@ Remaining sections keep the shape of the defconfigs; every key is listed in `con
 |---------|------|
 | `[build]` | `threads`, `memory_mb`, `timeout` (Deno build), `wasm_timeout`, `fetch_timeout` (per module), `npm_cdn`, `allowed_hosts`, `max_deps_mb`, `compile` |
 | `[queue]` | `batch_size`, `max_attempts`, `max_concurrency` (per-service concurrent queue tasks) |
-| `[sysmon]` `[rebalance]` `[io]` `[disk]` `[deploy]` `[s3]` `[supervisor]` `[secrets]` `[egress]` `[logs]` `[metrics]` `[otel]` | see the defconfigs |
-| `[plans.<name>]` | tenant plans (a `free` plan always exists), see [SECURITY.md](https://github.com/21-ci/runtime/blob/main/SECURITY.md#tenancy-plans-and-quotas) |
+| `[backup]` | `enabled` (false), `schedule` (`"0 3 * * *"`, cron, UTC; a bad one stops startup when enabled), `dir` (empty: `<data_dir>/backups`), `keep_last` (3, at least 1), `encrypt_to` (`[]`, age public keys), `allow_plaintext_remote` (false). `[backup.s3]`: `endpoint` (empty: no upload), `bucket`, `prefix`, `region` (`auto`), `access_key_file`, `secret_key_file`, `keep_local` (1), `keep_last` (7), `keep_daily` (7), `keep_weekly` (4); an endpoint needs `encrypt_to` unless plaintext is allowed. Restart required. See the [deploy guide](deploy.md#backup-and-restore). |
+| `[telemetry]` | `enabled` (true), `url` (`"auto"`: the URL set at build time with `RT_TELEMETRY_URL`, if any; `""`: no sending; otherwise an `https` URL without credentials, query or fragment). `RT_TELEMETRY_URL` at run time beats `url`; `DO_NOT_TRACK=1` beats everything. Restart-required. See [SECURITY.md](https://github.com/21-ci/runtime/blob/main/SECURITY.md#telemetry) |
+| `[deploy]` | `retain_versions` (10), `auto_rollback` (true), `drain_max` (`"15m"`, bounded `1s`..`24h`; restart required): the longest a superseded version may keep a switch in `draining` after a live-version flip. The drain deadline is the longest task wall or queue timeout plus 30 s, capped by this. `dry_run_max_mb` (256, at least 1; restart required): the most data a branch's `copy_data` may copy, database and blobs together; over it the create is `413 copy_data_too_large`, and a migration dry run is `413 dry_run_too_large`. `migration_budget` (`"60s"`, bounded `1s`..`1h`): how long one version's SQL migrations may take at a promote; over it they roll back with `409 migration_timeout`. |
+| `[import]` | `max_bundle_mb` (4096, at least 1; restart required): the largest app bundle `POST /v1/services/import` takes, counted as it arrives; over it the import is `413 too_large`. A bundle may unpack to eight times this. |
+| `[sysmon]` `[rebalance]` `[io]` `[disk]` `[s3]` `[supervisor]` `[secrets]` `[egress]` `[logs]` `[metrics]` `[otel]` | see the defconfigs |
+| `[plans.<name>]` | tenant plans (a `free` plan always exists), see [SECURITY.md](https://github.com/21-ci/runtime/blob/main/SECURITY.md#tenancy-plans-and-quotas). Preview keys: `max_scratch` (5; 0 = no cap of its own), `scratch_ttl_max` (604800 seconds; 0 = no cap). Event keys: `max_async_pending` (pending async invocations per service, free 10000), `max_topics` (topics per tenant, free 10), `max_topic_partitions` (1..=16, free 4), `max_stream_mb` (stream record MB per tenant, free 100), `max_stream_retention_hours` (free 72). Platform caps, 0 = none: `cpu_ms_per_day` (free 0), `max_projects` (free 20), `max_environments_per_project` (free 10), `max_branches` (free 10), `max_secrets_per_service` (free 100), `max_custom_hosts` (free 10), `max_versions_retained` and `log_retention_days` (free 0 = the node's value; a plan only lowers it), `max_fetches_per_call` and `max_log_lines_per_call` (free 0 = trigger defaults; a plan only lowers them). See the hosted plan example below; `limits_max.min_run_time_ms` (largest `scaling.min_run_time_ms`, free 60000; the effective cap is the lower of it and `sched.min_run_time_max_ms`). `allowed_triggers` values: `http`, `interval`, `cron`, `queue`, `call`, `websocket`, `pubsub`, `stream` (free default: all but `cron`) Project-config keys: `assets_max_bytes` (1073741824, static-asset bytes per tenant), `egress_tcp_ports` (`[]`, ports `connect()` may use; empty = no outbound TCP), `acme_max_certs` (10), `dns_max_zones` (0 = no hosted DNS). |
 | `[[binding]]` | operator platform bindings (reachable from operator SDK services only). Operator SDKs are not configured here: `21ci sdk publish`; a leftover `[[sdk]]` fails to load |
+
+Hosted plan example. Defconfigs state no plans, so a node runs the built-in `free` until you add these:
+
+```toml
+[plans.free]
+cpu_ms_per_day = 3600000
+max_projects = 3
+max_environments_per_project = 3
+max_branches = 3
+max_secrets_per_service = 25
+max_custom_hosts = 1
+max_versions_retained = 5
+log_retention_days = 1
+max_fetches_per_call = 25
+
+[plans.pro]
+max_services = 100
+invocations_per_day = 10000000
+storage_mb = 10240
+egress_mb_per_day = 100000
+cpu_ms_per_day = 86400000
+max_projects = 50
+max_environments_per_project = 10
+max_branches = 25
+max_custom_hosts = 25
+max_versions_retained = 20
+log_retention_days = 7
+
+[plans.enterprise]
+max_services = 1000
+rps = 5000
+invocations_per_day = 0
+storage_mb = 1048576
+egress_mb_per_day = 10000000
+max_projects = 0
+max_environments_per_project = 0
+max_branches = 0
+max_secrets_per_service = 0
+max_custom_hosts = 0
+```
 
 `scaling` is **not** in this list: it is a per-service block, not node configuration.
 
@@ -864,3 +1027,16 @@ Increase queue timeout:
 [sched]
 queue_timeout = "10s"  # From 5s
 ```
+
+## External secrets: `[secrets.vault]`
+
+Off while `address` is empty. Values sync into the sealed store; tasks never talk to Vault.
+
+| Key | Default | Meaning |
+|---|---|---|
+| `address` | `""` | `https://…` (plain `http` to loopback only) |
+| `token_file` | `""` | File holding a token, read at each use. Or `role_id_file` plus `secret_id_file` (AppRole) |
+| `mount` | `secret` | KV v2 mount |
+| `path_template` | `rt/{tenant}/{project}/{environment}/` | Must name all three variables; values are ids and the environment name |
+| `poll` | `60s` | Sync interval, at least `10s`; at most 50 reads a pass. Restart to change |
+| `ca_file` | `""` | PEM of a private CA. Verification cannot be turned off |

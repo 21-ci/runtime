@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use parking_lot::Mutex;
+use parking_lot::{Mutex, RwLock};
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
 use rt_mem::{MemCategory, MemoryGovernor};
@@ -191,6 +191,16 @@ impl MachineRt {
             e.between_tasks(budget);
         }
     }
+
+    /// The earliest timed housekeeping of the created executors (`Executor::next_deadline`).
+    pub fn next_deadline(&self) -> Option<std::time::Instant> {
+        self.execs.iter().flatten().filter_map(|e| e.next_deadline()).min()
+    }
+
+    /// The executors' wake signals (`Executor::wake_signal`), at most one per kind.
+    pub fn wake_signals(&self) -> Vec<Arc<tokio::sync::Notify>> {
+        self.execs.iter().flatten().filter_map(|e| e.wake_signal()).collect()
+    }
 }
 
 /// Recorded scheduling events.
@@ -225,6 +235,8 @@ pub(crate) struct SchedInner {
     pub mode: AtomicU8,
     pub live: ArcSwap<LiveSchedConfig>,
     pub procs: Vec<Arc<Processor>>,
+    /// Same-kind external placement index; readers hold it through enqueue, re-kind writes it.
+    pub placement_procs: RwLock<[Vec<ProcId>; 3]>,
     pub machines: Vec<Arc<Machine>>,
     pub grq: [GlobalQueue<Arc<Task>>; 3],
     pub admission: Admission<Arc<Task>>,
@@ -330,6 +342,10 @@ impl SchedInner {
             machines.push(m);
         }
 
+        let mut placement_procs: [Vec<ProcId>; 3] = std::array::from_fn(|_| Vec::new());
+        for p in &procs {
+            placement_procs[p.kind().idx()].push(p.id);
+        }
         let start = o.clock.now();
         let trace = if o.sim || o.keep_trace {
             Some(Mutex::new(TraceLog {
@@ -346,10 +362,11 @@ impl SchedInner {
             cfg.max_queued,
             cfg.max_queued_bytes,
             o.mem.budget_bytes(),
-        ));
+        ))
+        .with_aging(cfg.aging_factor);
         let sched_metrics = o.metrics.as_deref().and_then(SchedMetrics::new);
         let seed = cfg.seed;
-        Ok(Arc::new(Self {
+        let inner = Arc::new(Self {
             cfg,
             clock: o.clock,
             mem: o.mem,
@@ -358,6 +375,7 @@ impl SchedInner {
             mode: AtomicU8::new(0),
             live: ArcSwap::from_pointee(live),
             procs,
+            placement_procs: RwLock::new(placement_procs),
             machines,
             grq: [GlobalQueue::new(), GlobalQueue::new(), GlobalQueue::new()],
             admission,
@@ -394,7 +412,11 @@ impl SchedInner {
             threads: Mutex::new(Vec::new()),
             sysmon_thread: Mutex::new(None),
             autoscale_thread: Mutex::new(None),
-        }))
+        });
+        // Executors ask how much of a service waits (`min_run_time = 0` hand-off).
+        let backlog: std::sync::Weak<dyn crate::warm::Backlog> = Arc::downgrade(&inner) as _;
+        inner.warm.set_backlog(backlog);
+        Ok(inner)
     }
 
     // -----------------------------------------------------------------------------------------
@@ -531,4 +553,10 @@ fn initial_split(cfg: &SchedConfig, has_deno: bool, has_wasm: bool) -> (u32, u32
         deno = n - wasm;
     }
     (deno, wasm)
+}
+
+impl crate::warm::Backlog for SchedInner {
+    fn waiting(&self, service: rt_types::ServiceId) -> u32 {
+        self.admission.waiting(service)
+    }
 }

@@ -16,6 +16,7 @@ allow_tcp_internal = false      # a TCP internal listener needs this opt-in (no 
 
 [routing]
 base_domain = "local.test"
+public_target = ""
 
 [hosts]
 pending_ttl = "7d"              # Unverified custom-host claims expire
@@ -30,6 +31,8 @@ lrq_capacity = 64
 max_inflight = 100              # Very small for dev
 max_queued = 0                  # auto: 4 x max_inflight; over it 503 overloaded
 max_queued_mb = 0               # auto: 1/16 of the memory budget
+min_run_time_max_ms = 600000    # largest scaling.min_run_time_ms a service may set (10 min)
+aging_factor = 4                # admission deadline aging k (0 = arrival order within a tenant)
 spin_us = 0
 time_slice = "10ms"
 pin_threads = false
@@ -85,8 +88,8 @@ v8_flags = ["--single-threaded-gc", "--inspect=127.0.0.1:9229"]
 max_bound_per_m = 16
 isolate_pool_per_p = 0
 reuse_isolates = false
-reuse_max_idle = 4
-reuse_max_idle_total = 16
+reuse_max_idle = 32
+reuse_max_idle_total = 0
 reuse_idle_ttl = "60s"
 reuse_max_uses = 1000
 
@@ -108,9 +111,39 @@ allowed_hosts = ["esm.sh", "jsr.io", "deno.land", "localhost", "127.0.0.1"]
 max_deps_mb = 100
 compile = "lazy"
 
+[backup]
+enabled = false
+schedule = "0 3 * * *"
+dir = ""
+keep_last = 3
+encrypt_to = []
+allow_plaintext_remote = false
+
+[backup.s3]
+endpoint = ""
+bucket = ""
+prefix = ""
+region = "auto"
+access_key_file = ""
+secret_key_file = ""
+keep_local = 1
+keep_last = 7
+keep_daily = 7
+keep_weekly = 4
+
+[telemetry]
+enabled = false
+url = "auto"
+
 [deploy]
 retain_versions = 3
 auto_rollback = false
+drain_max = "15m"
+dry_run_max_mb = 256
+migration_budget = "60s"
+
+[import]
+max_bundle_mb = 4096
 
 [storage]
 blob_backend = "local"
@@ -141,6 +174,16 @@ executor_restart_backoff = ["100ms", "500ms", "2s"]
 cache_ttl = "0s"                # Always fetch fresh in dev
 max_services_per_min = 1000
 
+[secrets.vault]
+address = ""
+token_file = ""
+role_id_file = ""
+secret_id_file = ""
+mount = "secret"
+path_template = "rt/{tenant}/{project}/{environment}/"
+poll = "60s"
+ca_file = ""
+
 [ingress]
 trusted_proxies = ["127.0.0.1", "::1"]  # Allow localhost
 header_timeout = "30s"
@@ -149,12 +192,53 @@ max_conns_per_ip = 1000
 h2_max_streams = 1000
 sse_streams_per_key = 100
 backlog = 4096
+rate_keys_max = 0
 
 [egress]
 denied_ports = []               # Allow everything in dev
 denied_hosts = []
 denied_cidrs = []
 allow_https_downgrade = false
+tcp_enabled = true
+tcp_allowed_ports = [465, 587]                 # SMTP submission for local mail tests
+tcp_max_sockets_per_task = 4
+tcp_idle_timeout = "60s"
+
+[assets]
+max_file_bytes = 26214400       # 25 MiB
+max_files = 20000
+upload_ttl = "1h"
+
+[tls]
+enabled = false
+listen = "0.0.0.0:443"
+http_redirect = true
+min_version = "1.2"
+
+[acme]
+enabled = false
+directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+contact = []
+accept_terms = false
+challenges = ["tls-alpn-01", "http-01"]
+renew_before = "30d"
+check_interval = "1h"
+max_orders_per_hour = 20
+base_domain_wildcard = false
+
+[dns]
+enabled = false
+listen_udp = "0.0.0.0:53"
+listen_tcp = "0.0.0.0:53"
+nameservers = []
+public_ipv4 = []
+public_ipv6 = []
+soa_email = ""
+default_ttl = "300s"
+max_records_per_zone = 500
+verify_interval = "5m"
+rate_limit_qps_per_ip = 100
+operator_zones = []
 
 [queue]
 batch_size = 1
@@ -186,3 +270,15 @@ per_service_top_n = 1000
 [otel]
 endpoint = "http://127.0.0.1:4317"  # Local collector
 sample_ratio = 1.0              # Sample everything
+
+[cluster]
+enabled = false
+peer_listen = "0.0.0.0:7946"
+advertise_addr = ""
+region = ""
+zone = ""
+priority = 50
+role = "voter"
+heartbeat_ms = 500
+election_timeout_ms = 4000
+allow_loopback = false

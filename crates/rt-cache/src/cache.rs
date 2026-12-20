@@ -482,6 +482,8 @@ struct Inner<L: Loader> {
     mem: Arc<dyn MemoryGovernor>,
     metrics: Option<Arc<Metrics>>,
     state: Mutex<State<L::Value>>,
+    /// Speculative byte allowances; protected by `state` before this lock in every path.
+    prefetch: Mutex<HashMap<PreparedKey, u64>>,
     sched: Mutex<Option<Scheduler>>,
     t2: Mutex<Option<Arc<T2Store>>>,
     /// Evictions by reason (`EvictReason as usize`).
@@ -542,7 +544,15 @@ impl<L: Loader> Inner<L> {
     }
 
     /// Insert a freshly loaded value into T1 (window segment) unless it is already resident.
-    fn insert_loaded(&self, st: &mut State<L::Value>, key: PreparedKey, value: L::Value, size: u64, took: Duration) {
+    fn insert_loaded(
+        &self,
+        st: &mut State<L::Value>,
+        key: PreparedKey,
+        value: L::Value,
+        size: u64,
+        took: Duration,
+        speculative: Option<u64>,
+    ) {
         // Reload cost: seeded with the loader's hint, then an EWMA of measurements.
         let hint = self.loader.reload_cost_hint(&key);
         let known = st.known.entry(key).or_insert(Known {
@@ -556,10 +566,21 @@ impl<L: Loader> Inner<L> {
         let cost = known.cost.unwrap_or(took);
         // A racing insert (preload vs. request) may already have stored this key.
         if !st.entries.contains_key(&key) {
-            let reservation = self.reserve(st, size);
-            if reservation.is_none() && size > 0 {
-                self.count_unreserved();
-            }
+            let reservation = if let Some(limit) = speculative {
+                if size > limit || self.mem.pressure() != rt_mem::Pressure::Normal {
+                    return;
+                }
+                match self.mem.reserve(MemCategory::T1Cache, size, Owner::NONE) {
+                    Ok(reservation) => Some(reservation),
+                    Err(_) => return,
+                }
+            } else {
+                let reservation = self.reserve(st, size);
+                if reservation.is_none() && size > 0 {
+                    self.count_unreserved();
+                }
+                reservation
+            };
             let seq = st.next_seq();
             let pinned = st.pins.contains(&key);
             st.window.insert(seq, key);
@@ -629,6 +650,7 @@ impl<L: Loader> Inner<L> {
         let next = {
             let mut st = self.state.lock();
             let flight = st.inflight.remove(&key);
+            let speculative = self.prefetch.lock().remove(&key);
             let (after_build, rebuilt) = match flight {
                 Some(Flight::Loading { after_build, rebuilt }) => (after_build, rebuilt),
                 // Invalidated (or never started) while loading: discard the result.
@@ -644,7 +666,7 @@ impl<L: Loader> Inner<L> {
             };
             match res {
                 Ok(Some((value, size))) => {
-                    self.insert_loaded(&mut st, key, value, size, took);
+                    self.insert_loaded(&mut st, key, value, size, took, speculative);
                     // Waiters re-look-up now; their next lookup is a hit, counted as such.
                     st.waiting.remove(&key);
                     self.sync_gauges(&st);
@@ -652,7 +674,10 @@ impl<L: Loader> Inner<L> {
                 }
                 Ok(None) | Err(LoadError::Tampered) | Err(LoadError::Corrupt(_)) | Err(LoadError::Io(_)) => {
                     let corrupt = matches!(res_kind(&res), ResKind::Corrupt);
-                    if rebuilt && !after_build {
+                    if speculative.is_some() {
+                        // Speculation is verified local-disk only; requests may later request a build.
+                        Next::Wake
+                    } else if rebuilt && !after_build {
                         st.inflight.insert(
                             key,
                             Flight::Loading {
@@ -753,6 +778,7 @@ impl<L: Loader> PreparedCache<L> {
                 mem,
                 metrics,
                 state: Mutex::new(state),
+                prefetch: Mutex::new(HashMap::new()),
                 sched: Mutex::new(None),
                 t2: Mutex::new(None),
                 evictions: Default::default(),
@@ -851,7 +877,7 @@ impl<L: Loader> PreparedCache<L> {
         let why = match res {
             Ok(Some((value, size))) => {
                 let mut st = self.inner.state.lock();
-                self.inner.insert_loaded(&mut st, *key, value, size, took);
+                self.inner.insert_loaded(&mut st, *key, value, size, took, None);
                 self.inner.sync_gauges(&st);
                 return Ok(());
             }
@@ -950,6 +976,52 @@ impl<L: Loader> PreparedCache<L> {
     /// Restore a persisted sketch at startup (CCH-11).
     pub fn restore_frequencies(&self, snapshot: &[u8]) {
         self.inner.state.lock().policy.restore(snapshot);
+    }
+
+    /// Queue bounded likely-deployment T2 loads through demand's verified single-flight.
+    /// Never compiles on a miss, evicts for memory, pins a value, or inserts without reservation.
+    /// The caller supplies already-authorized immutable keys; no URLs or mutable source are read.
+    pub fn prefetch(&self, keys: &[PreparedKey], max_keys: usize, max_bytes: u64) -> usize {
+        let limit = max_keys.min(keys.len()).min(16);
+        let budget = max_bytes.min(self.inner.settings.t1_bytes / 8);
+        if limit == 0 || budget == 0 || self.inner.mem.pressure() != rt_mem::Pressure::Normal {
+            return 0;
+        }
+        let allowance = budget / limit as u64;
+        if allowance == 0 {
+            return 0;
+        }
+        let mut chosen = Vec::with_capacity(limit);
+        {
+            let mut st = self.inner.state.lock();
+            if !st.waiting.is_empty() {
+                return 0;
+            }
+            let mut prefetch = self.inner.prefetch.lock();
+            let mut reserved = prefetch.values().copied().fold(0u64, u64::saturating_add);
+            for key in keys {
+                if chosen.len() == limit || prefetch.len() >= 16 || allowance > budget.saturating_sub(reserved) {
+                    break;
+                }
+                if st.entries.contains_key(key) || st.inflight.contains_key(key) || st.failed.contains_key(key) {
+                    continue;
+                }
+                prefetch.insert(*key, allowance);
+                reserved += allowance;
+                st.inflight.insert(
+                    *key,
+                    Flight::Loading {
+                        after_build: false,
+                        rebuilt: false,
+                    },
+                );
+                chosen.push(*key);
+            }
+        }
+        for key in &chosen {
+            self.inner.spawn_load(*key);
+        }
+        chosen.len()
     }
 
     /// Load the given keys into T1 ahead of traffic (`min_latency` preload, CCH-10).
@@ -1271,6 +1343,8 @@ impl<L: Loader> PreparedSource<L::Value> for PreparedCache<L> {
                         m.cache_misses_total.with_label_values(&["t1"]).inc();
                     }
                 }
+                // A real invocation promotes an existing speculative flight to ordinary demand.
+                inner.prefetch.lock().remove(key);
                 if !st.inflight.contains_key(key) {
                     st.inflight.insert(
                         *key,

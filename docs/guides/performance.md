@@ -10,6 +10,15 @@ isolation. It is for operators tuning a node and for developers who want to know
 The cost model behind it is in [Performance characteristics](../concepts/performance.md); how to size a node and
 measure the cost of your own services is in [Resource requirements](resources.md).
 
+## Reproducible tier comparisons
+
+The operator harness in `tests/bench/tiers/` records calibration, per-run raw evidence and
+median/range tables for rt-Deno, rt-WASM, workerd and OpenWorkers. Read its `README.md`
+before installing or running it: a three-second local dry run validates plumbing, not capacity.
+Standalone engine rows without equivalent storage APIs are explicitly N/A; compute-only
+context-switch rows must not be compared as equivalent work to rt's KV-backed case.
+No three-tier performance result is implied by the harness itself.
+
 ## Where the time goes
 
 Every request passes the same phases, and every response reports them in the `server-timing` header:
@@ -87,7 +96,7 @@ The knobs that differ (from `config/schema.json`):
 | `deno.max_bound_per_m` | node | 128 | 64 | 32 |
 | `deno.isolate_pool_per_p` | node | 0 | 1 | 4 |
 | `deno.reuse_isolates` | service | false | false | true |
-| `wasm.linear_memory_keep_resident` (MB) | node | 0 | 1 | 8 |
+| `wasm.linear_memory_keep_resident` (MB) | node | 0 | 8 | 32 |
 | `wasm.reuse_instances` | service | false | false | true |
 | `wasm.max_unused_warm_slots` | node | 0 | 100 | 1000 |
 | `build.compile` | service | lazy | lazy | eager |
@@ -158,7 +167,10 @@ semantics:
 - **Only clean finishes are kept.** An isolate is reused only if the handler, the response body and every
   `waitUntil` succeeded, no timer or pending operation is left, the task was not killed, and its memory stayed
   within ¾ of `memory_mb` and did not grow more than max(16 MiB, 50 %) beyond what it held after its first request.
-  It is replaced after `deno.reuse_max_uses` (1,000) requests and disposed after `deno.reuse_idle_ttl` (60 s) idle.
+  It is replaced after `deno.reuse_max_uses` (1,000) requests and disposed after `deno.reuse_idle_ttl` (60 s) idle,
+  or after the service's `scaling.min_run_time_ms` when it is set. A value of `0` releases an idle isolate at once
+  unless tasks of the service are waiting for a slot, which saves memory at the cost of a cold start for the next
+  request. See [Instance lifetime and min_run_time](../handlers.md#instance-lifetime-and-min_run_time).
 - **Env and secrets are read per request.** If your code read the environment and it changed since (a rotated
   secret), the isolate is discarded.
 - **WASM**: linear memory (statics, allocator state, caches) persists the same way. An instance is dropped after a
@@ -167,8 +179,8 @@ semantics:
   `{category="wasm_reuse"}`). They are dropped first when memory pressure reaches `High`.
 
 How many are kept: the autoscaler publishes a warm target per service from recent demand, capped by
-`sched.warm_share` of the memory budget. Without a target, Deno keeps up to `deno.reuse_max_idle` (4) per service
-version and machine, `deno.reuse_max_idle_total` (16) per machine overall; WASM up to `wasm.reuse_max_idle` (8) per
+`sched.warm_share` of the memory budget. Without a target, Deno keeps up to `deno.reuse_max_idle` (32) per service
+version and machine, `deno.reuse_max_idle_total` (auto from the budget, e.g. 104 on a 13 GB, 8-machine node) per machine overall; WASM up to `wasm.reuse_max_idle` (8) per
 service and processor.
 
 ## First-request cost
@@ -231,9 +243,9 @@ memory limit). Two watermarks, as fractions of the budget, drive a pressure ladd
 earlier and keep headroom for latency; higher ones (`max_density`) use more of the budget before shedding.
 
 !!! note "WASM pool size"
-    The WASM pooling allocator is sized at startup: slots = (memory budget ÷ 4) ÷ the largest
-    `limits_max.memory_mb` of any plan (at least 128 MB), at most 10,000. Every running or idle WASM instance holds a
-    slot, and `rt_wasm_pool_slots` shows the count. On a 2 GiB container that is (1,740 MB ÷ 4) ÷ 128 MB = 3 slots.
+    The WASM pooling allocator is sized at startup: slots = (memory budget ÷ 4) ÷ 8 MiB (the per-slot
+    footprint; a running instance's growth is charged to its task memory reservation), at most 254 (~1 TiB of address space at 4 GiB + 32 MiB per slot). Every running or idle WASM instance holds a
+    slot, and `rt_wasm_pool_slots` shows the count. On a 2 GiB container that is (1,740 MB ÷ 4) ÷ 8 MiB = 54 slots.
     If WASM services keep many requests in flight on a small node, give it more memory or keep plan memory maxima
     tight.
 
@@ -358,6 +370,43 @@ oha --no-tui -z 30s -c 64 "$RT_INVOKE/s/hello/"     # look at "Status code distr
 While it runs, watch `rt_admission_queue_wait_seconds`, `rt_mem_pressure_level`,
 `rt_deno_isolate_create_seconds_count` (how many isolates were created) and the `server-timing` phases of a few
 requests. [Resource requirements](resources.md) turns these measurements into per-service costs and a capacity plan.
+
+## Measured comparison with workerd and openworkers
+
+One run on 2026-12-13: node on an 8 vCPU Hetzner box, load from a second box over the public network (round trip
+~24.5 ms), 30 s per row, no CPU limit on any runtime, 0 errors in every row. Versions: rt 0.1.1
+(`deno.reuse_isolates = true`), workerd v1.20261210.1 (one process, which uses one core), openworkers runner v1.18.9
+(V8 image, Postgres 15). Requests per second at 200 connections; p99 in ms in brackets. The "rt now" column is the
+same `compare.sh` rerun for rt alone at `d3ad009` (kept isolates charged their measured size, warm target as a floor):
+
+| scenario | rt (first run) | rt now | workerd | openworkers |
+|---|---|---|---|---|
+| hello/JSON | 8060 (28) | 8208 (27) | 7581 (92) | 6930 (56) |
+| KV read, 2 gets of 10,000 keys | 882 (315) | 7746 (46) | not measured: standalone workerd has no KV store | 3287 (83) |
+| 100 services, random | 822 (1067) | 7062 (56) | 4220 (113) | 2363 (180) |
+| 1000 services, random | — | 767 (1235) | — | — |
+| 2000 services, random | 704 (1270) | 773 (1341) | 3155 (128) | 1713 (209) |
+
+With 1000 and 2000 services rt is still bound by isolate creation: the kept set per machine is capped well below
+the number of services, so most requests start a fresh isolate.
+
+At 10 and 50 connections all three reach the network ceiling for hello (about 400 and 2000 requests per second). The
+services in the last two rows compute a SHA-256 of a 64-field document and read no KV. Process memory with 2000
+services after each had served once: rt 910 MB (2994 MB at `d3ad009`, which keeps more idle isolates), workerd
+3756 MB (every worker stays loaded), openworkers 472 MB plus 43 MB for Postgres.
+
+After `118c89e` (idle isolates charged their measured size rather than their heap limit, idle caps scaled to the
+budget), same node, rt only, `tests/bench/run.sh` at 200 connections, 20 s per row, two runs each; requests per second
+with p99 ms in brackets. "Before" is the same harness with the previous caps (4 per service, 16 per machine):
+
+| scenario | before | after, run 1 | after, run 2 |
+|---|---|---|---|
+| 100 services, random | 727–858 (1461–2136) | 3034 (494) | 3904 (168) |
+| KV read | 767–879 (369–430) | 991 (293) | 984 (312) |
+| SQL + KV write | — | 623 (723) | 702 (591) |
+
+Isolates created per 100-service run fell from ~13,300–14,900 to ~1,600, and most kept isolates are now reused (146k
+of 164k with the caps at 128 per machine, against 20k of 44k before).
 
 ## See also
 

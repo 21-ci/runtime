@@ -40,7 +40,11 @@ pub enum SpecifierKind {
 pub fn classify_specifier(s: &str) -> SpecifierKind {
     if s.starts_with("./") || s.starts_with("../") || s.starts_with('/') {
         SpecifierKind::Relative
-    } else if s.starts_with("std:") || s.starts_with("rt:") || builtin_alias(s).is_some() {
+    } else if s.starts_with("std:")
+        || s.starts_with("rt:")
+        || s.starts_with("cloudflare:")
+        || builtin_alias(s).is_some()
+    {
         // `rt:*` is classified as built-in too, so that a guest still importing a renamed module
         // gets the rename error rather than "unsupported specifier".
         SpecifierKind::Builtin
@@ -64,17 +68,22 @@ pub fn classify_specifier(s: &str) -> SpecifierKind {
 /// The built-in `std:*` modules guests may import.
 pub const BUILTIN_MODULES: &[&str] = &[
     "std:kv",
+    "std:assets",
     "std:sql",
     "std:sqlite",
     "std:blob",
     "std:queue",
     "std:services",
+    "std:pubsub",
+    "std:stream",
     "std:platform",
     "std:log",
     "std:secrets",
     "std:lock",
     "std:schedule",
     "std:sockets",
+    "std:sockets/tcp",
+    "cloudflare:sockets",
     "std:durable",
     "std:sdk",
     "std:sdk/server",

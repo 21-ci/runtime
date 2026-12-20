@@ -233,9 +233,6 @@ fn run_seed(seed: u64) {
 /// completes; none is lost, none hangs.
 #[test]
 fn ac_sch_07_no_lost_wakeups_over_10k_seeds() {
-    // SCH-09 measures *process-wide* idle CPU (< 1 %); this CPU-heavy simulation must not run
-    // inside that window.
-    let _serial = serial();
     for seed in 0..10_000u64 {
         run_seed(seed);
     }
@@ -273,7 +270,22 @@ fn all_parked(real: &Real) -> bool {
 /// the process burns < 1 % CPU.
 #[test]
 fn ac_sch_09_idle_node_parks_every_machine_and_burns_no_cpu() {
-    let _serial = serial();
+    const ISOLATED: &str = "RT_SCH_IDLE_CPU_CHILD";
+    if std::env::var_os(ISOLATED).is_none() {
+        // RUSAGE_SELF counts every test thread, not just this scheduler. A private process
+        // keeps the <1% assertion meaningful even when other tests run CPU-heavy simulations.
+        let status = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "ac_sch_09_idle_node_parks_every_machine_and_burns_no_cpu",
+                "--nocapture",
+            ])
+            .env(ISOLATED, "1")
+            .status()
+            .expect("start isolated idle CPU test");
+        assert!(status.success(), "isolated idle CPU test failed: {status}");
+        return;
+    }
     let real = build_real(real_cfg(2, 2));
 
     // Wake every Machine with a burst of work first.

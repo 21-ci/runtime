@@ -14,6 +14,7 @@
 pub mod clock;
 pub mod engine;
 pub mod executor;
+pub mod host_events;
 pub mod host_wit;
 pub mod host_ws;
 pub mod interrupt;
@@ -26,7 +27,7 @@ pub(crate) mod warm;
 pub use clock::FrozenClock;
 pub use engine::{
     build_engine, engine_fingerprint, publish_pool_slots, EpochTicker, PoolSizing, WasmEngineConfig, EPOCH_TICK,
-    MAX_POOL_SLOTS,
+    MAX_POOL_SLOTS, SLOT_FOOTPRINT_BYTES,
 };
 pub use executor::WasmExecutor;
 pub use interrupt::WasmInterrupter;
