@@ -1,0 +1,105 @@
+# Profile-guided optimisation: instrumented build, HTTP/storage/scheduler/mixed workload, profile merge, profile-use
+# rebuild, then an isolated comparison of PGO / fat LTO (target-cpu is never part of the shipped build; see
+# scripts/pgo.sh). Branch pushes run the full cycle without relying on default-branch workflow_dispatch.
+name: PGO
+
+on:
+  push:
+    branches: [feat/adaptive-ingress]
+    paths: [scripts/pgo.sh, tests/bench/pgo/**, .github/workflows/pgo.yml]
+  pull_request:
+    paths: [scripts/pgo.sh, tests/bench/pgo/**, .github/workflows/pgo.yml]
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pgo-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_NET_RETRY: "10"
+
+jobs:
+  tooling:
+    name: PGO tooling tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: python -m unittest test_pgo
+        working-directory: tests/bench/pgo
+
+  cycle:
+    name: PGO cycle + isolated LTO and CPU evaluations
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: step-security/harden-runner@aebdcf6156ab6691adf63218240e476564a1ed4c # v2.23.0
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/free-disk
+      - uses: ./.github/actions/setup-rust
+        with:
+          targets: wasm32-wasip2
+          cache-key: pgo
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+      - run: scripts/build-fixtures.sh hello
+      - name: Instrument and train representative workloads
+        env:
+          PGO_PERF_TESTS: "1"
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          df -h .
+          scripts/pgo.sh instrument
+          scripts/pgo.sh train
+          scripts/pgo.sh merge
+          # These are this job's build products. Keep the executable for receipt validation,
+          # but release dependency/intermediate space before the next full build.
+          find target/pgo-instr -mindepth 1 -maxdepth 1 ! -name release -exec rm -rf -- {} +
+          find target/pgo-instr/release -mindepth 1 -maxdepth 1 ! -name rt -exec rm -rf -- {} +
+          df -h .
+      - name: Build portable profile-use candidate
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: scripts/pgo.sh optimize
+      - name: Compare PGO, then isolate fat LTO and target CPU
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          # A single invocation reuses the PGO measurement as the common baseline.
+          # CPU tuning is evaluated separately from LTO and never changes the portable candidate.
+          scripts/pgo.sh eval base pgo | tee -a "$GITHUB_STEP_SUMMARY"
+          scripts/pgo.sh eval pgo pgo-fatlto pgo-cpu=native | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: pgo-profile
+          path: |
+            target/pgo/merged.profdata
+            target/pgo/training.json
+            target/pgo/training-results.json
+            target/pgo/merged.json
+            target/pgo/eval/*.json
+            target/pgo/logs/**
+          if-no-files-found: warn
+          retention-days: 30
