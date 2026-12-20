@@ -1,7 +1,7 @@
 //! Server-to-Machine migration bridge. No tenant request is submitted during preparation.
 use super::*;
-use rt_cache::Loader;
 use crate::engines::{DenoMigrationBridge, DenoPrepared};
+use rt_cache::Loader;
 use std::future::Future;
 use std::pin::Pin;
 

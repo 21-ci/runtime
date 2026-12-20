@@ -27,6 +27,88 @@ fn rows_or_json(app: &App, s: &Value, key: &str, cols: &[&str]) {
     }
 }
 
+fn engine_name(e: RuntimeArg) -> &'static str {
+    match e {
+        RuntimeArg::Deno => "deno",
+        RuntimeArg::Wasm => "wasm",
+    }
+}
+
+/// `limit` argument: `none` clears, otherwise a number of cores >= 0.
+pub(crate) fn parse_cores(s: &str) -> Result<Value> {
+    if s.eq_ignore_ascii_case("none") {
+        return Ok(Value::Null);
+    }
+    match s.parse::<f64>() {
+        Ok(c) if c.is_finite() && c >= 0.0 => Ok(json!(c)),
+        _ => Err(CliError::usage(format!(
+            "cores must be a number >= 0 or `none`, got `{s}`"
+        ))),
+    }
+}
+
+fn engines(app: &App, cmd: &Option<NodeEnginesCmd>) -> Result<()> {
+    let c = app.client()?;
+    let (engine, body) = match cmd {
+        None => {
+            let v = c.get("/v1/node/engines", &[])?;
+            if app.json {
+                fmt::print_json(&v);
+                return Ok(());
+            }
+            let rows: Vec<Vec<String>> = v
+                .get("engines")
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .map(|e| {
+                            let cores = match e.get("cpu_cores").and_then(Value::as_f64) {
+                                Some(n) => n.to_string(),
+                                None => "unlimited".into(),
+                            };
+                            vec![
+                                cell(e, "engine"),
+                                cell(e, "state"),
+                                cores,
+                                cell(e, "inflight"),
+                                if e.get("available").and_then(Value::as_bool) == Some(false) {
+                                    "not built".into()
+                                } else {
+                                    "yes".into()
+                                },
+                            ]
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            fmt::emitln(&format!("Host cores: {}", cell(&v, "host_cores")));
+            fmt::emit(&fmt::table(
+                &["ENGINE", "STATE", "CPU CORES", "IN FLIGHT", "AVAILABLE"],
+                &rows,
+            ));
+            return Ok(());
+        }
+        Some(NodeEnginesCmd::Limit { engine, cores }) => (*engine, json!({"cpu_cores": parse_cores(cores)?})),
+        Some(NodeEnginesCmd::Disable { engine }) => (*engine, json!({"enabled": false})),
+        Some(NodeEnginesCmd::Enable { engine }) => (*engine, json!({"enabled": true})),
+    };
+    let v = c.put(&format!("/v1/node/engines/{}", engine_name(engine)), &body)?;
+    if app.json {
+        fmt::print_json(&v);
+    } else {
+        fmt::emitln(&format!(
+            "{}: {} (cpu cores: {}, in flight: {})",
+            cell(&v, "engine"),
+            cell(&v, "state"),
+            v.get("cpu_cores")
+                .and_then(Value::as_f64)
+                .map_or("unlimited".into(), |n| n.to_string()),
+            cell(&v, "inflight"),
+        ));
+    }
+    Ok(())
+}
+
 pub fn run(app: &App, cmd: &NodeCmd) -> Result<()> {
     match cmd {
         NodeCmd::Engines { cmd } => engines(app, cmd)?,

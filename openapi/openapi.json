@@ -2253,6 +2253,159 @@
         }
       }
     },
+    "/v1/node/engines": {
+      "get": {
+        "tags": [
+          "node"
+        ],
+        "summary": "Limits and on/off state of every engine (operator).",
+        "operationId": "engines_get",
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EnginesView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/node/engines/{engine}": {
+      "put": {
+        "tags": [
+          "node"
+        ],
+        "summary": "Set an engine's CPU-core limit and/or switch it on or off (operator). New work of a disabled\nengine is refused; running work finishes.",
+        "operationId": "engine_put",
+        "parameters": [
+          {
+            "name": "engine",
+            "in": "path",
+            "description": "`deno` | `wasm`",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EngineUpdate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EngineView"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "missing, invalid, revoked or expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "not_found: unknown, or not visible to this key",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "rate_limited (with Retry-After)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/node/events": {
       "get": {
         "tags": [
@@ -16267,6 +16420,94 @@
             "items": {
               "type": "string"
             }
+          }
+        }
+      },
+      "EngineUpdate": {
+        "type": "object",
+        "description": "Body of `PUT /v1/node/engines/{engine}`; omitted keys stay as they are.",
+        "properties": {
+          "cpu_cores": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "A number sets the limit; `null` clears it (unlimited)."
+          },
+          "enabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "EngineView": {
+        "type": "object",
+        "description": "One engine.",
+        "required": [
+          "engine",
+          "available",
+          "enabled",
+          "state",
+          "inflight"
+        ],
+        "properties": {
+          "available": {
+            "type": "boolean",
+            "description": "Built into and loaded by this node."
+          },
+          "cpu_cores": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Fractional core limit; `null` = unlimited, `0` = fully disabled."
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "engine": {
+            "type": "string",
+            "description": "`deno` | `wasm`."
+          },
+          "inflight": {
+            "type": "integer",
+            "format": "int32",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string",
+            "description": "`active` | `draining` (disabled, work still in flight) | `disabled`."
+          },
+          "updated_at": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "description": "ms since the epoch of the last change; `null` = never changed."
+          }
+        }
+      },
+      "EnginesView": {
+        "type": "object",
+        "required": [
+          "host_cores",
+          "engines"
+        ],
+        "properties": {
+          "engines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/EngineView"
+            }
+          },
+          "host_cores": {
+            "type": "number",
+            "format": "double"
           }
         }
       },

@@ -4386,6 +4386,11 @@ pub fn control_router(state: ApiState) -> Router {
         // node
         .route("/v1/node/status", get(node_status))
         .route("/v1/node/config", get(node_config_get).put(node_config_put))
+        .route("/v1/node/engines", get(crate::engine_policy::engines_get))
+        .route(
+            "/v1/node/engines/{engine}",
+            axum::routing::put(crate::engine_policy::engine_put),
+        )
         .route("/v1/node/drain", post(node_drain))
         .route("/v1/node/ready", get(crate::health::node_ready))
         .route("/v1/node/scheduler", get(node_scheduler))

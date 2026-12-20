@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use crate::engines::{DenoLoader, DenoMigrationBridge, DenoRt, WasmLoader, WasmRt};
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -1894,6 +1895,27 @@ pub async fn start_with(
         disk_low_free: cfg.disk.low_free_mb * MIB,
         disk_high_free: cfg.disk.high_free_mb * MIB,
     };
+    #[cfg_attr(not(feature = "deno"), allow(unused_mut))]
+    let mut deno_loader = deno_rt.loader(t2.clone(), build_spec.clone());
+    // Per-service V8 snapshots for bundles that opted in with the `service_snapshot` compat flag.
+    // Builds run in confined re-executions of this binary (`child_main`, first thing in `main`).
+    #[cfg(feature = "deno")]
+    if std::env::var("RT_SERVICE_SNAPSHOTS").as_deref() == Ok("1") {
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let mut scfg =
+                    rt_exec_deno::service_snapshot::ServiceSnapshotConfig::new(data_dir.join("service-snapshots"), exe);
+                scfg.v8_flags = deno_rt.v8_flags().to_vec();
+                deno_loader =
+                    deno_loader.with_snapshots(Arc::new(rt_exec_deno::service_snapshot::ServiceSnapshots::new(
+                        scfg,
+                        Arc::new(HkdfArtifactMac::new(&master)) as Arc<dyn ArtifactMac>,
+                        mem.clone(),
+                    )));
+            }
+            Err(e) => tracing::warn!(error = %e, "service snapshots disabled: cannot locate this executable"),
+        }
+    }
     let deno_cache = PreparedCache::new(
         Arc::new(deno_loader),
         settings.clone(),

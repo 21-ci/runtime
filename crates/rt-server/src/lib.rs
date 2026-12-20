@@ -87,6 +87,17 @@ mod tests {
         let info = build_info();
         assert_eq!(info["version"], env!("CARGO_PKG_VERSION"));
         assert_eq!(info["v8_sandbox"], false);
+        assert_eq!(info["deno_core"].is_string(), cfg!(feature = "deno"));
+        assert_eq!(info["wasmtime"].is_string(), cfg!(feature = "wasm"));
+        let listed: Vec<&str> = info["engines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(!listed.is_empty());
+        assert_eq!(listed.contains(&"deno"), cfg!(feature = "deno"));
+        assert_eq!(listed.contains(&"wasm"), cfg!(feature = "wasm"));
     }
 
     #[test]

@@ -30,6 +30,8 @@ mod edge_keys;
 mod edge_mcp;
 #[path = "api/edge_upload.rs"]
 mod edge_upload;
+#[path = "api/engines.rs"]
+mod engines;
 #[path = "api/from_url.rs"]
 mod from_url;
 #[path = "api/introspection.rs"]
